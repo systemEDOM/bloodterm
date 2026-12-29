@@ -20,7 +20,9 @@ src/app/  (application, namespace bloodterm)
   args.blood     CLI flags, live/demo selection, rep_shell WindowSpec
   window.blood   run_rep + rep_update (dispatch, live pumps, housekeeping, titlebar, persist)
   state.blood    RepState, RepMsg, RepMode/RepOverlay/RepView, settings, forms, live runtime types
-  actions/       auth, tabs, commands (rep_cmd / rep_edit / rep_cmd_shortcut), shortcut tests
+  actions/       auth, tabs, commands (rep_cmd / rep_edit / rep_cmd_shortcut, layout:* commands
+                 and resize drag state machine), layout_tests (13 layout/geometry/render tests),
+                 shortcut tests
   demo/          data, scenes (33), terminal_model
   live/          live (vault boot/auth/lock), ssh, sftp, forward, updater, settings, workspace
   overlays/      host_editor, keychain, known_hosts, host_key, snippets, forwarding,
@@ -40,10 +42,13 @@ src/ui/  (presentation, namespace bloodterm; theme.blood = bloodterm.theme)
   toasts.blood    bottom-right toast stack
   widgets/        buttons, chips, dialog, fields, form, kbd, labels, note, progress,
                   segmented, switches, textarea, toast
-  shell/          view (global shortcuts), sidebar, tab_strip, content, launcher, host_list,
-                  status_bar, helpers, update_strip, update_confirm
+  shell/          view (global shortcuts, rep_shell_view handles), layout (limits/formulas,
+                  RepLayoutGeom, handles + drag badges), sidebar, tab_strip, content (4-side
+                  rep_content, terminal area, split panes), launcher, host_list, status_bar,
+                  helpers, update_strip, update_confirm
   auth/           screens, blocks, brand, helpers
-  sftp/           view, pane, queue (incl. drag ghost), inline_bar, header_toolbar, common
+  sftp/           view, pane, queue (incl. drag ghost), inline_bar, header_toolbar (full header
+                  Split / Maximize terminal, dock header maximize / close), common
   terminal/       status (Connecting / live status / surface root), demo_surface,
                   live_surface (vt grid + TermInput), helpers
   overlays/       scrim, settings (incl. Updates card), palette, known_hosts, split_menu +
@@ -62,8 +67,8 @@ libraries + platform (no UI imports)
 
 | Folder | `.blood` files | Lines | Role |
 |---|---:|---:|---|
-| `src/app/` | 56 | 24,245 | state, commands, demo/live/overlay/SFTP/live SSH/SFTP/forward/updater logic |
-| `src/ui/` | 73 | 20,071 | widgets, shell, auth, SFTP, terminal (demo + live), overlays, theme, motion |
+| `src/app/` | 57 | 26,102 | state, commands (incl. `layout:*` + drag state machine), demo/live/overlay/SFTP/live SSH/SFTP/forward/updater logic, `layout_tests` |
+| `src/ui/` | 74 | 21,471 | widgets, shell (incl. `layout.blood`), auth, SFTP, terminal (demo + live), overlays, theme, motion |
 | `src/updater/` | 15 | 5,078 | self-updater core (version, text, meta, verify, transport, state, stage, errors) + 6 test files |
 | `src/vault/` | 22 | 4,839 | encrypted vault, keychain, keygen, export |
 | `src/ssh/` | 12 | 3,554 | SSH-2/SFTP client, `direct-tcpip` tunnel, module tests |
@@ -71,7 +76,7 @@ libraries + platform (no UI imports)
 | `src/model/` | 4 | 512 | domain types/validation |
 | `src/platform/` | 2 | 785 | pure-Blood Win32 FFI + clipboard helpers |
 | `src/main.blood` | 1 | 35 | entry, fonts, `run_rep` |
-| **Total** | **189** | **59,671** | line counts include tests |
+| **Total** | **191** | **62,928** | line counts include tests |
 
 Namespaces:
 
@@ -83,8 +88,8 @@ Namespaces:
   and auth, ssh for live SSH/SFTP/tunnels, updater for the release contract and staged updates.
 
 Tests are sibling `*_tests.blood` files inside the owning folder plus `src/ssh/tests.blood`,
-`src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` — **43 test files, 195 tests**
-(41 of them in `src/updater/`).
+`src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` — **44 test files, 209 tests**
+(41 of them in `src/updater/`; 13 layout tests in `src/app/actions/layout_tests.blood`).
 
 ## How the app renders and updates
 
@@ -115,8 +120,11 @@ fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) // src/
    `rep_live_sftp_pump(s, do_io)`, `rep_live_forward_pump(s, do_io)` — then arms the tick timers
    (`rep_live_arm_tick`, `rep_live_sftp_arm_tick`, `rep_live_forward_arm_tick`) and the
    housekeeping timer (`rep_hk_arm`). After every message it runs `rep_upd_pump` (when not
-   snapshotting) and `rep_live_persist` (settings + workspace snapshots while unlocked). `needs`
-   declarations for `std.sys.*` / `WinSys` belong here, not in `src/ui/`.
+   snapshotting) and `rep_live_persist` (settings + workspace snapshots while unlocked). Since
+   v0.2.2 `rep_upd_pump` runs a queued updater operation only once `s.updater.op_ready` is set by
+   the deferred `updater:op` timer message, so the click turn paints "Checking for updates…" /
+   "Downloading…" before the synchronous work starts. `needs` declarations for `std.sys.*` /
+   `WinSys` belong here, not in `src/ui/`.
 3. **Demo vs live is a backend switch inside the app layer.** `RepState.demo` is chosen before the
    window opens (`src/app/args.blood`): **live is the default** — no arguments, `--replica-live` /
    `--live` (compatibility no-ops), and `--snap` / `--headless-render` without a demo flag all boot
@@ -127,15 +135,20 @@ fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) // src/
    (e.g. subtitle text, live-only error strips). Live persistence (`rep_live_persist`) runs after
    every update while unlocked and is skipped for demo.
 4. **Node ids are the UI contract.** Command strings (`host-editor:save`, `keychain:remove-confirm`,
-   `sftp:drag-end:1`, `settings-reduce-motion`, `settings-update-now`, `update:restart`, ...) are
-   shared between `src/ui/` and `src/app/`. `*_tests.blood` command tests call `rep_cmd`/`rep_edit`
-   on those ids, so a renamed id breaks a test instead of silently doing nothing. Unhandled ids are
-   ignored (e.g. the removed `settings-theme:*` / `toggle-theme`).
+   `sftp:drag-end:1`, `settings-reduce-motion`, `settings-update-now`, `update:restart`,
+   `layout:terminal`, `layout:split`, `layout:sftp`, `layout:dock:<right|left|bottom|top|0..3>`,
+   `layout:reset:<sidebar|dock|split>`, `layout:drag-start:<kind>:<x>:<y>`,
+   `layout:drag-move:<x>:<y>`, `layout:drag-end`, `layout:drag-cancel`, `split:terminal`,
+   `split:stack`, ...) are shared between `src/ui/` and `src/app/`. `*_tests.blood` command tests
+   call `rep_cmd`/`rep_edit` on those ids, so a renamed id breaks a test instead of silently doing
+   nothing. Unhandled ids are ignored (e.g. the removed `settings-theme:*` / `toggle-theme`).
 5. **Overlay draw order** is fixed in `src/ui/root.blood`: auth screen or shell (sidebar, tab strip,
    content, live update strip, status bar) → one active overlay inside the modal wrapper
    `rep-ov-host` (`overlay: true, blocks_input: true`) → toast layer `rep-toast-layer` on top.
-   Overlay modules split into `scrim` (shared `rep_ov_scrim`), a view root, and per-panel files;
-   their app handlers live under `src/app/overlays/`.
+   The shell's resize handles and drag size badge are drawn by `rep_layout_handles` inside the
+   `rep-body` stack (above the sidebar/main row, below overlays and toasts). Overlay modules split
+   into `scrim` (shared `rep_ov_scrim`), a view root, and per-panel files; their app handlers live
+   under `src/app/overlays/`.
 6. **Colours are pre-composited before they reach the engine.** Blood's renderer blends straight
    alpha in linear RGB while the CppTerm snapshots were authored with sRGB compositing, so
    translucent tokens are flattened over the known opaque backdrop with `gfx.blood`
@@ -162,6 +175,158 @@ Rules for new UI work:
   the cheap `.Cmd` pass and do blocking work in the `.Tick` pump so the UI paints the pending state
   first. Follow the `live_*` tick-guard pattern (`live_tick_armed`, `sftp_tick_armed`,
   `live_sftp.pending_tab_id`, `live_forward.intents`) when adding runtime work.
+
+## Shell layout (resize, dock, split)
+
+New in v0.2.2. `src/ui/shell/layout.blood` holds the pure state math and the resize-handle
+overlay; `src/app/actions/commands.blood` holds `rep_cmd_layout` (`layout:*`) and the drag state
+machine; `src/ui/shell/view.blood` (`rep_shell_view`), `src/ui/shell/content.blood`
+(`rep_content`, `rep_terminal_area`), `src/ui/sftp/view.blood` (`rep_files_dock_view(s, g, t,
+mut v)`) and the live PTY grid (`rep_live_grid_dims`) all consume the same `RepLayoutGeom`.
+
+### State and constants (`src/app/state.blood`)
+
+Added to `RepState`:
+
+- `sidebar_width: f32 = 292.0` (default `theme.SIDEBAR_W`); the painted width is 0 while
+  `sidebar_collapsed` is true, else clamped.
+- `files_dock_width: f32 = 0.0` (0 = auto) and `files_dock_height: f32 = 0.0` (0 = auto).
+- `files_dock_side: u8` — `REP_DOCK_RIGHT = 0`, `REP_DOCK_LEFT = 1`, `REP_DOCK_BOTTOM = 2`,
+  `REP_DOCK_TOP = 3` (default Right); out-of-range values normalize to Right
+  (`rep_dock_side_of`).
+- `split_ratio: f32 = 0.5`, `split_stacked: bool = false`.
+- Drag state: `layout_drag` (`REP_DRAG_NONE = 0`, `REP_DRAG_SIDEBAR = 1`, `REP_DRAG_DOCK = 2`,
+  `REP_DRAG_SPLIT = 3`), `layout_drag_start_x/y`, `layout_drag_base` (effective width/height/ratio
+  at press), `layout_drag_stored` (raw stored value at press, for Esc restore), `layout_drag_px/py`
+  (current pointer, drives the badge).
+
+The defaults reproduce the original geometry. All fields reset on live boot
+(`rep_live_boot_at`) and demo init (`rep_init_demo`).
+
+### Limits, clamps and formulas (`src/ui/shell/layout.blood`)
+
+- Sidebar: `REP_SIDEBAR_MIN_W = 220`, `REP_SIDEBAR_MAX_W = 420`, `REP_SIDEBAR_MIN_MAIN_W = 520`;
+  max = `clamp(winW - 520, 220, 420)`, effective width = `clamp(stored, 220, max)` (non-finite
+  values fall back to 292); drags store the rounded width.
+- Files dock (Right/Left): `REP_DOCK_MIN_W = 360`, `REP_DOCK_MAX_W = 720`,
+  `REP_DOCK_MIN_TERMINAL_W = 300`; bounds `hi = min(720, max(0, mainW - 300 - 1))`,
+  `lo = min(360, hi)`; auto width = `rep_default_dock_w(winW)` = `rep_files_dock_width(winW)` =
+  `round(clamp(windowW * 0.42, 480, 600))` (538 at 1280). Eligible side-by-side when
+  `mainW >= 360 + 300 + 1 = 661`.
+- Files dock (Top/Bottom): `REP_DOCK_MIN_H = 200`, `REP_DOCK_MAX_H = 420`,
+  `REP_DOCK_MIN_TERMINAL_H = 220`, `REP_DOCK_DEFAULT_H_FRAC = 0.38`; auto height =
+  `round(clamp(contentH * 0.38, 220, 420))` (276 at 1280×800); bounds
+  `hi = min(420, max(0, contentH - 220 - 1))`, `lo = min(200, hi)`; eligible when
+  `contentH >= 200 + 220 + 1 = 421`. When not eligible the old full-window SFTP fallback
+  (`show_sftp_full`) applies.
+- Split: `REP_SPLIT_MIN_RATIO = 0.25`, `REP_SPLIT_MAX_RATIO = 0.75`, `REP_SPLIT_MIN_PANE = 200`;
+  the ratio is clamped to 25%..75% and to `200 / (axis - 1)` .. `1 - 200 / (axis - 1)` when the
+  axis allows, else 0.5.
+- Hit zones: `REP_RESIZE_SIDEBAR_HIT = 8` (inside the sidebar's right edge),
+  `REP_RESIZE_DIV_HIT = 9` (straddling a 1 px divider).
+
+### Geometry (`RepSplitGeom`, `RepLayoutGeom`)
+
+`rep_layout_geom(s, win_w, win_h)` returns `RepLayoutGeom { win_w, win_h, side_w, body_h, main_w,
+content_h, dock_ok, dock_side, dock_w, dock_h, dock_x, dock_y, term_x, term_y, term_w, term_h,
+div_x, div_y, show_sftp_full, split: RepSplitGeom }`:
+
+- `side_w = rep_sidebar_w(s, win_w)` (0 collapsed), `main_w = winW - side_w`,
+  `body_h = winH - STATUS_H - rep_upd_strip_h(s)`, `content_h = body_h - TAB_STRIP_H`.
+- The dock is `dock_ok` when `s.files_dock && s.view is .Terminal && !s.tabs.is_empty()` and the
+  stored side is eligible; Right/Left put the dock pane beside the terminal (`dock_x` / `div_x`
+  ordered by side), Top/Bottom put it above/below with the divider spanning the main width;
+  otherwise `show_sftp_full = (s.view is .Sftp) || s.files_dock`.
+- `split = rep_split_geom_of(...)` is active only for two distinct resolved tabs in `.Terminal`
+  view inside the terminal area rect, with `RepSplitGeom { active, stacked, area_x/y/w/h,
+  ax/ay/aw/ah (first pane: left or top), bx/by/bw/bh (second pane: right or bottom), dx/dy (1 px
+  divider), ratio }`. Side-by-side: `left_w = trunc((area_w - 1) * ratio)`; stacked:
+  `top_h = trunc((area_h - 1) * ratio)`; the default 0.5 reproduces the previous 493|1|494 split
+  at 1280×800. `split.active` is cleared when `show_sftp_full`.
+
+### Draw and interaction
+
+- `rep_shell_view` computes `geom = rep_layout_geom(s, v.width(), v.height())`, passes
+  `geom.side_w` to `rep_sidebar`, passes `geom` to `rep_content`, and calls `rep_layout_handles(s,
+  geom, tsb, t, mut v)` inside the `rep-body` stack. The `rep-main` FLIP transition is
+  `MOTION_GLIDE` normally and `.Snap` while a sidebar drag is active.
+- `rep_content` builds the body from `geom`: Right/Left = row of `content-term`
+  (`.Fixed(g.term_w)`), 1 px `content-dock-div`, `content-dock` (`rep_files_dock_view(s, g, t,
+  mut v)`); Bottom/Top = column with `content-dock` fixed to `dock_h` and the divider 1 px high;
+  otherwise full-window `rep-content-sftp` (`rep_sftp_view`) or `rep_terminal_area`.
+  `rep_terminal_area` uses `geom.split` for the two pane rects (row side-by-side, column stacked,
+  1 px divider between).
+- `rep_layout_handles` (in `layout.blood`) draws nothing when there is no sidebar, dock or split
+  and no drag. It paints:
+  - **sidebar handle** at `side_w - 8` over the body height (8 px hit zone; resting hint is a
+    stepped 3-piece accent line on the hairline + 3×26 pill, hover brightens via `inherit_hover`;
+    while active a 7 px glow + 2 px accent line + 5×56 pill; sidebar accent token `tsb.accent`);
+  - **dock handle** (9 px across the divider, vertical for Right/Left, horizontal for Top/Bottom;
+    `t.accent`);
+  - **split handle** (9 px across `split.dx/dy`, vertical side-by-side, horizontal stacked);
+  - **drag badge** `rep_layout_badge_text` / `rep_layout_badge`: 24 px pill (`t.panel`,
+    `accent_line` border, MICRO text) positioned near the pointer and clamped to the window; texts
+    `Sidebar <n> px`, `Files <n> px`, `Split <a>/<b>`.
+- Each handle is a `rep_resize_handle` stack with `on_drag` emitting
+  `.Cmd("layout:drag-start:<kind>:<x>:<y>")` / `layout:drag-move:<x>:<y>` / `layout:drag-end` /
+  `layout:drag-cancel`, and an `on_input` click handler that emits `layout:reset:<kind>` on a
+  double click (`clicks >= 2`). `rep_shell_view` binds Escape to `layout:drag-cancel` while
+  `s.layout_drag != REP_DRAG_NONE`.
+- **Drag state machine** (`src/app/actions/commands.blood`): `rep_layout_drag_begin` ignores
+  handles that are not painted (collapsed sidebar, `!dock_ok`, inactive split) and stores base +
+  stored values; `rep_layout_drag_move` applies `sidebar = clamp(base + dx)`, dock Right
+  `base - dx`, Left `base + dx`, Bottom `base - dy`, Top `base + dy`, split
+  `base ± delta/(axis - 1)` (dx side-by-side, dy stacked); `layout:drag-end` clears the drag;
+  `layout:drag-cancel` restores the stored raw value; `layout:reset:<sidebar|dock|split>` sets
+  sidebar 292 / dock width+height 0 (auto) / split 0.5.
+
+### Commands, Split menu and SFTP headers
+
+- `rep_cmd_layout` handles `layout:terminal` (view `.Terminal`, `files_dock = false`),
+  `layout:split` (view `.Terminal`, `files_dock = true`, dock on stored side; narrow windows fall
+  back to full-window Files while `files_dock` stays on), `layout:sftp` (view `.Sftp`,
+  `files_dock = false`), `layout:dock:<side|0..3>` (set side, view `.Terminal`, `files_dock =
+  true`), the resets and drag commands. `layout:split` / `layout:sftp` / `layout:dock:*` with no
+  tabs toast `"Connect to a host first"`; any layout/dock choice closes an open `.SplitMenu`.
+  Legacy `split:terminal` (toggle two terminal panes) and `split:dock-files` (toggle dock /
+  full-window Files) are unchanged in `rep_cmd_split`; `split:stack` toggles `split_stacked` and
+  closes `.SplitMenu`. `Ctrl+Shift+S` (`shortcut:files-dock`) and `files-action` open the dock on
+  its stored side.
+- **Split menu** (`src/ui/overlays/split_menu.blood`, `rep_split_menu_view`): 324 px popover
+  (`REP_SMV_PANEL_W`), `x = w - 10 - pw`, `y = TAB_STRIP_H + 6 = 50`, `R_LG`, `shadow_dy 12`;
+  scrim `overlay:scrim`, `split:panel` swallow, Esc `overlay:close`. Items built by
+  `rep_smv_build_items`: (1) `split:terminal` "Split terminal", (2) `split:stack` "Stack panes top
+  and bottom" (checked when stacked), (3) `layout:terminal` "Maximize terminal", (4)
+  `layout:split` "Split terminal & Files", (5) `layout:sftp` "Maximize SFTP". Then the boxed
+  "Files dock position" section (`rep_smv_dock_section`): title, 4-way segmented rail Right /
+  Left / Bottom / Top (`layout:dock:<0..3>`, accent-soft plate gliding on `MOTION_TOUCH`), helper
+  "Where the Files dock sits beside the terminal." (or "Connect to a host first."). Footer:
+  `Ctrl Shift S` kbd + "toggles the Files dock". Total height ~407–441 px, fits 1280×800. Helpers
+  mirror C++ `buildItems` plus stacked/dock-side variants ("On — two stacked terminal panes…",
+  "On — Files docked to the left/right/below/above the terminal.", "On — full-window Files while
+  the window is narrow.").
+- **SFTP headers** (`src/ui/sftp/header_toolbar.blood`): `rep_sftp_header` (full view, h 54) has
+  right-aligned buttons "Split" (`layout:split`, `.Active` while `files_dock`) and "Maximize
+  terminal" (`layout:terminal`, `.Subtle`); the connection badge drops out when the title column
+  would get too tight. `rep_sftp_dock_header` (dock, h 48) has icon buttons maximize Files
+  (`layout:sftp`, `.ArrowRight`, 26×26) and close (`layout:terminal`, `.X`, 26×26).
+- **Files dock view** (`src/ui/sftp/view.blood`): `rep_files_dock_view(s, g, t, mut v)` takes the
+  `RepLayoutGeom` dock rect (`g.dock_x/y/w/h`) so content and drag/drop overlays work on all four
+  sides. `src/ui/sftp/pane.blood` degrades at compact heights: `pw <= 0` or `ph < 40` renders
+  nothing, shorter panes drop the file list first (header/breadcrumbs only).
+- **Live PTY grid:** `rep_live_grid_dims` derives pane dimensions from the same layout so the
+  remote PTY resize tracks sidebar resizes, dock side/width/height and split ratio/orientation.
+- **Known limits:** the resize cursor (EW/NS) is not wired (`ui` window `set_cursor` is
+  unreachable from draw/update callbacks); no gradient surface in `ui`, so the resting handle seam
+  is a stepped 3-piece accent line and hover only brightens (full-height line only while
+  dragging); Top/Bottom docks at the 276 px auto height leave ~78 px per SFTP pane (header +
+  breadcrumbs only until enlarged); double-click reset uses the engine's 400 ms / 4 pt window; no
+  single "reset whole layout" command (double-click each handle).
+- Tests: `src/app/actions/layout_tests.blood` (13 tests: clamp formulas, vertical bounds,
+  eligibility, badge text, geometry for the default + all four sides, split geometry, explicit
+  layouts and resets, drag state machine, boot/demo reset, render checks for handles, dock sides,
+  split rects, pointer drag/cancel/double-click, Split menu rows/dock rail/1280×800 fit, SFTP
+  header layout buttons).
 
 ## Live runtime modules (`src/app/live/`)
 
@@ -268,7 +433,7 @@ Functions: `rep_live_forward_pump(mut s, do_io)`, `_intent_start` / `_intent_sto
 
 Core (`bloodterm.updater`): `version.blood`, `text.blood`, `meta.blood`, `verify.blood`,
 `transport.blood`, `state.blood`, `stage.blood`, `errors.blood`, `updater.blood` (contract constants
-and limits: `APP_VERSION` `0.2.1`, `REPO_SLUG` `systemEDOM/bloodterm`, API/download/HTML URL
+and limits: `APP_VERSION` `0.2.2`, `REPO_SLUG` `systemEDOM/bloodterm`, API/download/HTML URL
 prefixes, `SHA256SUMS.txt` + `.sig`, payload naming, embedded pubkey, `updater-state.json`, 24 h
 throttle, 2 MiB API / 256 KiB manifest / 4 KiB notes / 256 MiB payload caps, 10 s connect, 60 s
 metadata, 600 s payload, 24 h check interval, `UNCONFIRMED_LAUNCH_LIMIT = 2`) plus 6 test files.
@@ -277,8 +442,9 @@ State (`s.updater`, `RepUpdaterState` in `state.blood`): `phase` (`REP_UPD_IDLE`
 `UP_TO_DATE` / `AVAILABLE` / `DOWNLOADING` / `READY` / `MANUAL` / `ERROR`), `version`, `message`,
 `detail`, `notes`, `html_url`, `strip_dismissed`, `restart_confirm`, `pending_sessions`,
 `candidate: Option<Candidate>`, `pending_op` (`NONE` / `CHECK_AUTO` / `CHECK_MANUAL` / `DOWNLOAD` /
-`RESTART`), `running`, `open_url_pending`, `exe_path`, `unlock_pending`, `auto_check_armed`,
-`disabled`. All defaults are idle so demo scenes and snapshots never touch the updater.
+`RESTART`), `op_ready` (bool, v0.2.2: set only by the deferred `updater:op` message),
+`running`, `open_url_pending`, `exe_path`, `unlock_pending`, `auto_check_armed`, `disabled`. All
+defaults are idle so demo scenes and snapshots never touch the updater.
 
 App runtime (`src/app/live/updater.blood`):
 
@@ -287,10 +453,16 @@ App runtime (`src/app/live/updater.blood`):
   `--scene`, `--demo`, `--replica`); `rep_upd_startup` runs the staged apply/relaunch step in
   `run_rep` (live interactive only).
 - After unlock, `confirm_healthy` runs and a throttled auto-check is scheduled via a 1.5 s deferred
-  `.Cmd("updater:auto-check")`. Commands enqueue an operation and arm `.Cmd("updater:op")`; the
-  `rep_update` pump (`rep_upd_pump`) paints the phase first, then runs the blocking core call
-  (sync system `curl.exe` via `std.sys.Process`; UI blocks for the duration: normal check < 2 s,
-  metadata cap 60 s, payload cap 600 s).
+  `.Cmd("updater:auto-check")`. Commands (`settings-update-now`, auto-check, download, restart)
+  enqueue an operation through `rep_upd_queue_op`: set `pending_op`, clear `op_ready`, set
+  `running = true`, and arm a 0 ms deferred `.Cmd("updater:op")` via `cmds.after(...)`.
+- **v0.2.2 `op_ready` latch:** `rep_upd_pump` returns early while `!s.updater.op_ready`, so the
+  queued op is not run in the same update as the click. The deferred `updater:op` message sets
+  `op_ready = true` on a later turn; the pump then runs the blocking core call (sync system
+  `curl.exe` via `std.sys.Process`; UI blocks for the duration: normal check < 2 s, metadata cap
+  60 s, payload cap 600 s). This lets "Checking for updates…" / "Downloading…" paint first, so
+  "Check again" no longer looks dead when the app is already up to date. Regression test:
+  `rlive_updater_tests` — "rep updater: pump waits for updater:op so Checking paints first".
 - Deferred updater commands `updater:op` / `updater:auto-check` run through the same `rep_update`
   dispatch; `RepMsg.Housekeep` stays the 500 ms housekeeping timer (toast sweep + minimize poll)
   and is independent of the updater.
@@ -325,7 +497,7 @@ root only while the vault is unlocked and `overlay is .None`:
 | `Cmd/Ctrl+K` | `search-trigger` | Palette (focuses query via `ui.Cmds.focus`) |
 | `Cmd/Ctrl+Shift+N` | `new-host` | New host editor |
 | `Cmd/Ctrl+Shift+L` | `lock-vault` | Lock vault |
-| `Cmd/Ctrl+Shift+S` | `shortcut:files-dock` | Toggle files dock (no tabs → no-op; `rep_cmd_shortcut`) |
+| `Cmd/Ctrl+Shift+S` | `shortcut:files-dock` | Toggle files dock on its stored side (no tabs → no-op; `rep_cmd_shortcut`) |
 | `Cmd/Ctrl+,` | `tool-settings` | Settings |
 | `Cmd/Ctrl+B` | `shortcut:sidebar` | Toggle sidebar (`rep_cmd_shortcut`) |
 | `Cmd/Ctrl+Tab` | `shortcut:next-tab` | Next tab (`rep_cmd_shortcut`, wraps, >1 tab) |
@@ -340,8 +512,10 @@ root only while the vault is unlocked and `overlay is .None`:
   query field gets focus through `ui.Cmds.focus`.
 - **Escape**: closes overlays; cancels confirm sub-states (host delete, keychain remove, known-host
   delete, snippet delete/run, forwarding delete, restart confirm, SFTP inline bar); cancels the
-  host-key prompt. Inside the modal overlay wrapper (`rep-ov-host`, `overlay: true,
-  blocks_input: true`) overlay keys win over base bindings.
+  host-key prompt; cancels an in-progress resize-handle drag and restores the stored width
+  (`layout:drag-cancel`, bound on the shell root while `layout_drag != REP_DRAG_NONE`). Inside the
+  modal overlay wrapper (`rep-ov-host`, `overlay: true, blocks_input: true`) overlay keys win over
+  base bindings.
 - **Enter**: focused overlay form fields submit (`rep_field_enter`, focus-owned).
 - **Live terminal**: `live_surface.blood` `on_input` consumes keys/text while focused (as C++
   `liveOnKey` precedes global shortcuts) and emits `.TermInput`; text, Enter/Backspace/Tab/Esc/
@@ -363,7 +537,9 @@ root only while the vault is unlocked and `overlay is .None`:
 - **Engine-native motion** (`src/ui/motion.blood`): four critically damped spring tokens — TOUCH
   0.14 s (switch knob, segmented indicator, tab fill, focus bars), PRESENCE 0.17 s (overlay layers,
   confirm bars, mount fades), RISE 0.20 s (toasts, launcher), GLIDE 0.26 s (`rep-main` FLIP X when
-  the sidebar collapses/expands). `rep_shell` passes `WindowSpec.motion = Instant` when
+  the sidebar collapses/expands, snapped to `.Snap` while the sidebar edge is dragged). The Split
+  menu's dock-position plate glides on `MOTION_TOUCH.enter`; the drag badge and handle visuals are
+  static (no track). `rep_shell` passes `WindowSpec.motion = Instant` when
   `settings.reduce_motion || snap`, otherwise `Full`; Instant snaps every track/spring/enter/exit
   fade to its end state (this is also what makes snapshot captures deterministic).
 - Animation roots: only the outermost newly mounted node animates (engine rule), so overlay layers,
@@ -414,17 +590,19 @@ the exact import list in `package.blood` `ffi.symbols` (**35 entries**) and link
 ## Testing, fixtures and captures
 
 - **Unit/integration tests:** `. .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 |
-  Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline` → **195/195**
-  (43 test files). Tests read the synthetic dev server's banner at `%TEMP%\opencode\devserver.out`
+  Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline` → **209/209**
+  (44 test files). Tests read the synthetic dev server's banner at `%TEMP%\opencode\devserver.out`
   and no-op when it is absent; a stale banner with the port closed makes them fail (re-run
   `scripts\dev-server.ps1` or delete the banner). Coverage includes: replica state/scene invariants
   for all 33 scenes (`app_tests.blood`), command/edit handlers (`action_cmd_tests.blood`, shortcut
-  and polish tests, overlay `*_tests.blood`, `sftp/*_tests.blood`), live settings/workspace
+  and polish tests, overlay `*_tests.blood`, `sftp/*_tests.blood`), shell layout/geometry/drag/
+  render/Split-menu tests (`actions/layout_tests.blood`, 13 tests), live settings/workspace
   encode/parse/boot/round-trip, live SSH/SFTP/forward/export/updater runtime tests
-  (`live/rlive_*_tests.blood`), vault store/keychain/keygen/export, crypto seal, SSH/SFTP/tunnel
-  against the dev server, and the updater core (`src/updater/*_tests.blood`, 41 tests, mock
-  transports). `blood check --offline` is clean. Use `BLOOD_NO_VERDICT_CACHE=1` to bypass cached
-  test verdicts.
+  (`live/rlive_*_tests.blood`, including the updater `op_ready` regression), vault
+  store/keychain/keygen/export, crypto seal, SSH/SFTP/tunnel against the dev server, and the
+  updater core (`src/updater/*_tests.blood`, 41 tests, mock transports). `blood check --offline`
+  is clean. Use `BLOOD_NO_VERDICT_CACHE=1` to bypass cached test verdicts. The Release workflow
+  runs the same check + tests on a runner without the dev server (banner-gated tests no-op).
 - **Fixtures:** demo data lives in `src/app/demo/data.blood` and `src/app/demo/scenes.blood`
   (`rep_init_demo`, `apply_scene` for 33 scenes, ported from CppTerm `app.cpp`); the demo terminal
   model (`terminal_model.blood`) supplies canned transcripts/prompt runs. Tests build explicit
@@ -438,7 +616,7 @@ the exact import list in `package.blood` `ffi.symbols` (**35 entries**) and link
   settled motion (`MotionPref.Instant`), 33 scenes. The final run
   `python scripts\verify_scenes.py --frames 4` captured 33/33 OK and compared 33/33 with
   `snapdiff.py` against the CppTerm snapshots (brand-string masks): pooled >tol8 **99.9818%**
-  (134,060,366 / 134,084,784), pooled >tol48 **43.6069%**.
+  (134,060,385 / 134,084,784), pooled >tol48 **43.6130%**.
 - **Snapshot diffs are not a colour parity gate** after Blood Charcoal: the palette intentionally
   differs from CppTerm, so the diff percentages are dominated by colour. Use captures to check
   rendering/scene wiring and layout regressions, not to assert pixel parity; the old pre-theme
@@ -455,8 +633,10 @@ demo scenes, settings (`app.settings.v1`) and workspace (`workspace.json`) persi
 keygen, live SSH tabs with the `vt` terminal surface, live SFTP browsing/transfers/mutations, live
 host/group/key/known-host/snippet/forward CRUD, `.bloodterm` export with native Save dialog, local
 `-L` forwarding with auto-start rules, global shortcuts/Esc/Enter handling, overlay exit ghosts,
-toast TTL sweep, SFTP drag ghost, and the signed updater (Settings card, 32 px strip, restart
-confirm, startup apply/rollback).
+toast TTL sweep, SFTP drag ghost, the shell layout (resizable sidebar / Files dock / terminal
+split, four dock sides, stacked split, Split menu, SFTP header layout buttons), the signed updater
+(Settings card, 32 px strip, restart confirm, startup apply/rollback, `op_ready` latch), and the
+GitHub Actions Release workflow (publish on tag push).
 
 Remaining, specific gaps:
 
@@ -468,6 +648,12 @@ Remaining, specific gaps:
   closes both directions.
 - **SFTP:** folder transfer unsupported; ephemeral quick-connect tabs require an open host session;
   one transfer per tick.
+- **Shell layout:** the resize cursor (EW/NS) is not wired (`ui` window `set_cursor` is unreachable
+  from draw/update callbacks); no gradient surface in `ui`, so the resting handle seam is a stepped
+  3-piece accent line and hover only brightens (full-height accent line only while dragging);
+  Top/Bottom docks at the auto 276 px height leave ~78 px per SFTP pane (header + breadcrumbs only
+  until enlarged); double-click reset uses the engine's 400 ms / 4 pt window; no single "reset
+  whole layout" command (double-click each handle: sidebar 292, dock auto, split 0.5).
 - **Auth / CRUD / export:** SSH agent auth, key import, passphrase-protected generated keys,
   snippet run/paste in live, saved hosts from quick connect, and live export import are not
   available and show their documented messages. Key delete works (`vault.delete_key`).
@@ -475,9 +661,10 @@ Remaining, specific gaps:
   for `v.scroll`, engine `Ephemera` scroll setters are unreachable from app code, and
   `VList.scroll_to` only applies to `v.list`.
 - **Updater:** the interactive GUI restart/relaunch path is not exercised end-to-end by
-  automation; synchronous curl blocks the UI after paint (check < 2 s normally, metadata cap 60 s,
-  payload cap 600 s); disabled in demo/snapshot/headless/`--list-scenes` and via
-  `BLOODTERM_NO_UPDATER=1`.
+  automation (v0.2.2 assets are built/signed/verified and uploaded as workflow artifacts by the
+  Release workflow; the tag push publishes); synchronous curl blocks the UI after paint (check
+  < 2 s normally, metadata cap 60 s, payload cap 600 s); disabled in
+  demo/snapshot/headless/`--list-scenes` and via `BLOODTERM_NO_UPDATER=1`.
 - **RAM:** no Settings low-memory toggle (env only).
 
 The README [Coverage](README.md#coverage) table is the source of truth for what is live, demo-only

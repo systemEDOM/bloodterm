@@ -3,7 +3,7 @@
 `target\bloodterm.exe` is a single self-contained PE32+ x86-64 Windows executable (PE optional-header
 magic `0x020B`, machine `0x8664`) built by the Blood **0.0.26** compiler from entry
 `bloodterm.main` (`src/main.blood`, package `bloodterm`, `package.blood`). The project is **pure
-`.blood`**: **189 `.blood` files / 59,671 lines** (including tests), no `.c`/`.h` sources, no
+`.blood`**: **191 `.blood` files / 62,928 lines** (including tests), no `.c`/`.h` sources, no
 `vendor/` folder and no C compiler step. The direct official Blood packages (6: `ui`, `ui.app`,
 `color`, `motion`, `vt`, `bsqlite`) are fetched from the registry through `.Blood` dependencies in
 `package.blood` and pinned in `package.lock` (**13 verified deps** in total, including transitive
@@ -19,14 +19,20 @@ and `GetSaveFileNameW` (native `.bloodterm` Save dialog), on top of the credenti
 environment, heap, window and RtlMoveMemory/RtlZeroMemory symbols. `comdlg32` was added to the link
 libs for the Save dialog. The manifest `windows: Windows { icon: "assets/icon.ico", product,
 description, company, copyright }` embeds icon group 1 (`ui`'s window class loads resource id 1)
-and the PE `VERSIONINFO` (file/product version `0.2.1`).
+and the PE `VERSIONINFO` (file/product version `0.2.2`).
 
-The toolchain lives outside the repo at `C:\Users\edom_\BloodProjects\bloodshot\v0.0.26`
-(`BLOOD_BIN`, `BLOOD_STD_STORE`) and is wired up by `scripts\env.ps1`; Clang 23 and the xwin
-CRT/SDK headers/libs still come from the older `bloodshot\repo\target\win` and
-`bloodshot\tools` paths (`INCLUDE`/`LIB`). The offline package cache lives at
-`%LOCALAPPDATA%\blood\cache\v1\pkgs`; the first `blood pkg lock`/build after a dependency change
-needs network, after which `--offline` works. Fonts are **not** embedded: `fonts_base()` loads the
+The toolchain is resolved by `scripts\env.ps1` in this order: (1) `$env:BLOOD_TOOLCHAIN_DIR`
+(install root containing `bin\blood.exe`; used by CI and custom installs), (2) the local dev
+toolchain `C:\Users\edom_\BloodProjects\bloodshot\v0.0.26` (this machine), (3)
+`%LOCALAPPDATA%\Programs\Blood` (official per-user installer). It sets `BLOOD_BIN` and
+`BLOOD_STD_STORE` from the resolved root. On the dev machine only (when that tree exists), Clang
+23 and the xwin CRT/SDK headers/libs from the older `bloodshot\repo\target\win` and
+`bloodshot\tools` paths are added (`PATH`, `CC`/`CXX`/`BLOOD_CC`, `INCLUDE`/`LIB`, `CPATH`,
+`LIBRARY_PATH`, `WGPU_HOME`); on other machines (e.g. GitHub Actions Windows runners with MSVC +
+LLVM) the caller's compiler environment is left untouched, which is what makes the Release
+workflow portable. The offline package cache lives at `%LOCALAPPDATA%\blood\cache\v1\pkgs`; the
+first `blood pkg lock`/build after a dependency change needs network, after which `--offline`
+works. Fonts are **not** embedded: `fonts_base()` loads the
 7 Montserrat / JetBrains Mono faces at runtime from `assets\fonts\` (cwd-relative, then
 `..\assets\fonts\`, then the absolute `C:\Users\edom_\BloodProjects\bloodterm\assets\fonts\`
 fallback). All 7 faces are genuinely used.
@@ -65,14 +71,14 @@ GUI (2), so no console window opens.
 | Property | Value |
 |---|---|
 | Path | `target\bloodterm.exe` (only file in `target\`) |
-| Size | **7,293,952 B** (~6.96 MiB) |
-| Format | PE32+ x86-64, subsystem **2** (Windows GUI), `VERSIONINFO` 0.2.1 (BloodTerm), icon group 1 from `assets/icon.ico` |
+| Size | **7,330,304 B** (~6.99 MiB) |
+| Format | PE32+ x86-64, subsystem **2** (Windows GUI), `VERSIONINFO` 0.2.2 (BloodTerm), icon group 1 from `assets/icon.ico` |
 | Produced by | `scripts\build.ps1 -Release` (`blood build bloodterm.main --release --opt z --lto full`, then PE subsystem patch 3 -> 2) |
-| Build time | ~65 s warm, ~107 s cold |
+| Build time | ~74 s warm, ~107 s cold |
 | Dependencies | 6 direct `.Blood` deps (`ui`, `ui.app`, `color`, `motion`, `vt`, `bsqlite`); `package.lock` resolves 13 verified deps |
 | Headless scene capture | `--scene NAME --headless-render <png> --frames 4` -> exit 0, 2560x1600 RGBA PNG (silent by default) |
-| Scene verification | `python scripts\verify_scenes.py --frames 4` -> 33/33 captured OK, 33/33 compare OK, pooled >tol8 99.9818% (134,060,366 / 134,084,784), pooled >tol48 43.6069% (expected colour diffs) |
-| Tests | **195/195** (`blood test --offline`, `BLOOD_NO_VERDICT_CACHE=1`, with the synthetic dev server running): 43 test files |
+| Scene verification | `python scripts\verify_scenes.py --frames 4` -> 33/33 captured OK, 33/33 compare OK, pooled >tol8 99.9818% (134,060,385 / 134,084,784), pooled >tol48 43.6130% (expected colour diffs) |
+| Tests | **209/209** (`blood test --offline`, `BLOOD_NO_VERDICT_CACHE=1`, with the synthetic dev server running): 44 test files |
 
 Older figures (the earlier two-app builds, P0.5 sizes, dev-build sizes, `--legacy`, the removed
 `--snap`/`--headless-still` capture flags) are historical; the README's historical notes keep them
@@ -90,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Release
 Runs `blood build bloodterm.main -o target\bloodterm.exe --release --opt z --lto full`, then
 rewrites `OptionalHeader.Subsystem` from 3 (console, what Blood emits) to 2 (Windows GUI) in place
 and prints `patched PE subsystem -> Windows GUI (2): ...`. Double-clicking the result opens only the
-BloodTerm window. Measured: **7,293,952 B** (~6.96 MiB), ~65 s warm build / ~107 s cold build.
+BloodTerm window. Measured: **7,330,304 B** (~6.99 MiB), ~74 s warm build / ~107 s cold build.
 Rebuilds are not byte-reproducible (hashes differ), but the size matches.
 
 ### 2. Custom output, entry, opt/LTO
@@ -161,9 +167,11 @@ release binary with the dev one. The dev size/time has not been re-measured on t
 & $env:BLOOD_BIN build bloodterm.main -o "$env:TEMP\opencode\bloodterm-manual.exe" --release --opt z --lto full
 ```
 
-`scripts\env.ps1` only sets the toolchain environment (`PATH` for Clang/Blood, `CC`/`CXX`,
-`INCLUDE`/`LIB` — still the old xwin paths, plus `CPATH`, `LIBRARY_PATH`, `WGPU_HOME`, `BLOOD_BIN`,
-`BLOOD_STD_STORE`, `BLOOD_CC`). It does no patching, so a manual build is a **console-subsystem
+`scripts\env.ps1` only sets the toolchain environment (`PATH` for Blood plus the resolved
+`BLOOD_BIN` / `BLOOD_STD_STORE`; on the dev machine only, when the dev tree exists, it also adds
+Clang 23 and the old xwin headers/libs via `CC`/`CXX`/`BLOOD_CC`, `INCLUDE`/`LIB`, `CPATH`,
+`LIBRARY_PATH`, `WGPU_HOME`; on CI/other machines the caller's MSVC/LLVM environment is left
+untouched). It does no patching, so a manual build is a **console-subsystem
 (3)** exe: launching it opens a console window next to the app, and closing that console kills the
 app. Prefer the script. If you must patch by hand, flip the `u16` at `pe + 24 + 68` (`pe = int32 at
 0x3C`) from 3 to 2, exactly as `build.ps1` does. Add `--offline` after the dependency cache is warm.
@@ -175,7 +183,7 @@ app. Prefer the script. If you must patch by hand, flip the `u16` at `pe + 24 + 
 & $env:BLOOD_BIN check --offline          # clean
 & $env:BLOOD_BIN build -h                 # compiler help / flags
 
-# Full test suite (195/195) needs the synthetic dev server running in the same shell command
+# Full test suite (209/209) needs the synthetic dev server running in the same shell command
 & .\scripts\dev-server.ps1 -Port 2222 | Out-Null
 $env:BLOOD_NO_VERDICT_CACHE = '1'         # uncached verdicts (`blood test -h`)
 & $env:BLOOD_BIN test --offline
@@ -189,13 +197,15 @@ powershell -ExecutionPolicy Bypass -File scripts\blood.ps1 test --offline
   `& $env:BLOOD_BIN @args` and returns its exit code. Drop `--offline` on the first run after a
   dependency change so the registry can be reached; `package.lock` pins every `.Blood` dep (13
   verified deps, cache at `%LOCALAPPDATA%\blood\cache\v1\pkgs`).
-- **Tests:** 43 test files, **195 tests**. Sibling `*_tests.blood` files cover state/scene
-  invariants, commands/edits, shortcuts, polish, overlays, SFTP, live settings/workspace/SSH/SFTP/
-  forward/updater/export, vault, crypto and the updater core (version, text, meta, verify, state,
-  stage — 41 tests in `src/updater/`); `src/ssh/tests.blood`, `src/ssh/sftp_tests.blood` and
+- **Tests:** 44 test files, **209 tests**. Sibling `*_tests.blood` files cover state/scene
+  invariants, commands/edits, shortcuts, polish, overlays, SFTP, shell layout
+  (`src/app/actions/layout_tests.blood`, 13 tests: clamp formulas, geometry, drag state machine,
+  render/handle nodes, Split menu), live settings/workspace/SSH/SFTP/forward/updater/export, vault,
+  crypto and the updater core (version, text, meta, verify, state, stage — 41 tests in
+  `src/updater/`); `src/ssh/tests.blood`, `src/ssh/sftp_tests.blood` and
   `src/ssh/tunnel_tests.blood` add the SSH/SFTP/tunnel module tests. Use
   `BLOOD_NO_VERDICT_CACHE=1` to bypass cached verdicts.
-- **Synthetic dev server (required for 195/195):** start it in the same shell command:
+- **Synthetic dev server (required for 209/209):** start it in the same shell command:
 
   ```powershell
   . .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline
@@ -285,7 +295,7 @@ exited before capture. It needs an interactive, unlocked desktop; for replica sc
 **CppTerm snapshot diffs are not a meaningful parity gate.** After the move to the Blood Charcoal
 dark theme (and the replica's hand-built widgets), the replica's colours intentionally differ from
 the CppTerm reference snapshots, so pixel-over-tolerance percentages are dominated by palette
-differences (the final run reports pooled >tol8 99.9818%, >tol48 43.6069%). The captures still
+differences (the final run reports pooled >tol8 99.9818%, >tol48 43.6130%). The captures still
 validate rendering and scene wiring (exit 0, 2560x1600 PNG, every scene renders, layout/geometry
 regressions are visible in the diff images). Treat the diff table as diagnostic only; the old
 pre-theme `empty-hosts` baseline from P0.5 is superseded and should not be quoted as a current
@@ -311,8 +321,9 @@ python scripts\verify_scenes.py --scenes palette --extra-mask 100,200,300,40 --f
 ```
 
 - **Status:** final verification run (`python scripts\verify_scenes.py --frames 4`) captured
-  **33/33 scenes OK** and compared **33/33** (exit 0, 2560x1600 PNG each; pooled >tol8 99.9818%,
-  pooled >tol48 43.6069%, expected colour diffs). It does not assert colour parity with CppTerm —
+  **33/33 scenes OK** and compared **33/33** (exit 0, 2560x1600 PNG each; pooled >tol8 99.9818%
+  (134,060,385 / 134,084,784), pooled >tol48 43.6130%, expected colour diffs). It does not assert
+  colour parity with CppTerm —
   only that every capture/compare ran (and optionally that no scene exceeds `--fail-over`).
 - **Scene list:** base names of `*.png` in `--ref-dir` (default
   `C:\Users\edom_\CLionProjects\cppterm\snapshots`), sorted; `--scenes a,b,c` selects/filters a subset
@@ -364,9 +375,9 @@ Measured on the final build (windowed, `--scene workspace`, 6 s settle):
 
 | Configuration | WorkingSet64 | PrivateMemorySize64 | WorkingSetPrivate ("Memoria") |
 |---|---:|---:|---:|
-| Default (`BLOOD_UI_CLEARTYPE=0`, native D3D12) | 91.5 MB | 102.5 MB | **64.1 MB** |
-| `BLOODTERM_LOW_MEMORY=1` (WARP) | 73.0 MB | 82.4 MB | **41.4 MB** |
-| `BLOOD_UI_CLEARTYPE=1` (ClearType RGBA atlas on) | 123.7 MB | 151.0 MB | 96.3 MB |
+| Default (`BLOOD_UI_CLEARTYPE=0`, native D3D12) | 91.6 MB | 102.6 MB | **64.1 MB** |
+| `BLOODTERM_LOW_MEMORY=1` (WARP) | 73.7 MB | 88.4 MB | **42.0 MB** |
+| `BLOOD_UI_CLEARTYPE=1` (ClearType RGBA atlas on) | 123.7 MB | 151.0 MB | 96.2 MB |
 
 Working-set trim: the live 500 ms housekeeping timer polls `win_main_window_minimized` (`IsIconic`)
 and on the not-minimized -> minimized transition calls `win_trim_working_set` (`K32EmptyWorkingSet`
@@ -388,54 +399,104 @@ app's built-in default applies. Other options: `-Exe <path>`, `-SettleSeconds <s
 `-StartupTimeoutSeconds <s>` (default 20), `-KeepOpen`.
 
 Reading the numbers: Task Manager "Memoria" is the private working set, so the default replica is
-**64.1 MB** (96.3 MB with ClearType forced on, 41.4 MB with WARP). Upstream v0.0.26 engine caps,
+**64.1 MB** (96.2 MB with ClearType forced on, 42.0 MB with WARP). Upstream v0.0.26 engine caps,
 atlas and caches are larger than the old vendor-patched fork, which is why the default is higher
-than the old fork; WARP (~41 MB) is the low-memory option, but it is CPU-rendered — animations and
+than the old fork; WARP (~42 MB) is the low-memory option, but it is CPU-rendered — animations and
 window resizes are slow there. There is no Settings toggle for low-memory mode.
 
 ## Release packaging and signing
 
 The in-app updater consumes GitHub release assets from the public repo `systemEDOM/bloodterm`
 (latest API `https://api.github.com/repos/systemEDOM/bloodterm/releases/latest`; stable tags
-`vX.Y.Z` only). The published **v0.2.1** release at
-<https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.1> carries:
+`vX.Y.Z` only). The current version is **0.2.2**; the **v0.2.2** release at
+<https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2> is published by the GitHub Actions
+Release workflow when tag `v0.2.2` is pushed, with these four assets:
 
-- `bloodterm-0.2.1-windows-x64-updater-payload.bin` (raw exe bytes; the in-app payload),
-- `BloodTerm-0.2.1-x64.exe` (manual single-file download; same exe, not fetched by the updater),
-- `SHA256SUMS.txt` (204 B; LF lines `<64 lowercase hex>  <filename>`),
+- `bloodterm-0.2.2-windows-x64-updater-payload.bin` (raw exe bytes; the in-app payload),
+- `BloodTerm-0.2.2-x64.exe` (manual single-file download; same exe, not fetched by the updater),
+- `SHA256SUMS.txt` (LF lines `<64 lowercase hex>  <filename>`),
 - `SHA256SUMS.txt.sig` (64 B raw Ed25519 signature over the exact manifest bytes).
+
+The previous release **v0.2.1** at
+<https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.1> keeps its 0.2.1 assets
+(`bloodterm-0.2.1-windows-x64-updater-payload.bin`, `BloodTerm-0.2.1-x64.exe`, `SHA256SUMS.txt`
+204 B, `SHA256SUMS.txt.sig` 64 B); the local `dist\` still holds those four v0.2.1 files from the
+earlier manual packaging.
 
 The embedded release public key is
 `fb339d19fbad297339624e654d4126921ba8ae0e5862e906b2730ee52ef87f3d`
 (`RELEASE_SIGNING_PUBKEY_HEX` in `src/updater/updater.blood`). The matching **private seed is kept
 offline outside the repository and is never committed, printed, logged or written by the scripts**.
+On GitHub it is stored as the repository secret **`UPDATE_SIGNING_KEY`** (the Release workflow
+passes it to `package-release.ps1` as `BLOODTERM_UPDATE_SIGNING_KEY`).
+
+### GitHub Actions Release workflow
+
+`.github/workflows/release.yml` (job `windows-x64`, `runs-on: windows-latest`, `shell: pwsh`,
+`permissions: contents: write`, concurrency group `release-${{ github.ref }}`):
+
+- **Triggers:** `workflow_dispatch` (build, test, package, sign and upload the four files as
+  workflow artifacts; **no** GitHub release is created) and `push` of tags `v*` (the same steps
+  plus `gh release create "$tag" <4 assets> --repo ... --title "BloodTerm $tag" --generate-notes
+  --latest`).
+- **Steps:** (1) `actions/checkout@v4`; (2) `ilammy/msvc-dev-cmd@v1` (MSVC developer environment);
+  (3) install Blood **0.0.26** from `https://blood-lang.org/install.ps1`
+  (`-Version 0.0.26 -InstallRoot <runner temp>\blood -NoPathUpdate -SkipDoctor`) and export
+  `BLOOD_TOOLCHAIN_DIR=<root>` (LLVM is added to `PATH` when present); (4)
+  `python -m pip install cryptography` (for `scripts\sign-release.py`); (5) `actions/cache@v4` for
+  `%LOCALAPPDATA%\blood\cache`, keyed on `hashFiles('package.lock')`; (6) version validation —
+  `package.blood` version must equal `APP_VERSION` and `REP_SET_VERSION`, and on a tag push the tag
+  must be `v<version>`; (7) `blood pkg fetch`, `blood check --offline`,
+  `BLOOD_NO_VERDICT_CACHE=1 blood test --offline` (via dot-sourced `scripts\env.ps1`; the
+  dev-server-gated tests no-op without the synthetic dev server banner); (8)
+  `scripts\package-release.ps1 -Version <version>` with
+  `BLOODTERM_UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}` (fails if the secret is empty;
+  the script signs and then verifies the manifest); (9) `actions/upload-artifact@v4` uploads
+  `dist/*` as `bloodterm-<version>-windows-x64`; (10) on tag pushes only, `gh release create`
+  publishes the GitHub release with the four assets.
+- A `workflow_dispatch` test run succeeded: Blood 0.0.26 install, dependency fetch, tests, Release
+  build, signed + verified manifest, and the workflow artifacts were uploaded.
+- `scripts\env.ps1` is CI-portable: it resolves the toolchain as `BLOOD_TOOLCHAIN_DIR` -> local dev
+  `bloodshot\v0.0.26` -> `%LOCALAPPDATA%\Programs\Blood`, and only applies the local LLVM/xwin
+  header/lib overrides when that dev tree exists (so the runner's MSVC + LLVM environment is left
+  intact).
+- `.gitattributes` keeps text sources LF (`* text=auto eol=lf`) and marks binaries (`*.ttf`,
+  `*.ico`, `*.png`, `*.jpg`, `*.exe`, `*.bin`, `*.zip`, `*.pdf`).
 
 ### Version bump checklist
 
-Update these together before packaging a release:
+Update these together before releasing:
 
 1. `package.blood` -> `Package { version: "X.Y.Z" }` (also the PE `VERSIONINFO`).
 2. `src/updater/updater.blood` -> `pub const APP_VERSION: str = "X.Y.Z"` (update baseline and
    `User-Agent`).
-3. `REP_SET_VERSION` in `src/ui/overlays/settings.blood` (the Settings card/about label).
-4. Version assertions in `src/updater/version_tests.blood` (`APP_VERSION`, `user_agent()`, and the
+3. `REP_SET_VERSION` in `src/ui/overlays/settings.blood` (the Settings card / about label; also
+   validated by the Release workflow).
+4. `REP_AUTH_VERSION` in `src/ui/auth/helpers.blood` (the auth-screen version footer; not checked
+   by the workflow, keep it in sync by hand).
+5. The default `-Version` in `scripts\package-release.ps1` (currently `0.2.2`).
+6. Version assertions in `src/updater/version_tests.blood` (`APP_VERSION`, `user_agent()`, and the
    manifest test asset names if they carry the version).
-5. Rebuild, package, tag `vX.Y.Z`, and attach all four assets. The updater only considers releases
-   newer than `APP_VERSION`, with the exact payload asset name for the candidate version.
+7. Push `main`, then tag `vX.Y.Z` and push the tag. The Release workflow builds, tests, signs and
+   publishes the GitHub release; the repository secret `UPDATE_SIGNING_KEY` must exist. Manual
+   local equivalent: run `scripts\package-release.ps1 -Version X.Y.Z` with
+   `BLOODTERM_UPDATE_SIGNING_KEY` set, then attach all four `dist\` assets to a release. A
+   `workflow_dispatch` run is a no-publish dry run. The updater only considers releases newer than
+   `APP_VERSION`, with the exact payload asset name for the candidate version.
 
 ### Packaging with `scripts\package-release.ps1`
 
 ```powershell
 # build (unless -SkipBuild) + copy + manifest; signs when the seed env var is set
 $env:BLOODTERM_UPDATE_SIGNING_KEY = '<43-char unpadded base64url Ed25519 seed>'
-powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.2.1
+powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.2.2
 Remove-Item Env:\BLOODTERM_UPDATE_SIGNING_KEY
 
 # reuse the existing target\bloodterm.exe
-powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.2.1 -SkipBuild
+powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.2.2 -SkipBuild
 ```
 
-- Parameters: `-Version` (default `0.2.1`, must be `MAJOR.MINOR.PATCH` without leading zeros or a
+- Parameters: `-Version` (default `0.2.2`, must be `MAJOR.MINOR.PATCH` without leading zeros or a
   `v`) and `-SkipBuild` (reuse `target\bloodterm.exe`; fails if it is missing).
 - The script copies `target\bloodterm.exe` to
   `dist\bloodterm-<version>-windows-x64-updater-payload.bin` and
@@ -459,9 +520,11 @@ powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.
     `<manifest>.sig`);
   - `verify <SHA256SUMS.txt> [<SHA256SUMS.txt.sig>]` — verify with the embedded pubkey;
   - exit codes `0` success, `1` failure (including verify mismatch), `2` usage error.
-- Current `dist\` holds the four v0.2.1 artifacts
+- Local `dist\` currently holds the four **v0.2.1** artifacts from the earlier manual packaging
   (`bloodterm-0.2.1-windows-x64-updater-payload.bin`, `BloodTerm-0.2.1-x64.exe`,
-  `SHA256SUMS.txt` 204 B, `SHA256SUMS.txt.sig` 64 B).
+  `SHA256SUMS.txt` 204 B, `SHA256SUMS.txt.sig` 64 B). The v0.2.2 files are produced into `dist\`
+  by the Release workflow on the runner (and uploaded as workflow artifacts / the GitHub release
+  assets).
 
 ### Updater runtime notes
 
@@ -476,21 +539,29 @@ powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.
 - Env kill switch: **`BLOODTERM_NO_UPDATER=1`** (legacy `CPPTERM_NO_UPDATER` accepted as fallback).
   The updater is also skipped for demo/scene, `--snap`, `--headless-render`, `--frames` and
   `--list-scenes` runs.
+- **Deferred op + `op_ready` latch (v0.2.2 fix):** commands queue an operation and arm a deferred
+  `updater:op` timer (`cmds.after(0 ms, .Cmd("updater:op"))`); `RepUpdaterState.op_ready` stays
+  false until that message arrives, so `rep_upd_pump` skips the queued check/download/restart on
+  the click turn. The "Checking for updates…" / "Downloading…" state therefore paints first, and
+  "Check again" no longer looks dead when the app is already up to date (previously the synchronous
+  curl ran in the same update as the click). Regression test: "rep updater: pump waits for
+  updater:op so Checking paints first" in `src/app/live/rlive_updater_tests.blood`.
 - Sync curl runs deferred after the painting phase; the UI blocks for the curl duration (normal
   check < 2 s, metadata cap 60 s, payload cap 600 s).
 - Core is offline-tested via mock transports (41 tests in `src/updater/`); real GitHub release
-  assets are published and verified; the interactive GUI updater/restart path is not exercised
-  end-to-end by automation.
+  assets exist for v0.2.1 (published and verified) and v0.2.2 (built, signed, verified and uploaded
+  as workflow artifacts by the Release workflow; the tag push publishes them); the interactive GUI
+  updater/restart path is not exercised end-to-end by automation.
 
 ## Pros and cons per mode
 
-Current size and memory are from the 2026-12-29 measurements (7,293,952 B release; `--scene
-workspace` 6 s settle); build time is ~65 s warm / ~107 s cold. P0.5 measurements that were not
+Current size and memory are from the 2026-12-29 measurements (7,330,304 B release; `--scene
+workspace` 6 s settle); build time is ~74 s warm / ~107 s cold. P0.5 measurements that were not
 repeated for the current target are marked historical.
 
 | Mode | Exe size | Build time | Runtime | Memory | Debuggability | AV / UPX risk | Use for |
 |---|---|---|---|---|---|---|---|
-| **Release native** (`-Release`) | **7,293,952 B** (~6.96 MiB) | ~65 s warm, ~107 s cold | Fast; headless capture exits 0 (see verify) | `--scene workspace`, 6 s: 91.5 MB WS / 102.5 MB private bytes / **64.1 MB private WS**; WARP opt-in: 73.0 / 82.4 / **41.4 MB** | Optimized, no debug checks | None (no packer); lowest false-positive risk | **Recommended**: the `target\bloodterm.exe` to ship and run daily |
+| **Release native** (`-Release`) | **7,330,304 B** (~6.99 MiB) | ~74 s warm, ~107 s cold | Fast; headless capture exits 0 (see verify) | `--scene workspace`, 6 s: 91.6 MB WS / 102.6 MB private bytes / **64.1 MB private WS**; WARP opt-in: 73.7 / 88.4 / **42.0 MB** | Optimized, no debug checks | None (no packer); lowest false-positive risk | **Recommended**: the `target\bloodterm.exe` to ship and run daily |
 | **Release + UPX** (`-Release -Upx`) | Not re-measured on the 7.3 MB target (P0.5 packing was historical) | Compile + `--best --lzma` pass | Same code after unpack; extra launch overhead observed on P0.5 | Not measured (image unpacked at load; runtime dominated by engine caches) | Harder: packed image, needs the unpacked twin to debug | Packed exe can trip AV heuristics (script comment); off by default, not kept | Only when the smaller download matters and AV/SmartScreen flags are acceptable |
 | **Dev** (`-Dev`) | Not re-measured on the current tree (P0.5 dev size was historical) | Not re-measured (P0.5 was faster) | Slower than release (P0.5 observed ~50% slower captures) | Not measured | **Best**: unoptimized `--dev` profile keeps debug checks/assertions | None, but a large debug binary | Development and bug hunting; never for distribution |
 | **Manual `blood build`** (no script) | Same as release with `--opt z --lto full` | Slightly shorter (no patch step) | Same as release with the same flags | Same as release | Same as release | None, but **console subsystem 3**: an extra console window opens and closing it kills the app | Compiler experiments and custom flags only; patch the subsystem or use the script for real targets |
@@ -505,20 +576,20 @@ Notes:
 ## Verify the current target
 
 ```powershell
-(Get-Item target\bloodterm.exe).Length                                  # 7293952
+(Get-Item target\bloodterm.exe).Length                                  # 7330304
 $b = [IO.File]::ReadAllBytes('target\bloodterm.exe'); $pe = [BitConverter]::ToInt32($b, 0x3C)
 [BitConverter]::ToUInt16($b, $pe + 24 + 68)                             # 2 = Windows GUI
 (Get-Item target\bloodterm.exe).VersionInfo | Format-List FileVersion, ProductName, CompanyName, FileDescription
 .\target\bloodterm.exe --list-scenes | Out-Host                         # 33 scene names
 .\target\bloodterm.exe --scene workspace --headless-render "$env:TEMP\opencode\check.png" --frames 4 | Out-Host
 # exit 0; check.png is a 2560x1600 RGBA PNG
-(Get-ChildItem src -Recurse -Filter *.blood).Count                      # 189
-(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 59671
+(Get-ChildItem src -Recurse -Filter *.blood).Count                      # 191
+(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 62928
 ```
 
 ## Troubleshooting
 
-- **Tests fail or hang with dev-server errors (`195/195` expected):** the synthetic dev server
+- **Tests fail or hang with dev-server errors (`209/209` expected):** the synthetic dev server
   must be running when `blood test` runs. Start it in the same shell command:
   `. .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline`.
   If `dev_server.exe` is missing, build it from `C:\Users\edom_\RustProjects\rustyterm` with
@@ -558,11 +629,21 @@ $b = [IO.File]::ReadAllBytes('target\bloodterm.exe'); $pe = [BitConverter]::ToIn
 - **Package-release `-SkipBuild` fails:** `target\bloodterm.exe` is missing; run
   `scripts\build.ps1 -Release` first or omit `-SkipBuild`. `-Version` must match the version in
   `package.blood`/`APP_VERSION` for an updatable release.
+- **Release workflow fails on version validation:** `package.blood`, `APP_VERSION`
+  (`src/updater/updater.blood`) and `REP_SET_VERSION` (`src/ui/overlays/settings.blood`) must all
+  equal the tag (`vX.Y.Z` needs `X.Y.Z`); also bump `REP_AUTH_VERSION` and the default `-Version`
+  in `scripts\package-release.ps1`. **Fails with "UPDATE_SIGNING_KEY repository secret is not
+  set":** configure the repository secret with the offline Ed25519 seed (never commit or print
+  it).
+- **Toolchain not found by `scripts\env.ps1`:** set `BLOOD_TOOLCHAIN_DIR` to an install root that
+  contains `bin\blood.exe` (resolution order: `BLOOD_TOOLCHAIN_DIR` -> dev
+  `bloodshot\v0.0.26` -> `%LOCALAPPDATA%\Programs\Blood`). Local LLVM/xwin overrides apply only on
+  the dev machine.
 
 ## Historical figures (superseded)
 
 - Pre-`src/legacy` removal and P0.5 two-app builds, their exe sizes, build times, UPX results and
-  old test counts are superseded by the current 7,293,952 B single app and 195 tests.
+  old test counts are superseded by the current 7,330,304 B single app and 209 tests.
 - The old vendor-patched `ui` fork's memory numbers, the P0.5 masked `empty-hosts` snapshot
   baseline, and the pre-replica RustyTerm parity percentages belong to earlier code; see the
   README historical notes.
