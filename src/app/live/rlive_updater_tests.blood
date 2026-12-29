@@ -83,7 +83,7 @@ fn rupt_old_exe() -> Vec<u8> {
 }
 
 fn rupt_new_exe() -> Vec<u8> {
-    let v: Vec<u8> = b"new-exe-bytes-0.2.2"
+    let v: Vec<u8> = b"new-exe-bytes-0.2.3"
     v
 }
 
@@ -203,8 +203,8 @@ fn rupt_run_download_keyed(
 // ---------------------------------------------------------------------------
 // Release JSON + candidate fixtures
 // ---------------------------------------------------------------------------
-const RUPT_BASE: str = "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/"
-const RUPT_ASSET: str = "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+const RUPT_BASE: str = "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.3/"
+const RUPT_ASSET: str = "bloodterm-0.2.3-windows-x64-updater-payload.bin"
 
 fn rupt_asset_json(name: str, size: u64) -> str {
     "{\"name\":\"${name}\",\"browser_download_url\":\"${RUPT_BASE}${name}\",\"size\":${size}}"
@@ -228,10 +228,10 @@ fn rupt_release_json(tag: str, draft: bool, assets: str, body: str) -> str {
 
 fn rupt_candidate() -> bloodterm.updater.Candidate {
     bloodterm.updater.Candidate {
-        version: "0.2.2".clone(),
-        tag: "v0.2.2".clone(),
+        version: "0.2.3".clone(),
+        tag: "v0.2.3".clone(),
         notes: "line1\nline2".clone(),
-        html_url: "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone(),
+        html_url: "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3".clone(),
         asset_name: RUPT_ASSET.clone(),
         asset_url: "${RUPT_BASE}${RUPT_ASSET}",
         checksums_url: "${RUPT_BASE}SHA256SUMS.txt",
@@ -487,13 +487,13 @@ test "rep updater: check command, later, guards and dispatch" {
 
         // update:later hides the strip for this session only; Ready state stays staged.
         s.updater.phase = REP_UPD_READY
-        s.updater.version = "0.2.2".clone()
+        s.updater.version = "0.2.3".clone()
         assert rep_upd_strip_visible(s)
         let later_cmds = ui.Cmds.new<RepMsg>()
         assert rep_cmd_updater(mut s, "update:later", mut later_cmds)
         assert s.updater.strip_dismissed
         assert s.updater.phase == REP_UPD_READY
-        assert s.updater.version == "0.2.2"
+        assert s.updater.version == "0.2.3"
         assert !rep_upd_strip_visible(s)
         assert later_cmds.len() == 0u64
 
@@ -656,9 +656,9 @@ test "rep updater: download command, release links and restart confirmation" {
         let dl = ui.Cmds.new<RepMsg>()
         let _ = rep_cmd_updater(mut s, "settings-update-download", mut dl)
         assert s.updater.phase == REP_UPD_DOWNLOADING
-        assert s.updater.version == "0.2.2"
+        assert s.updater.version == "0.2.3"
         assert s.updater.notes == "line1\nline2"
-        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3"
         assert s.updater.message == ""
         assert s.updater.detail == ""
         assert !s.updater.strip_dismissed
@@ -678,10 +678,10 @@ test "rep updater: download command, release links and restart confirmation" {
 
         // Release links: each id arms the deferred open; URL selection/allow-list is pure.
         assert rep_upd_release_open_url("") == "https://github.com/systemEDOM/bloodterm/releases/latest"
-        assert rep_upd_release_open_url("https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2") == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert rep_upd_release_open_url("https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3") == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3"
         assert rep_upd_release_open_url("https://evil.example/x").is_empty()
-        assert rep_upd_release_open_url("http://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2").is_empty()
-        assert rep_upd_release_open_url("https://github.com/systemEDOM/cppterm/releases/tag/v0.2.2").is_empty()
+        assert rep_upd_release_open_url("http://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3").is_empty()
+        assert rep_upd_release_open_url("https://github.com/systemEDOM/cppterm/releases/tag/v0.2.3").is_empty()
         for id in ["update:notes", "settings-update-notes", "settings-update-github"] {
             s.updater.open_url_pending = false
             let oc = ui.Cmds.new<RepMsg>()
@@ -699,7 +699,7 @@ test "rep updater: download command, release links and restart confirmation" {
 
         // Active SFTP transfer blocks restart with the C++ tooltip copy.
         s.updater.phase = REP_UPD_READY
-        s.updater.version = "0.2.2".clone()
+        s.updater.version = "0.2.3".clone()
         s.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
         let nt = s.toasts.len()
         let blocked = ui.Cmds.new<RepMsg>()
@@ -790,7 +790,7 @@ test "rep updater: check impl maps candidates, up-to-date and errors" {
 
         // Newer release, auto-download off -> Available with cleaned notes + saved candidate.
         let body = rupt_release_json(
-            "v0.2.2",
+            "v0.2.3",
             false,
             rupt_assets_202(),
             "line1\\r\\nline2\\u0007\\tend",
@@ -802,15 +802,15 @@ test "rep updater: check impl maps candidates, up-to-date and errors" {
         assert calls.len() == 1u64
         assert calls[0u64] == bloodterm.updater.API_URL
         assert s.updater.phase == REP_UPD_AVAILABLE
-        assert s.updater.version == "0.2.2"
+        assert s.updater.version == "0.2.3"
         assert s.updater.notes == "line1\nline2\tend"
-        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3"
         assert s.updater.message == ""
         assert s.updater.detail == ""
         assert s.updater.candidate.is_some()
         match s.updater.candidate {
             .Some(c) => {
-                assert c.version == "0.2.2"
+                assert c.version == "0.2.3"
                 assert c.asset_name == RUPT_ASSET
                 assert c.size == Option.Some(3u64)
             }
@@ -846,7 +846,7 @@ test "rep updater: check impl maps candidates, up-to-date and errors" {
         // Draft release -> UpToDate too.
         s.updater.phase = REP_UPD_CHECKING
         s.updater.running = true
-        let draft_body = rupt_release_json("v0.2.2", true, rupt_assets_202(), "notes")
+        let draft_body = rupt_release_json("v0.2.3", true, rupt_assets_202(), "notes")
         let _ = rupt_run_check(mut s, false, rupt_route_api(draft_body), [])
         assert s.updater.phase == REP_UPD_UP_TO_DATE
         assert s.updater.candidate.is_none()
@@ -922,7 +922,7 @@ test "rep updater: check impl maps candidates, up-to-date and errors" {
         s3.updater.phase = REP_UPD_CHECKING
         s3.updater.running = true
         s3.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
-        let auto_body = rupt_release_json("v0.2.2", false, rupt_assets_202(), "notes")
+        let auto_body = rupt_release_json("v0.2.3", false, rupt_assets_202(), "notes")
         let auto_routes: Vec<(str, Vec<u8>)> = rupt_route_api(auto_body)
         auto_routes.push(("${RUPT_BASE}SHA256SUMS.txt".clone(), std.bytes.of_str("junk\n")))
         auto_routes.push(("${RUPT_BASE}SHA256SUMS.txt.sig".clone(), rupt_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])))
@@ -950,7 +950,7 @@ test "rep updater: check impl maps candidates, up-to-date and errors" {
         s4.updater.phase = REP_UPD_CHECKING
         s4.updater.running = true
         s4.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
-        let auto_body2 = rupt_release_json("v0.2.2", false, rupt_assets_202(), "notes")
+        let auto_body2 = rupt_release_json("v0.2.3", false, rupt_assets_202(), "notes")
         let auto_failures2: Vec<(str, bloodterm.updater.ErrorKind)> = []
         let auto_calls2 = rupt_run_check(mut s4, false, rupt_route_api(auto_body2), auto_failures2)
         assert auto_calls2.len() == 2u64
@@ -989,9 +989,9 @@ test "rep updater: keyed download stages a verified payload into Ready" {
         assert calls[2u64] == "${RUPT_BASE}${RUPT_ASSET}"
 
         assert s.updater.phase == REP_UPD_READY
-        assert s.updater.version == "0.2.2"
+        assert s.updater.version == "0.2.3"
         assert s.updater.notes == "line1\nline2"
-        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3"
         assert s.updater.message == ""
         assert s.updater.detail == ""
         assert !s.updater.strip_dismissed
@@ -1007,11 +1007,11 @@ test "rep updater: keyed download stages a verified payload into Ready" {
         assert staged_bytes == new_bytes
         let exe_bytes = std.sys.Fs.read(exe.clone())?
         assert exe_bytes == old_bytes
-        assert rupt_opt_str(bloodterm.updater.staged_version_on_disk(exe.clone()), "0.2.2")
+        assert rupt_opt_str(bloodterm.updater.staged_version_on_disk(exe.clone()), "0.2.3")
 
         // State file records the staged version.
         let st = bloodterm.updater.load_state(rupt_state_path(dir.clone()))
-        assert rupt_opt_str(st.staged_version.clone(), "0.2.2")
+        assert rupt_opt_str(st.staged_version.clone(), "0.2.3")
         assert rupt_opt_none(st.failed_version.clone())
     }
 }
@@ -1077,9 +1077,9 @@ test "rep updater: download errors map per C++ (verify, transport, rate limit, n
             false,
         )
         assert s3.updater.phase == REP_UPD_MANUAL
-        assert s3.updater.version == "0.2.2"
+        assert s3.updater.version == "0.2.3"
         assert s3.updater.notes == "line1\nline2"
-        assert s3.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s3.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3"
         assert s3.updater.message == "BloodTerm can't write to its install folder. Download the update from GitHub instead."
         assert s3.updater.detail == s3.updater.message
         assert s3.updater.candidate.is_none()
@@ -1182,7 +1182,7 @@ test "rep updater: restart without a staged update reports the failure and stays
         let old_bytes = rupt_old_exe()
         let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
         s.updater.phase = REP_UPD_READY
-        s.updater.version = "0.2.2".clone()
+        s.updater.version = "0.2.3".clone()
         // The restart auto-lock keeps the Windows device-unlock credential (no disable_keychain).
         s.keychain_available = true
 
@@ -1260,7 +1260,7 @@ test "rep updater: restart of a staged update rolls back when the dummy exe cann
 
         // State records the failed version and clears pending/applied/staged.
         let st = bloodterm.updater.load_state(sp)
-        assert rupt_opt_str(st.failed_version.clone(), "0.2.2")
+        assert rupt_opt_str(st.failed_version.clone(), "0.2.3")
         assert rupt_opt_none(st.pending_version.clone())
         assert rupt_opt_none(st.applied_version.clone())
         assert rupt_opt_none(st.staged_version.clone())
@@ -1298,7 +1298,7 @@ test "rep updater: startup apply skips demo/disabled and surfaces rollback failu
         assert demo.updater.phase == REP_UPD_IDLE
         assert !demo.quit
         assert bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
-        assert rupt_opt_str(bloodterm.updater.load_state(sp.clone()).staged_version.clone(), "0.2.2")
+        assert rupt_opt_str(bloodterm.updater.load_state(sp.clone()).staged_version.clone(), "0.2.3")
 
         // Disabled run (env kill switch / non-interactive args latch): same no-op.
         let dis = rupt_live_state(dir.clone(), old_bytes.view_of())?
@@ -1324,7 +1324,7 @@ test "rep updater: startup apply skips demo/disabled and surfaces rollback failu
         assert !bloodterm.updater.is_regular_file(bloodterm.updater.old_path(exe.clone()))
         assert !bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
         let st = bloodterm.updater.load_state(sp)
-        assert rupt_opt_str(st.failed_version.clone(), "0.2.2")
+        assert rupt_opt_str(st.failed_version.clone(), "0.2.3")
         assert rupt_opt_none(st.pending_version.clone())
         assert rupt_opt_none(st.staged_version.clone())
     }
@@ -1342,12 +1342,12 @@ test "rep updater: unlock hook confirms healthy and arms the auto check through 
         let exe = rupt_exe_path(dir.clone())
         let sp = rupt_state_path(dir.clone())
 
-        // State: this running version ("0.2.1") is pending confirmation, `.old` + stale `.broken` exist.
+        // State: this running version ("0.2.2") is pending confirmation, `.old` + stale `.broken` exist.
         let st = bloodterm.updater.default_state()
-        st.pending_version = Option.Some("0.2.1".clone())
+        st.pending_version = Option.Some("0.2.2".clone())
         st.pending_launches = 1i64
         st.failed_version = Option.Some("0.2.0".clone())
-        st.staged_version = Option.Some("0.2.2".clone())
+        st.staged_version = Option.Some("0.2.3".clone())
         st.last_checked_unix = Option.Some(1234i64)
         bloodterm.updater.save_state(sp.clone(), st)?
         std.sys.Fs.write(bloodterm.updater.old_path(exe.clone()), rupt_vec(b"old-exe"))?
@@ -1385,7 +1385,7 @@ test "rep updater: unlock hook confirms healthy and arms the auto check through 
         assert rupt_opt_none(st2.pending_version.clone())
         assert rupt_opt_none(st2.failed_version.clone())
         assert st2.pending_launches == 0i64
-        assert rupt_opt_str(st2.staged_version.clone(), "0.2.2")
+        assert rupt_opt_str(st2.staged_version.clone(), "0.2.3")
         assert st2.last_checked_unix == Option.Some(1234i64)
         assert s.toasts.len() == 0u64
 
@@ -1516,18 +1516,18 @@ test "rep updater: settings card copy for every phase" {
     s.updater.phase = REP_UPD_UP_TO_DATE
     let c = rep_upd_card(s)
     assert c.title == "You're up to date"
-    assert c.detail == "BloodTerm 0.2.1 is the latest release."
+    assert c.detail == "BloodTerm 0.2.2 is the latest release."
     assert c.primary_label == "Check again"
     assert c.primary_id == "settings-update-now"
     assert c.primary_enabled
 
     // Available with notes + html_url.
     s.updater.phase = REP_UPD_AVAILABLE
-    s.updater.version = "0.2.2".clone()
+    s.updater.version = "0.2.3".clone()
     s.updater.notes = "line1\nline2".clone()
-    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3".clone()
     let c = rep_upd_card(s)
-    assert c.title == "Update v0.2.2 available"
+    assert c.title == "Update v0.2.3 available"
     assert c.detail == "Download and verify it in the background. Nothing restarts until you choose Restart now."
     assert c.primary_label == "Download"
     assert c.primary_id == "settings-update-download"
@@ -1545,9 +1545,9 @@ test "rep updater: settings card copy for every phase" {
 
     // Downloading.
     s.updater.phase = REP_UPD_DOWNLOADING
-    s.updater.version = "0.2.2".clone()
+    s.updater.version = "0.2.3".clone()
     let c = rep_upd_card(s)
-    assert c.title == "Downloading v0.2.2…"
+    assert c.title == "Downloading v0.2.3…"
     assert c.detail == "Verifying the release signature and checksum, then staging it next to BloodTerm."
     assert c.primary_label == "Downloading…"
     assert c.primary_id == "settings-update-download"
@@ -1556,12 +1556,12 @@ test "rep updater: settings card copy for every phase" {
 
     // Ready (not blocked): text-only status; notes preview shown; Release notes secondary.
     s.updater.phase = REP_UPD_READY
-    s.updater.version = "0.2.2".clone()
+    s.updater.version = "0.2.3".clone()
     s.updater.notes = "line1\nline2".clone()
-    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3".clone()
     let c = rep_upd_card(s)
     assert c.title == "Update ready"
-    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch."
+    assert c.detail == "v0.2.3 is verified and staged. It installs when you restart, or at the next launch."
     assert c.primary_label == "Restart now"
     assert c.primary_id == "settings-update-restart"
     assert c.primary_enabled
@@ -1572,23 +1572,23 @@ test "rep updater: settings card copy for every phase" {
     // Ready (blocked by an active transfer): detail gets the blocked copy, primary disabled.
     s.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
     let c = rep_upd_card(s)
-    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch. Finish or cancel transfers first"
+    assert c.detail == "v0.2.3 is verified and staged. It installs when you restart, or at the next launch. Finish or cancel transfers first"
     assert !c.primary_enabled
     // Blocked by a running updater operation.
     s.sftp.transfers = []
     s.updater.running = true
     let c = rep_upd_card(s)
-    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch. Wait for the current operation to finish"
+    assert c.detail == "v0.2.3 is verified and staged. It installs when you restart, or at the next launch. Wait for the current operation to finish"
     assert !c.primary_enabled
     s.updater.running = false
 
     // Manual download with and without a version.
     s.updater.phase = REP_UPD_MANUAL
-    s.updater.version = "0.2.2".clone()
+    s.updater.version = "0.2.3".clone()
     s.updater.message = "BloodTerm can't write to its install folder. Download the update from GitHub instead.".clone()
     s.updater.notes = "line1".clone()
     let c = rep_upd_card(s)
-    assert c.title == "Update v0.2.2 available — download from GitHub"
+    assert c.title == "Update v0.2.3 available — download from GitHub"
     assert c.detail == "BloodTerm can't write to its install folder. Download the update from GitHub instead."
     assert c.primary_label == "Download from GitHub"
     assert c.primary_id == "settings-update-github"
@@ -1679,7 +1679,7 @@ test "rep updater: boot resets, unlock flag, lock cleanup and settings toggles" 
         // `rep_live_boot_at` resets the updater state (C++ liveBoot).
         let boot = new_rep_state()
         boot.updater.phase = REP_UPD_READY
-        boot.updater.version = "0.2.2".clone()
+        boot.updater.version = "0.2.3".clone()
         boot.updater.strip_dismissed = true
         boot.updater.running = true
         rep_live_boot_at(mut boot, dir.clone())
@@ -1730,7 +1730,7 @@ test "rep updater: boot resets, unlock flag, lock cleanup and settings toggles" 
         assert s2.updater.candidate.is_some()
         let s3 = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
         s3.updater.phase = REP_UPD_READY
-        s3.updater.version = "0.2.2".clone()
+        s3.updater.version = "0.2.3".clone()
         s3.updater.candidate = Option.Some(rupt_candidate())
         rep_live_lock_vault(mut s3)
         assert s3.updater.phase == REP_UPD_READY
@@ -1767,9 +1767,9 @@ test "rep updater: strip, confirm and settings card render in a headless scene" 
         s.demo = false
         s.mode = .Unlocked
         s.updater.phase = REP_UPD_READY
-        s.updater.version = "0.2.2".clone()
+        s.updater.version = "0.2.3".clone()
         s.updater.notes = "line1\nline2".clone()
-        s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+        s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3".clone()
         let w = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)
         w.prefer(ui.MotionPref.Instant)
 
@@ -1805,7 +1805,7 @@ test "rep updater: strip, confirm and settings card render in a headless scene" 
         let d = new_rep_state()
         apply_scene(mut d, "workspace")
         d.updater.phase = REP_UPD_READY
-        d.updater.version = "0.2.2".clone()
+        d.updater.version = "0.2.3".clone()
         rupt_sc_step(mut w, d, mut sh, text)
         assert !rupt_id_present(w, rupt_id_strip())
 
@@ -1815,9 +1815,9 @@ test "rep updater: strip, confirm and settings card render in a headless scene" 
         ls.mode = .Unlocked
         ls.overlay = .Settings
         ls.updater.phase = REP_UPD_AVAILABLE
-        ls.updater.version = "0.2.2".clone()
+        ls.updater.version = "0.2.3".clone()
         ls.updater.notes = "line1\nline2".clone()
-        ls.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+        ls.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.3".clone()
         ls.updater.candidate = Option.Some(rupt_candidate())
         rupt_sc_step(mut w, ls, mut sh, text)
         assert rupt_id_present(w, rupt_id_settings_card())
@@ -1847,7 +1847,7 @@ test "rep updater: strip, confirm and settings card render in a headless scene" 
         let c = rupt_live_state("C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rupd-render-${bloodterm.model.now_millis()}", rupt_old_exe().view_of())?
         defer rupt_cleanup(c.data_dir.clone())
         c.updater.phase = REP_UPD_READY
-        c.updater.version = "0.2.2".clone()
+        c.updater.version = "0.2.3".clone()
         c.updater.restart_confirm = true
         c.updater.pending_sessions = 2i64
         let cw = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)

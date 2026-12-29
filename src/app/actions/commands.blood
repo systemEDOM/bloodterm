@@ -176,7 +176,267 @@ fn rep_cmd_split(mut s: RepState, id: str) -> bool {
         s.overlay = .None
         return true
     }
+    if id == "split:stack" {
+        // Split orientation toggle: off = side by side (default), on = stacked top and bottom.
+        s.split_stacked = !s.split_stacked
+        if s.overlay is .SplitMenu {
+            s.overlay = .None
+        }
+        return true
+    }
+    if id.starts_with("layout:") {
+        return rep_cmd_layout(mut s, id)
+    }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Shell layout commands (`layout:*`): explicit layouts shared by the Split menu and the SFTP /
+// Files pane headers, dock placement, and the resize-handle drag state machine.
+// ---------------------------------------------------------------------------
+
+/// Signed whole-pixel drag coordinate (window logical points); `.None` when malformed.
+fn rep_layout_parse_coord(text: str) -> Option<i64> {
+    let digits = text.clone()
+    let neg = false
+    if !digits.is_empty() && digits.byte(0u64) == 45u8 {
+        neg = true
+        digits = digits[1u64..].clone()
+    }
+    if digits.is_empty() || digits.len() > 6u64 {
+        return .None
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg {
+        .Some(-v)
+    } else {
+        .Some(v)
+    }
+}
+
+fn rep_layout_drag_kind_of(name: str) -> u8 {
+    if name == "sidebar" {
+        REP_DRAG_SIDEBAR
+    } else if name == "dock" {
+        REP_DRAG_DOCK
+    } else if name == "split" {
+        REP_DRAG_SPLIT
+    } else {
+        REP_DRAG_NONE
+    }
+}
+
+/// `layout:drag-start:<kind>:<x>:<y>`: begin a resize drag, storing the effective width/height/
+/// ratio and the raw stored value so Escape can put it back.
+fn rep_layout_drag_begin(mut s: RepState, kind: u8, x: f32, y: f32) {
+    let g = rep_layout_geom(s, s.width, s.height)
+    // Only handles that are actually painted can start a drag.
+    if kind == REP_DRAG_SIDEBAR && (s.sidebar_collapsed || g.side_w <= 0.0) {
+        return
+    }
+    if kind == REP_DRAG_DOCK && !g.dock_ok {
+        return
+    }
+    if kind == REP_DRAG_SPLIT && !g.split.active {
+        return
+    }
+    s.layout_drag = kind
+    s.layout_drag_start_x = x
+    s.layout_drag_start_y = y
+    s.layout_drag_px = x
+    s.layout_drag_py = y
+    if kind == REP_DRAG_SIDEBAR {
+        s.layout_drag_base = g.side_w
+        s.layout_drag_stored = s.sidebar_width
+    } else if kind == REP_DRAG_DOCK {
+        if rep_dock_side_is_h(g.dock_side) {
+            s.layout_drag_base = g.dock_w
+            s.layout_drag_stored = s.files_dock_width
+        } else {
+            s.layout_drag_base = g.dock_h
+            s.layout_drag_stored = s.files_dock_height
+        }
+    } else {
+        s.layout_drag_base = g.split.ratio
+        s.layout_drag_stored = s.split_ratio
+    }
+}
+
+/// `layout:drag-move:<x>:<y>`: apply the pointer delta to the dragged divider. Sidebar grows with
+/// +dx; the dock divider widens toward its dock edge (Right: -dx, Left: +dx, Bottom: -dy, Top:
+/// +dy); the split divider moves the first pane with +dx (side by side) or +dy (stacked).
+fn rep_layout_drag_move(mut s: RepState, x: f32, y: f32) {
+    if s.layout_drag == REP_DRAG_NONE {
+        return
+    }
+    s.layout_drag_px = x
+    s.layout_drag_py = y
+    let dx = x - s.layout_drag_start_x
+    let dy = y - s.layout_drag_start_y
+    let g = rep_layout_geom(s, s.width, s.height)
+    if s.layout_drag == REP_DRAG_SIDEBAR {
+        s.sidebar_width = rep_sidebar_clamp_w(s.layout_drag_base + dx, s.width)
+    } else if s.layout_drag == REP_DRAG_DOCK {
+        if g.dock_side == REP_DOCK_RIGHT {
+            s.files_dock_width = rep_dock_clamp_w(s.layout_drag_base - dx, g.main_w)
+        } else if g.dock_side == REP_DOCK_LEFT {
+            s.files_dock_width = rep_dock_clamp_w(s.layout_drag_base + dx, g.main_w)
+        } else if g.dock_side == REP_DOCK_BOTTOM {
+            s.files_dock_height = rep_dock_clamp_h(s.layout_drag_base - dy, g.content_h)
+        } else {
+            s.files_dock_height = rep_dock_clamp_h(s.layout_drag_base + dy, g.content_h)
+        }
+    } else if s.layout_drag == REP_DRAG_SPLIT {
+        if g.split.stacked {
+            let len = g.split.area_h
+            if len > 1.0 {
+                s.split_ratio = rep_split_ratio_clamp(s.layout_drag_base + dy / (len - 1.0), len)
+            }
+        } else {
+            let len = g.split.area_w
+            if len > 1.0 {
+                s.split_ratio = rep_split_ratio_clamp(s.layout_drag_base + dx / (len - 1.0), len)
+            }
+        }
+    }
+}
+
+/// `layout:drag-cancel`: Escape during a drag puts the divider back where it was before the press.
+fn rep_layout_drag_cancel(mut s: RepState) {
+    if s.layout_drag == REP_DRAG_NONE {
+        return
+    }
+    let kind = s.layout_drag
+    let g = rep_layout_geom(s, s.width, s.height)
+    if kind == REP_DRAG_SIDEBAR {
+        s.sidebar_width = s.layout_drag_stored
+    } else if kind == REP_DRAG_DOCK {
+        if rep_dock_side_is_h(g.dock_side) {
+            s.files_dock_width = s.layout_drag_stored
+        } else {
+            s.files_dock_height = s.layout_drag_stored
+        }
+    } else if kind == REP_DRAG_SPLIT {
+        s.split_ratio = s.layout_drag_stored
+    }
+    s.layout_drag = REP_DRAG_NONE
+}
+
+/// Handles every `layout:*` command id (`layout:terminal`, `layout:split`, `layout:sftp`,
+/// `layout:dock:<right|left|bottom|top|0..3>`, `layout:reset:<sidebar|dock|split>` and the
+/// `layout:drag-start/move/end/cancel` state machine). Choosing any layout or dock option closes
+/// the Split menu popover when it is open.
+fn rep_cmd_layout(mut s: RepState, id: str) -> bool {
+    let close_menu = s.overlay is .SplitMenu
+    if id == "layout:terminal" {
+        // Maximize the terminal: hide Files and return to the terminal view.
+        if close_menu {
+            s.overlay = .None
+        }
+        if !s.tabs.is_empty() {
+            s.view = .Terminal
+            s.files_dock = false
+        }
+        return true
+    }
+    if id == "layout:split" || id == "layout:sftp" {
+        if close_menu {
+            s.overlay = .None
+        }
+        if s.tabs.is_empty() {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host first")
+            return true
+        }
+        if id == "layout:split" {
+            // Terminal + Files dock on the stored side (narrow windows keep `files_dock` and fall
+            // back to full-window Files until there is room).
+            s.view = .Terminal
+            s.files_dock = true
+        } else {
+            // Maximize SFTP: full-window Files browser.
+            s.view = .Sftp
+            s.files_dock = false
+        }
+        return true
+    }
+    if id.starts_with("layout:dock:") {
+        let side = rep_dock_side_from_text(id[12u64..].clone())
+        if side < 0i64 {
+            return true
+        }
+        if close_menu {
+            s.overlay = .None
+        }
+        if s.tabs.is_empty() {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host first")
+            return true
+        }
+        s.files_dock_side = side.to_u8()
+        s.view = .Terminal
+        s.files_dock = true
+        return true
+    }
+    if id.starts_with("layout:reset:") {
+        // Double-click on a resize handle restores that divider's default.
+        let kind = id[13u64..].clone()
+        if kind == "sidebar" {
+            s.sidebar_width = theme.SIDEBAR_W
+            s.layout_drag = REP_DRAG_NONE
+        } else if kind == "dock" {
+            s.files_dock_width = 0.0
+            s.files_dock_height = 0.0
+            s.layout_drag = REP_DRAG_NONE
+        } else if kind == "split" {
+            s.split_ratio = 0.5
+            s.layout_drag = REP_DRAG_NONE
+        }
+        return true
+    }
+    if id.starts_with("layout:drag-start:") {
+        let parts = id[18u64..].clone().split(":")
+        if parts.len() == 3u64 {
+            let kind = rep_layout_drag_kind_of(parts[0u64].clone())
+            if kind != REP_DRAG_NONE {
+                if rep_layout_parse_coord(parts[1u64].clone()) is .Some(x) {
+                    if rep_layout_parse_coord(parts[2u64].clone()) is .Some(y) {
+                        rep_layout_drag_begin(mut s, kind, x.to_f32(), y.to_f32())
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if id.starts_with("layout:drag-move:") {
+        if s.layout_drag != REP_DRAG_NONE {
+            let parts = id[17u64..].clone().split(":")
+            if parts.len() == 2u64 {
+                if rep_layout_parse_coord(parts[0u64].clone()) is .Some(x) {
+                    if rep_layout_parse_coord(parts[1u64].clone()) is .Some(y) {
+                        rep_layout_drag_move(mut s, x.to_f32(), y.to_f32())
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if id == "layout:drag-end" {
+        s.layout_drag = REP_DRAG_NONE
+        return true
+    }
+    if id == "layout:drag-cancel" {
+        rep_layout_drag_cancel(mut s)
+        return true
+    }
+    true
 }
 
 // SFTP command handling lives in sftp/commands.blood (`rep_cmd_sftp`).

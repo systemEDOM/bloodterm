@@ -58,6 +58,21 @@ fn rep_live_boot_at(mut s: RepState, dir: str) needs { std.sys.Fs } {
     s.sidebar_filter = 0u8
     s.sidebar_filter_group = ""
     s.files_dock = false
+    // Resizable layout defaults (`liveBoot`: sidebar 292, automatic dock width/height 0, Files
+    // dock on the right, even side-by-side split, no drag in progress).
+    s.sidebar_width = theme.SIDEBAR_W
+    s.files_dock_width = 0.0
+    s.files_dock_height = 0.0
+    s.files_dock_side = REP_DOCK_RIGHT
+    s.split_ratio = 0.5
+    s.split_stacked = false
+    s.layout_drag = REP_DRAG_NONE
+    s.layout_drag_start_x = 0.0
+    s.layout_drag_start_y = 0.0
+    s.layout_drag_base = 0.0
+    s.layout_drag_stored = 0.0
+    s.layout_drag_px = 0.0
+    s.layout_drag_py = 0.0
     s.tabs = []
     s.active_tab = -1i64
     s.split_tab = -1i64
@@ -198,6 +213,7 @@ fn rep_live_enter_unlocked(mut s: RepState) needs { std.sys.Fs } {
     s.view = .Terminal
     s.sidebar_collapsed = false
     s.files_dock = false
+    s.layout_drag = REP_DRAG_NONE
     rep_workspace_restore(mut s, dir)
     // Updater `afterEnterUnlocked` hook (live.cpp:589-593): the next `rep_update` pump runs
     // confirm-healthy once and arms the throttled automatic check.
@@ -378,6 +394,7 @@ fn rep_live_enter_locked(mut s: RepState, explicit_lock: bool) needs { std.sys.C
     s.focus_pane = 0u8
     s.files_dock = false
     s.view = .Terminal
+    s.layout_drag = REP_DRAG_NONE
     s.fwd_running = []
     s.sftp = RepSftpState {}
     s.sftp.connected = false

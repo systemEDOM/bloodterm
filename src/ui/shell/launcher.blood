@@ -37,13 +37,7 @@ fn rep_fav_pill(host: bloodterm.model.Host, pw: f32, t: theme.Palette, mut v: ui
     v.on_click(.Cmd("empty-fav:${host.id}"))
 }
 
-fn rep_launcher(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
-    let area_w = v.width() - if collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
-    let area_h = v.height() - theme.STATUS_H - theme.TAB_STRIP_H - rep_upd_strip_h(s)
+fn rep_launcher(s: RepState, area_w: f32, area_h: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
     let no_hosts = s.hosts.is_empty()
     let body_w = std.num.min<f32>(440.0, area_w - 64.0)
     let title = if no_hosts {

@@ -57,6 +57,21 @@ fn rep_init_demo(mut s: RepState) {
     s.sidebar_filter = 0u8
     s.sidebar_filter_group = ""
     s.files_dock = false
+    // Resizable layout defaults: every scene starts at sidebar 292, automatic dock width/height,
+    // dock on the right, even side-by-side split, no drag in progress.
+    s.sidebar_width = theme.SIDEBAR_W
+    s.files_dock_width = 0.0
+    s.files_dock_height = 0.0
+    s.files_dock_side = REP_DOCK_RIGHT
+    s.split_ratio = 0.5
+    s.split_stacked = false
+    s.layout_drag = REP_DRAG_NONE
+    s.layout_drag_start_x = 0.0
+    s.layout_drag_start_y = 0.0
+    s.layout_drag_base = 0.0
+    s.layout_drag_stored = 0.0
+    s.layout_drag_px = 0.0
+    s.layout_drag_py = 0.0
     // Dark-only: `RepSettings {}` already carries the fixed "dark" theme.
     s.settings = RepSettings {}
     // auth forms

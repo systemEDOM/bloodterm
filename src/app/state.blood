@@ -34,8 +34,21 @@ enum RepMsg {
 // ---------------------------------------------------------------------------
 /// Demo vault password (`state.h:12`).
 const REP_DEMO_PASSWORD: str = "demo"
-/// Files dock side-by-side minimum window width (`state.h:17`).
+/// Files dock side-by-side minimum window width (`state.h:17`, legacy window-width gate kept for
+/// reference/tests; the live eligibility check works on the main-area width instead).
 const REP_FILES_DOCK_MIN_W: f32 = 1100.0
+/// Files dock placement (`RepState.files_dock_side`): Right / Left split the main width,
+/// Bottom / Top split the content height.
+const REP_DOCK_RIGHT: u8 = 0u8
+const REP_DOCK_LEFT: u8 = 1u8
+const REP_DOCK_BOTTOM: u8 = 2u8
+const REP_DOCK_TOP: u8 = 3u8
+/// Active shell resize drag (`RepState.layout_drag`): none, sidebar edge, Files dock divider or
+/// terminal split divider.
+const REP_DRAG_NONE: u8 = 0u8
+const REP_DRAG_SIDEBAR: u8 = 1u8
+const REP_DRAG_DOCK: u8 = 2u8
+const REP_DRAG_SPLIT: u8 = 3u8
 /// Toast lifetime in ms (`app.cpp:827`: now + 3.6 s); max 4 visible (`app.cpp:825`).
 const REP_TOAST_TTL_MS: i64 = 3600i64
 const REP_TOAST_MAX: u64 = 4u64
@@ -614,6 +627,31 @@ struct RepState {
     sidebar_filter_group: str = "",
     view: RepView = .Terminal,
     files_dock: bool = false,
+    // --- resizable shell layout (sidebar, Files dock, terminal split) ---
+    /// Sidebar width in logical px (default 292; clamped 220..420 by the window width).
+    sidebar_width: f32 = 292.0,
+    /// Files dock width (Right/Left sides) in logical px; 0 = automatic 42% of the window.
+    files_dock_width: f32 = 0.0,
+    /// Files dock height (Top/Bottom sides) in logical px; 0 = automatic 38% of the content height.
+    files_dock_height: f32 = 0.0,
+    /// Files dock placement (`REP_DOCK_RIGHT` / `REP_DOCK_LEFT` / `REP_DOCK_BOTTOM` / `REP_DOCK_TOP`).
+    files_dock_side: u8 = 0u8,
+    /// Split terminal: first pane's share of the terminal area (0.5 = even split).
+    split_ratio: f32 = 0.5,
+    /// Split terminal: panes stacked top/bottom instead of side by side.
+    split_stacked: bool = false,
+    /// Active resize drag (`REP_DRAG_*`; 0 none).
+    layout_drag: u8 = 0u8,
+    /// Pointer position (window logical px) where the active drag started.
+    layout_drag_start_x: f32 = 0.0,
+    layout_drag_start_y: f32 = 0.0,
+    /// Effective width / height / split ratio when the active drag started.
+    layout_drag_base: f32 = 0.0,
+    /// Raw stored value before the drag (restored when the drag is cancelled).
+    layout_drag_stored: f32 = 0.0,
+    /// Latest pointer position during the drag (positions the floating size badge).
+    layout_drag_px: f32 = 0.0,
+    layout_drag_py: f32 = 0.0,
     settings: RepSettings = RepSettings {},
     // --- domain data (bloodterm.model) ---
     hosts: Vec<bloodterm.model.Host> = [],

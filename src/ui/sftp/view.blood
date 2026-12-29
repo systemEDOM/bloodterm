@@ -3,7 +3,8 @@
 /// (`paintFilesDock`, `sftp.cpp:1005-1042`).
 namespace bloodterm
 
-/// Horizontal dock width: `round(clamp(windowW * 0.42, 480, 600))` (538 at 1280).
+/// Automatic horizontal dock width: `round(clamp(windowW * 0.42, 480, 600))` (538 at 1280).
+/// The shell layout's `rep_default_dock_w` (shell/layout.blood) builds on this.
 pub fn rep_files_dock_width(win_w: f32) -> f32 {
     let raw = win_w * 0.42
     let clamped = if raw < 480.0 {
@@ -21,11 +22,8 @@ pub fn rep_files_dock_width(win_w: f32) -> f32 {
 // ---------------------------------------------------------------------------
 
 pub fn rep_sftp_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
-    let side_w = if s.sidebar_collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
+    // Painted sidebar width (resizable/collapsible; 0 when collapsed).
+    let side_w = rep_sidebar_w(s, v.width())
     let ox = side_w
     let oy = theme.TAB_STRIP_H
     let sw = v.width() - side_w
@@ -113,24 +111,18 @@ pub fn rep_sftp_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Docked Files panel (`paintFilesDock`, `sftp.cpp:1005-1042`)
+// Docked Files panel (`paintFilesDock`, `sftp.cpp:1005-1042`; any dock side)
 // ---------------------------------------------------------------------------
 
-pub fn rep_files_dock_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
-    let side_w = if s.sidebar_collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
-    let win_w = v.width()
-    let win_h = v.height()
-    let main_w = win_w - side_w
-    let dock_w = rep_files_dock_width(win_w)
-    let term_w = main_w - dock_w - 1.0
-    let ox = side_w + term_w + 1.0
-    let oy = theme.TAB_STRIP_H
-    let sw = dock_w
-    let sh = win_h - theme.STATUS_H - theme.TAB_STRIP_H
+/// Docked Files panel for the `RepLayoutGeom` dock rect (`dock_x/dock_y/dock_w/dock_h`): works
+/// for all four sides (Right/Left split the main width, Top/Bottom split the content height).
+/// `ox/oy` are window logical coordinates, so the internal pane rects (`RepSfRect`) and the
+/// drop overlay stay correct wherever the dock sits.
+pub fn rep_files_dock_view(s: RepState, g: RepLayoutGeom, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let ox = g.dock_x
+    let oy = g.dock_y
+    let sw = g.dock_w
+    let sh = g.dock_h
     if sw <= 0.0 || sh <= 0.0 {
         return
     }

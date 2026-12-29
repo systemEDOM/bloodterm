@@ -51,37 +51,33 @@ fn rep_live_parse_host_key_payload(payload: str) -> RepSshHostKeyInfo {
 }
 
 /// Grid size (cols, rows) that fits the terminal pane for `tab_id` at the current window size.
-/// Mirrors `rep_terminal_area` / `rep_demo_surface` geometry: sidebar width, tab strip + status
-/// bar, split pane width/28 px header and the 14/14/16/12 surface padding.
+/// Uses the same `rep_layout_geom` as the draw code: effective (resizable) sidebar width, tab
+/// strip + status bar + update strip, the Files dock when it sits beside the terminal, the split
+/// ratio/orientation (with its 28 px pane header) and the 14/14/16/12 surface padding.
 fn rep_live_grid_dims(s: RepState, tab_id: u64) -> (u16, u16) {
     let px = std.num.max<f32>(s.settings.term_px, 6.0)
     let lh = px * 1.52
     let cell_w = px * 0.6
-    let side_w = if s.sidebar_collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
-    let area_w = s.width - side_w
-    let area_h = s.height - theme.STATUS_H - theme.TAB_STRIP_H
-    let ai = rep_tab_index(s, s.active_tab)
-    let bi = rep_tab_index(s, s.split_tab)
-    let split = ai >= 0i64 && bi >= 0i64 && ai != bi
-    let pane_w = if split {
-        let left_w = ((area_w - 1.0) * 0.5).to_i64().to_f32()
-        let right_w = area_w - left_w - 1.0
-        if s.split_tab == tab_id.to_i64() {
-            right_w
+    let g = rep_layout_geom(s, s.width, s.height)
+    let is_second = s.split_tab == tab_id.to_i64()
+    let pane_w = if g.split.active {
+        if is_second {
+            g.split.bw
         } else {
-            left_w
+            g.split.aw
         }
     } else {
-        area_w
+        g.term_w
     }
-    let pane_h = if split {
-        area_h - 28.0
+    let pane_h = if g.split.active {
+        let pane_total = if is_second {
+            g.split.bh
+        } else {
+            g.split.ah
+        }
+        pane_total - 28.0
     } else {
-        area_h
+        g.term_h
     }
     let view_w = pane_w - 30.0
     let view_h = pane_h - 26.0

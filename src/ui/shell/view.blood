@@ -1,40 +1,56 @@
 /// Replica shell root view (split from `shell.blood`; mirrors CppTerm `paintShell`): the
-/// `[sidebar 292 | main]` row over the status bar. The sidebar always uses `theme.sidebar()`;
-/// the main area uses the Blood Charcoal palette `t` (`theme.dark()`).
+/// `[sidebar | main]` row over the status bar, with the sidebar at its resizable width. The
+/// sidebar always uses `theme.sidebar()`; the main area uses the Blood Charcoal palette `t`
+/// (`theme.dark()`). Resize handles live in an overlay stack inside the body (above the content,
+/// below overlays and toasts), and a drag in progress binds Escape to `layout:drag-cancel`.
 namespace bloodterm
 
 // ---------------------------------------------------------------------------
-// Root: [sidebar 292 | main] over the status bar
+// Root: [sidebar | main] over the status bar + resize handles
 // ---------------------------------------------------------------------------
 
 pub fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
     let tsb = theme.sidebar()
     let collapsed = s.sidebar_collapsed
+    let geom = rep_layout_geom(s, v.width(), v.height())
+    // FLIP X: when the sidebar collapses or expands, `rep-main` glides into its new x on
+    // `MOTION_GLIDE` (the style never changes, so only position animates). While the sidebar edge
+    // is dragged the glide is snapped off so the main area tracks the pointer exactly.
+    let main_trans: ui.Transition = if s.layout_drag == REP_DRAG_SIDEBAR {
+        .Snap
+    } else {
+        .Curve(MOTION_GLIDE.enter)
+    }
     v.col("rep-root", ui.Box {
         w: .Fill,
         h: .Fill,
         gap: 0.0,
         style: v.style(ui.Style { bg: .Some(t.bg) }),
     }) { mut v =>
-        v.row("rep-body", ui.Box {
+        v.stack("rep-body", ui.Box {
             w: .Fill,
             h: .Fill,
             gap: 0.0,
         }) { mut v =>
-            if !collapsed {
-                rep_sidebar(s, tsb, mut v)
-            }
-            // FLIP X: when the sidebar collapses or expands, `rep-main` glides 292 px into its
-            // new x on `MOTION_GLIDE` (the style never changes, so only position animates).
-            v.col("rep-main", ui.Box {
+            v.row("rep-body-row", ui.Box {
                 w: .Fill,
                 h: .Fill,
                 gap: 0.0,
-                style: v.style(ui.Style { bg: .Some(t.bg), transition: .Curve(MOTION_GLIDE.enter) }),
             }) { mut v =>
-                rep_tab_strip(s, collapsed, t, mut v)
-                rep_content(s, collapsed, t, mut v)
+                if !collapsed {
+                    rep_sidebar(s, geom.side_w, tsb, mut v)
+                }
+                v.col("rep-main", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 0.0,
+                    style: v.style(ui.Style { bg: .Some(t.bg), transition: main_trans }),
+                }) { mut v =>
+                    rep_tab_strip(s, collapsed, t, mut v)
+                    rep_content(s, geom, t, mut v)
+                }
             }
+            rep_layout_handles(s, geom, tsb, t, mut v)
         }
         // Live update strip: full-width 32 px bar above the status bar (shell.cpp:848-881);
         // hidden in demo scenes and while dismissed or not Ready.
@@ -44,6 +60,10 @@ pub fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
         rep_status_bar(s, t, mut v)
         if s.overlay is .None {
             rep_shell_shortcut_keys(mut v)
+            // Escape cancels a divider drag in progress and restores the stored width.
+            if s.layout_drag != REP_DRAG_NONE {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("layout:drag-cancel"))
+            }
         }
     }
 }

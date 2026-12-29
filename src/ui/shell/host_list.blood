@@ -74,7 +74,7 @@ fn rep_sb_items(s: RepState, start_shown: u64) -> (Vec<RepSbItem>, u64) {
     (items, shown)
 }
 
-fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, mut v: ui.View<RepMsg>) {
+fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, sb_w: f32, mut v: ui.View<RepMsg>) {
     let fi = rep_shell_focused_tab(s)
     let has_focus = fi >= 0i64
     let focused_host = if has_focus {
@@ -82,6 +82,9 @@ fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, mut v: ui.View<RepMsg>) {
     } else {
         ""
     }
+    // Scroll padding is 8 px per side; rows and group headers flow from the inner width (275 at
+    // the default 292 px sidebar).
+    let row_w = std.num.max<f32>(0.0, sb_w - 16.0)
     v.scroll("sidebar-hosts", ui.Box {
         w: .Fill,
         h: .Fill,
@@ -96,9 +99,9 @@ fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, mut v: ui.View<RepMsg>) {
         for i in 0..items.len() {
             let it = items[i]
             if it.is_host {
-                rep_sb_host_row(s, it.host_ix, has_focus, focused_host.clone(), mut v)
+                rep_sb_host_row(s, it.host_ix, has_focus, focused_host.clone(), row_w, mut v)
             } else {
-                rep_sb_group_header("grp-${i}", it, mut v)
+                rep_sb_group_header("grp-${i}", it, row_w, mut v)
             }
         }
     }
@@ -106,15 +109,17 @@ fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, mut v: ui.View<RepMsg>) {
 
 // Group header (31 high): name SMALL_MEDIUM muted at (+2, +10), count MONO_MICRO faint right
 // aligned in the 50 px ending at the inner right edge.
-fn rep_sb_group_header(key: str, item: RepSbItem, mut v: ui.View<RepMsg>) {
+fn rep_sb_group_header(key: str, item: RepSbItem, row_w: f32, mut v: ui.View<RepMsg>) {
     let tsb = theme.sidebar()
+    let name_w = std.num.max<f32>(0.0, row_w - 40.0)
+    let cnt_x = std.num.max<f32>(0.0, row_w - 50.0)
     v.stack(key, ui.Box {
         w: .Fill,
         h: .Fixed(31.0),
         gap: 0.0,
     }) { mut v =>
         v.row("name-slot", ui.Box {
-            w: .Fixed(275.0),
+            w: .Fixed(row_w),
             h: .Fixed(27.5),
             gap: 0.0,
             align: .Start,
@@ -126,16 +131,16 @@ fn rep_sb_group_header(key: str, item: RepSbItem, mut v: ui.View<RepMsg>) {
                 bottom: 0.0,
             },
         }) { mut v =>
-            rep_label_w(mut v, "name", item.text, theme.small_medium(), tsb.muted, .Left, 235.0)
+            rep_label_w(mut v, "name", item.text, theme.small_medium(), tsb.muted, .Left, name_w)
         }
         v.row("cnt-slot", ui.Box {
-            w: .Fixed(275.0),
+            w: .Fixed(row_w),
             h: .Fixed(27.5),
             gap: 0.0,
             align: .Start,
             justify: .Start,
             pad: ui.Insets {
-                left: 225.0,
+                left: cnt_x,
                 top: 11.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -148,8 +153,13 @@ fn rep_sb_group_header(key: str, item: RepSbItem, mut v: ui.View<RepMsg>) {
 
 // Host row (52 high, radius 8): focused state (accent_soft fill + accent_line border + 2 px left
 // accent bar), open state (raised fill), status dot, title/target, star and edit buttons.
-fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mut v: ui.View<RepMsg>) {
+// `row_w` is the inner row width (275 at the default sidebar): the title/target column and the
+// star/edit buttons flow from it.
+fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, row_w: f32, mut v: ui.View<RepMsg>) {
     let tsb = theme.sidebar()
+    let text_w = std.num.max<f32>(0.0, row_w - 86.0)
+    let star_x = std.num.max<f32>(0.0, row_w - 56.0)
+    let edit_x = std.num.max<f32>(0.0, row_w - 30.0)
     let host = s.hosts[hix]
     let open = false
     let connected = false
@@ -262,7 +272,7 @@ fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mu
                 bottom: 0.0,
             },
         }) { mut v =>
-            rep_label_w(mut v, "title", host.label, theme.body_medium(), tsb.text, .Left, 189.0)
+            rep_label_w(mut v, "title", host.label, theme.body_medium(), tsb.text, .Left, text_w)
         }
         v.row("target-slot", ui.Box {
             w: .Fill,
@@ -284,7 +294,7 @@ fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mu
                 theme.mono_micro(),
                 tsb.muted,
                 .Left,
-                189.0,
+                text_w,
             )
         }
         v.row("star-slot", ui.Box {
@@ -294,7 +304,7 @@ fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mu
             align: .Start,
             justify: .Start,
             pad: ui.Insets {
-                left: 219.0,
+                left: star_x,
                 top: 13.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -342,7 +352,7 @@ fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mu
             align: .Start,
             justify: .Start,
             pad: ui.Insets {
-                left: 245.0,
+                left: edit_x,
                 top: 13.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -364,8 +374,11 @@ fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mu
     }
 }
 
-// Sidebar empty-hosts state (shell.cpp:165-186).
-fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+// Sidebar empty-hosts state (shell.cpp:165-186). The tile and copy center in the live sidebar
+// width (`sb_w`): tile x = (sideW - 44) / 2 (124 at the default 292), copy width = sbW - 27.
+fn rep_sb_empty_hosts(sb_w: f32, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let tw = std.num.max<f32>(0.0, sb_w - 27.0)
+    let tile_x = std.num.max<f32>(0.0, (sb_w - 43.0) * 0.5)
     v.col("sb-view", ui.Box {
         w: .Fill,
         h: .Fill,
@@ -377,7 +390,7 @@ fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
             h: .Fixed(44.0),
             gap: 0.0,
             pad: ui.Insets {
-                left: 124.0,
+                left: tile_x,
                 top: 0.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -411,10 +424,10 @@ fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
                 bottom: 0.0,
             },
         }) { mut v =>
-            rep_label_w(mut v, "et", "No hosts yet", theme.body_medium(), tsb.text_soft, .Center, 264.0)
+            rep_label_w(mut v, "et", "No hosts yet", theme.body_medium(), tsb.text_soft, .Center, tw)
         }
         rep_gap_h(mut v, "sb-v2", 8.0)
-        let sb_body_h = rep_wrap_h(mut v, REP_SB_EMPTY_BODY, theme.small(), 264.0)
+        let sb_body_h = rep_wrap_h(mut v, REP_SB_EMPTY_BODY, theme.small(), tw)
         v.row("sb-empty-body", ui.Box {
             w: .Fill,
             h: .Fixed(sb_body_h),
@@ -426,17 +439,18 @@ fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
                 bottom: 0.0,
             },
         }) { mut v =>
-            let lines = rep_wrap_split(mut v, REP_SB_EMPTY_BODY, theme.small(), 264.0)
-            rep_text_lines(mut v, "eb", lines, theme.small(), tsb.muted, .Center, 264.0)
+            let lines = rep_wrap_split(mut v, REP_SB_EMPTY_BODY, theme.small(), tw)
+            rep_text_lines(mut v, "eb", lines, theme.small(), tsb.muted, .Center, tw)
         }
         rep_gap_h(mut v, "sb-v3", 10.0)
         let bw = rep_btn_w(mut v, "Add host", true, true)
+        let btn_x = std.num.max<f32>(0.0, (sb_w + 1.0 - bw) * 0.5)
         v.row("sb-empty-action", ui.Box {
             w: .Fill,
             h: .Fixed(28.0),
             gap: 0.0,
             pad: ui.Insets {
-                left: 146.0 - bw * 0.5,
+                left: btn_x,
                 top: 0.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -462,7 +476,8 @@ fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
 }
 
 // Filter-empty state (shell.cpp:223-235): hosts exist but nothing matches the active filter.
-fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+fn rep_sb_filter_empty(sb_w: f32, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let tw = std.num.max<f32>(0.0, sb_w - 27.0)
     v.col("sb-view", ui.Box {
         w: .Fill,
         h: .Fill,
@@ -470,7 +485,7 @@ fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
     }) { mut v =>
         rep_gap_h(mut v, "sb-fe0", 26.0)
         v.row("sb-fe-title", ui.Box {
-            w: .Fixed(291.0),
+            w: .Fixed(sb_w),
             h: .Fixed(19.0),
             gap: 0.0,
             pad: ui.Insets {
@@ -487,12 +502,12 @@ fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
                 theme.body_medium(),
                 tsb.text_soft,
                 .Center,
-                264.0,
+                tw,
             )
         }
         rep_gap_h(mut v, "sb-fe1", 8.0)
         v.row("sb-fe-body", ui.Box {
-            w: .Fixed(291.0),
+            w: .Fixed(sb_w),
             h: .Fixed(17.0),
             gap: 0.0,
             pad: ui.Insets {
@@ -509,19 +524,20 @@ fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
                 theme.small(),
                 tsb.muted,
                 .Center,
-                264.0,
+                tw,
             )
         }
         rep_gap_h(mut v, "sb-fe2", 8.0)
         let bw = rep_btn_w(mut v, "Show all hosts", true, false)
+        let btn_x = std.num.max<f32>(0.0, (sb_w + 1.0 - bw) * 0.5)
         v.row("sb-fe-btn-row", ui.Box {
-            w: .Fixed(291.0),
+            w: .Fixed(sb_w),
             h: .Fixed(28.0),
             gap: 0.0,
             align: .Start,
             justify: .Start,
             pad: ui.Insets {
-                left: (292.0 - bw) * 0.5,
+                left: btn_x,
                 top: 0.0,
                 right: 0.0,
                 bottom: 0.0,
@@ -547,9 +563,12 @@ fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
 }
 
 // Tools footer (bottom 45): 1px hairline at top; six icon-only 30x30 Ghost buttons, icons 17,
-// x_i = 10 + i * 48.4, y = h - 38. The buttons exist only when the host list rendered rows
-// (hosts exist and the filter matched something); the open overlay's tool is `Active`.
-fn rep_sb_footer(show_tools: bool, overlay: RepOverlay, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+// evenly spread across the sidebar width (x_i = 10 + i * 48.4 at the default 292 px, i.e. a
+// 18.4 px gap, with a 9 px right margin), y = h - 38. The buttons exist only when the host list
+// rendered rows (hosts exist and the filter matched something); the open overlay's tool is
+// `Active`.
+fn rep_sb_footer(show_tools: bool, overlay: RepOverlay, sb_w: f32, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let tool_gap = std.num.max<f32>(0.0, (sb_w - 199.0) / 5.0)
     let active_ix: i64 = if overlay is .Keychain {
         0i64
     } else if overlay is .KnownHosts {
@@ -566,21 +585,21 @@ fn rep_sb_footer(show_tools: bool, overlay: RepOverlay, tsb: theme.Palette, mut 
         -1i64
     }
     v.col("sb-foot", ui.Box {
-        w: .Fixed(291.0),
+        w: .Fixed(sb_w),
         h: .Fixed(45.0),
         gap: 0.0,
     }) { mut v =>
         v.rect("sb-foot-line", ui.Box {
-            w: .Fixed(291.0),
+            w: .Fixed(sb_w),
             h: .Fixed(1.0),
             style: v.style(ui.Style { bg: .Some(rep_flat(tsb.hairline, tsb.bg)) }),
         })
         if show_tools {
             rep_gap_h(mut v, "sb-foot-gap", 6.0)
             v.row("sb-foot-row", ui.Box {
-                w: .Fixed(291.0),
+                w: .Fixed(sb_w),
                 h: .Fixed(30.0),
-                gap: 18.4,
+                gap: tool_gap,
                 align: .Start,
                 justify: .Start,
                 pad: ui.Insets {

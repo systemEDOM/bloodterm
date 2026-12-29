@@ -12,10 +12,28 @@ fn rep_sftp_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>
     let line = rep_sf_conn_line(ci)
     let badge_label = "Remote ${rep_sftp_remote_key(s.sftp)}"
     let badge_w = rep_badge_w(mut v, badge_label.clone())
-    let back_w = rep_btn_w(mut v, "Back to terminal", true, true)
-    let back_x = w - 16.0 - back_w
-    let badge_x = back_x - 8.0 - badge_w
+    // Right side: "Split" (dock Files beside the terminal) and "Maximize terminal" (leave Files).
+    // Split reads Active while the Files dock is open (including the narrow-window fallback where
+    // the dock falls back to full-window Files).
+    let term_w = rep_btn_w(mut v, "Maximize terminal", true, true)
+    let split_w = rep_btn_w(mut v, "Split", true, true)
+    let term_x = w - 16.0 - term_w
+    let split_x = term_x - 8.0 - split_w
+    let split_kind: RepBtnKind = if s.files_dock {
+        .Active
+    } else {
+        .Subtle
+    }
+    // The connection badge sits left of the buttons and drops out when the title column would
+    // get too tight for the "SFTP" title and connection line (C++ paintSftpHeader).
     let col_x = 58.0
+    let badge_raw = split_x - 8.0 - badge_w
+    let show_badge = badge_raw - 12.0 - col_x >= 180.0
+    let badge_x = if show_badge {
+        badge_raw
+    } else {
+        split_x - 12.0
+    }
     let col_w = std.num.max<f32>(0.0, badge_x - 12.0 - col_x)
     let col_y = 8.0
     v.stack("sftp-hdr", ui.Box {
@@ -52,14 +70,33 @@ fn rep_sftp_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>
                 rep_sf_text(mut v, "c", line, theme.small(), t.muted, .Left, col_w - 12.0)
             })
         }
-        rep_sf_at(mut v, "badge", badge_x, 17.0, |mut v| {
-            rep_badge(mut v, "b", badge_label, .Neutral, t, t.bg, badge_w)
-        })
-        rep_sf_at(mut v, "back", back_x, 13.0, |mut v| {
+        if show_badge {
+            rep_sf_at(mut v, "badge", badge_x, 17.0, |mut v| {
+                rep_badge(mut v, "b", badge_label, .Neutral, t, t.bg, badge_w)
+            })
+        }
+        rep_sf_at(mut v, "split", split_x, 13.0, |mut v| {
             rep_btn(
                 mut v,
-                "back-btn",
-                "Back to terminal",
+                "split-btn",
+                "Split",
+                split_kind,
+                t,
+                true,
+                true,
+                .Some(.PanelRight),
+                14.0,
+                .Center,
+                t.bg,
+                split_w,
+                .Some(.Cmd("layout:split")),
+            )
+        })
+        rep_sf_at(mut v, "max-term", term_x, 13.0, |mut v| {
+            rep_btn(
+                mut v,
+                "max-term-btn",
+                "Maximize terminal",
                 .Subtle,
                 t,
                 true,
@@ -68,8 +105,8 @@ fn rep_sftp_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>
                 14.0,
                 .Center,
                 t.bg,
-                back_w,
-                .Some(.Cmd("sftp:back")),
+                term_w,
+                .Some(.Cmd("layout:terminal")),
             )
         })
         rep_sf_at(mut v, "line", 0.0, 53.0, |mut v| {
@@ -85,9 +122,11 @@ fn rep_sftp_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>
 fn rep_sftp_dock_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>) {
     let ci = rep_sf_conn(s, t)
     let line = rep_sf_conn_line(ci)
+    // Right side: maximize Files (full-window SFTP) then close the dock (terminal only).
     let close_x = w - 36.0
+    let max_x = close_x - 4.0 - 26.0
     let col_x = 46.0
-    let col_w = std.num.max<f32>(0.0, close_x - 6.0 - col_x)
+    let col_w = std.num.max<f32>(0.0, max_x - 6.0 - col_x)
     let col_y = 5.0
     v.stack("dock-hdr", ui.Box {
         w: .Fixed(w),
@@ -123,6 +162,20 @@ fn rep_sftp_dock_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<Re
                 rep_sf_text(mut v, "c", line, theme.small(), t.muted, .Left, col_w - 12.0)
             })
         }
+        rep_sf_at(mut v, "max", max_x, 11.0, |mut v| {
+            rep_icon_btn(
+                mut v,
+                "max-files",
+                .ArrowRight,
+                26.0,
+                26.0,
+                .Ghost,
+                t,
+                14.0,
+                t.bg,
+                .Some(.Cmd("layout:sftp")),
+            )
+        })
         rep_sf_at(mut v, "close", close_x, 11.0, |mut v| {
             rep_icon_btn(
                 mut v,
@@ -134,7 +187,7 @@ fn rep_sftp_dock_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<Re
                 t,
                 14.0,
                 t.bg,
-                .Some(.Cmd("sftp:dock-close")),
+                .Some(.Cmd("layout:terminal")),
             )
         })
         rep_sf_at(mut v, "line", 0.0, 47.0, |mut v| {

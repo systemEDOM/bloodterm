@@ -150,8 +150,8 @@ test "updater version: stable tag shape, matching and asset names" {
     let pre = parse_version("0.2.2-rc.1")?
     assert payload_asset_name(pre) == "bloodterm-0.2.2-rc.1-windows-x64-updater-payload.bin"
 
-    assert APP_VERSION == "0.2.1"
-    assert user_agent() == "BloodTerm/0.2.1"
+    assert APP_VERSION == "0.2.2"
+    assert user_agent() == "BloodTerm/0.2.2"
     assert platform_supported()
     assert RELEASE_SIGNING_PUBKEY_HEX.len() == 64u64
     assert API_URL == "https://api.github.com/repos/systemEDOM/bloodterm/releases/latest"

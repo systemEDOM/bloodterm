@@ -1,9 +1,18 @@
 /// Replica split menu popover (CppTerm `src/ui/split_menu.cpp`, shell spec §5): anchored under the
 /// Split button at the top-right of the tab strip — `pw = min(324, w)`, `x = w - 10 - pw`,
-/// `y = TAB_STRIP_H + 6 = 50`; scrim over the whole window, panel `R_LG`, `shadow dy 12`,
-/// two option rows (icon tile 28, title, wrapped helper, 16 px check slot) and a footer with the
-/// `Ctrl Shift S` kbd hint. Emits `split:panel` (swallow), `overlay:scrim` (close) and
-/// `split:terminal` / `split:dock-files` (only while enabled).
+/// `y = TAB_STRIP_H + 6 = 50`; scrim over the whole window, panel `R_LG`, `shadow dy 12`.
+///
+/// Contents (all Blood Charcoal tokens, same row anatomy as CppTerm):
+/// - `split:terminal` "Split terminal" and its orientation toggle `split:stack` "Stack panes top
+///   and bottom" (checked when the two panes stack; off = side by side);
+/// - the three explicit layouts `layout:terminal` "Maximize terminal", `layout:split` "Split
+///   terminal & Files" and `layout:sftp` "Maximize SFTP";
+/// - a boxed "Files dock position" control: a 4-way segmented rail Right / Left / Bottom / Top
+///   (`layout:dock:0..3`) picking where the Files dock sits, selected pill = accent soft plate;
+/// - footer with the `Ctrl Shift S` kbd hint.
+///
+/// Emits `split:panel` (swallow), `overlay:scrim` (close), the row commands above and
+/// `overlay:close` (Esc). Every actionable row closes the popover through its command.
 namespace bloodterm
 
 const REP_SMV_PANEL_W: f32 = 324.0
@@ -19,6 +28,10 @@ const REP_SMV_FOOTER_PT: f32 = 4.0
 const REP_SMV_KBD_H: f32 = 20.0
 const REP_SMV_FOOTER_H: f32 = 26.0
 const REP_SMV_DIVIDER_H: f32 = 1.0
+/// Files dock position section: 8 px inset, 6 px gaps, 30 px segmented rail.
+const REP_SMV_DOCK_PAD: f32 = 8.0
+const REP_SMV_DOCK_GAP: f32 = 6.0
+const REP_SMV_SEG_H: f32 = 30.0
 
 /// One split-menu option (`MenuItem`, `split_menu.cpp:29-36`).
 struct RepSmvItem {
@@ -56,17 +69,32 @@ fn rep_smv_item(
     }
 }
 
-/// `buildItems` (`split_menu.cpp:38-76`): "Split terminal" then "Dock Files" with their helper copy
-/// chosen from `split_tab`, `files_dock`, `view`, the tab count and the window width.
-fn rep_smv_build_items(s: RepState, mut v: ui.View<RepMsg>, vw: f32) -> Vec<RepSmvItem> {
+/// `buildItems` (`split_menu.cpp:39-99`): the four C++ rows plus the split orientation toggle,
+/// with copy chosen from `split_tab`, `split_stacked`, `files_dock`, `view`, the dock side, the
+/// tab count and whether the dock actually fits beside the terminal at the current window size.
+fn rep_smv_build_items(s: RepState, mut v: ui.View<RepMsg>, vw: f32, vh: f32) -> Vec<RepSmvItem> {
     let items: Vec<RepSmvItem> = []
-    // 1) Split terminal.
     let split_on = s.split_tab >= 0i64
     let split_enabled = split_on || s.tabs.len() > 1u64
-    let split_helper = if split_on {
+    let stacked = s.split_stacked
+    // Files is visible either as the dock beside the terminal or full window.
+    let files_on = s.files_dock || s.view is .Sftp
+    let files_enabled = files_on || !s.tabs.is_empty()
+    let terminal_only = (s.view is .Terminal) && !s.files_dock
+    let split_layout = (s.view is .Terminal) && s.files_dock
+    let sftp_max = s.view is .Sftp
+    let dock_side = rep_dock_side_of(s)
+    let dock_fits = rep_files_dock_side_by_side(s, vw, vh)
+
+    // 1) Split terminal: two panes inside the terminal area (independent of the Files layout).
+    let split_helper = if split_on && stacked {
+        "On — two stacked terminal panes. Choose to stop."
+    } else if split_on {
         "On — two terminal panes side by side. Choose to stop."
     } else if !split_enabled {
         "Open another host or tab first."
+    } else if stacked {
+        "Stacked top and bottom with another open tab."
     } else {
         "Side by side with another open tab."
     }
@@ -79,26 +107,90 @@ fn rep_smv_build_items(s: RepState, mut v: ui.View<RepMsg>, vw: f32) -> Vec<RepS
         split_enabled,
         mut v,
     ))
-    // 2) Dock Files.
-    let files_on = s.files_dock || s.view is .Sftp
-    let files_enabled = files_on || !s.tabs.is_empty()
-    let files_helper = if files_on && !s.files_dock && s.view is .Sftp {
-        "On — Files is open. Choose to hide."
-    } else if files_on && vw < REP_FILES_DOCK_MIN_W {
-        "On — full window while the window is narrow. Choose to hide."
-    } else if files_on {
-        "On — docked beside the terminal. Choose to hide."
+
+    // 2) Split orientation: off = side by side (default), on = stacked top and bottom.
+    let stack_helper = if !split_enabled {
+        "Open another host or tab first."
+    } else if stacked && split_on {
+        "On — split panes are stacked top and bottom."
+    } else if stacked {
+        "On — panes will stack top and bottom."
+    } else if split_on {
+        "Off — split panes sit side by side. Choose to stack."
+    } else {
+        "Off — panes sit side by side. Choose to stack."
+    }
+    items.push(rep_smv_item(
+        "split:stack",
+        "Stack panes top and bottom",
+        stack_helper,
+        .Sliders,
+        stacked,
+        split_enabled,
+        mut v,
+    ))
+
+    // 3) Maximize terminal (hide Files, give the terminal the full window).
+    let term_helper = if terminal_only {
+        "On — terminal has the full window."
     } else if !files_enabled {
         "Connect to a host first."
     } else {
-        "SFTP files beside the active terminal."
+        "Hide Files and give the terminal the full window."
     }
     items.push(rep_smv_item(
-        "split:dock-files",
-        "Dock Files",
-        files_helper,
+        "layout:terminal",
+        "Maximize terminal",
+        term_helper,
+        .Terminal,
+        terminal_only,
+        files_enabled,
+        mut v,
+    ))
+
+    // 4) Split terminal & Files: Files docked on the chosen side (narrow windows fall back to
+    // full-window Files while the layout stays on).
+    let split_layout_helper = if split_layout && !dock_fits {
+        "On — full-window Files while the window is narrow."
+    } else if split_layout && dock_side == REP_DOCK_LEFT {
+        "On — Files docked to the left of the terminal."
+    } else if split_layout && dock_side == REP_DOCK_RIGHT {
+        "On — Files docked to the right of the terminal."
+    } else if split_layout && dock_side == REP_DOCK_BOTTOM {
+        "On — Files docked below the terminal."
+    } else if split_layout {
+        "On — Files docked above the terminal."
+    } else if !files_enabled {
+        "Connect to a host first."
+    } else if dock_side == REP_DOCK_TOP || dock_side == REP_DOCK_BOTTOM {
+        "Terminal and SFTP files stacked in one window."
+    } else {
+        "Terminal beside SFTP files in one window."
+    }
+    items.push(rep_smv_item(
+        "layout:split",
+        "Split terminal & Files",
+        split_layout_helper,
         .Folder,
-        files_on,
+        split_layout,
+        files_enabled,
+        mut v,
+    ))
+
+    // 5) Maximize SFTP: full-window Files browser.
+    let sftp_helper = if sftp_max {
+        "On — SFTP fills the window."
+    } else if !files_enabled {
+        "Connect to a host first."
+    } else {
+        "Full-window SFTP file browser."
+    }
+    items.push(rep_smv_item(
+        "layout:sftp",
+        "Maximize SFTP",
+        sftp_helper,
+        .Server,
+        sftp_max,
         files_enabled,
         mut v,
     ))
@@ -239,20 +331,210 @@ fn rep_smv_row(item: RepSmvItem, item_w: f32, col_w: f32, t: theme.Palette, mut 
     }
 }
 
-/// Split menu overlay layer: scrim + popover panel (`paintSplitMenu`, `split_menu.cpp:80-166`).
+/// Files dock position selector: a 4-way segmented rail (Right / Left / Bottom / Top) in the
+/// official ui.kit style (30 px input_bg track, hairline, 2 px inset) whose selected plate is an
+/// accent-soft pill with an accent_line border that glides on `MOTION_TOUCH`. Clicks emit
+/// `layout:dock:<0..3>` (the `REP_DOCK_*` value). Disabled when Files is unavailable: muted
+/// labels, no plate and no click handlers.
+fn rep_smv_dock_seg(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    w: f32,
+    selected: u64,
+    enabled: bool,
+    t: theme.Palette,
+) {
+    let options: Vec<str> = ["Right", "Left", "Bottom", "Top"]
+    let n = 4u64
+    let seg_w = std.num.max<f32>(0.0, (w - 4.0) / n.to_f32())
+    let idx = if selected < n {
+        selected
+    } else {
+        0u64
+    }
+    let no_fill: Option<ui.Color> = .None
+    let track_bg = t.input_bg
+    let track_border = rep_flat(if enabled {
+        t.hairline
+    } else {
+        t.hairline_soft
+    }, track_bg)
+    let hov_bg = rep_flat(t.hover, track_bg)
+    let plate_bg = rep_over(t.accent, track_bg, 0.18)
+    let plate_border = rep_flat(t.accent_line, plate_bg)
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(track_border),
+        pad: ui.Insets.xy(2.0, 2.0),
+    })
+    v.stack(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(REP_SMV_SEG_H),
+        gap: 0.0,
+        style: track_st,
+    }) { mut v =>
+        if enabled {
+            v.row("rail", ui.Box.fill()) { mut v =>
+                v.decorative()
+                v.spacer("lead", ui.Sizing.Fixed { pt: idx.to_f32() * seg_w }, ui.Sizing.Fill)
+                let plate_st = v.style(ui.Style {
+                    bg: .Some(plate_bg),
+                    radius: theme.R_XS,
+                    border_w: 1.0,
+                    border: .Some(plate_border),
+                    transition: .Curve(MOTION_TOUCH.enter),
+                })
+                v.rect("choice", ui.Box {
+                    w: .Fixed(seg_w),
+                    h: .Fill,
+                    style: plate_st,
+                })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..n {
+                let is_sel = enabled && i == idx
+                let st = v.style(ui.Style {
+                    bg: .None,
+                    hover_bg: if !enabled || is_sel {
+                        no_fill
+                    } else {
+                        .Some(hov_bg)
+                    },
+                    pressed_bg: if !enabled || is_sel {
+                        no_fill
+                    } else {
+                        .Some(hov_bg)
+                    },
+                    radius: theme.R_XS,
+                })
+                v.stack("seg${i}", ui.Box {
+                    w: .Fixed(seg_w),
+                    h: .Fixed(26.0),
+                    gap: 0.0,
+                    style: st,
+                }) { mut v =>
+                    v.col("seg-t", ui.Box {
+                        w: .Fixed(seg_w),
+                        h: .Fixed(26.0),
+                        gap: 0.0,
+                        justify: .Center,
+                    }) { mut v =>
+                        let font = if is_sel {
+                            theme.small_medium()
+                        } else {
+                            theme.small()
+                        }
+                        let fg = if is_sel {
+                            t.text
+                        } else if enabled {
+                            t.muted
+                        } else {
+                            t.faint
+                        }
+                        rep_label_w(mut v, "t", options[i].clone(), font, fg, .Center, seg_w)
+                    }
+                }
+                if enabled {
+                    v.on_click(.Cmd("${key}:${i}"))
+                }
+            }
+        }
+    }
+}
+
+/// Height of the "Files dock position" section for an `item_w` wide panel.
+fn rep_smv_dock_h(mut v: ui.View<RepMsg>, item_w: f32, enabled: bool) -> f32 {
+    let inner_w = std.num.max<f32>(0.0, item_w - REP_SMV_DOCK_PAD * 2.0)
+    let helper = rep_smv_dock_helper(enabled)
+    let helper_h = rep_wrap_h(mut v, helper, theme.small(), inner_w)
+    REP_SMV_DOCK_PAD + rep_line_pitch(theme.small_medium()) + REP_SMV_DOCK_GAP + REP_SMV_SEG_H
+        + REP_SMV_DOCK_GAP + helper_h + REP_SMV_DOCK_PAD
+}
+
+fn rep_smv_dock_helper(enabled: bool) -> str {
+    if enabled {
+        "Where the Files dock sits beside the terminal."
+    } else {
+        "Connect to a host first."
+    }
+}
+
+/// Boxed "Files dock position" section: title, segmented side picker and a one-line helper, on a
+/// slightly raised panel (hover token over `t.panel`) with a soft hairline.
+fn rep_smv_dock_section(
+    s: RepState,
+    item_w: f32,
+    sec_h: f32,
+    enabled: bool,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let inner_w = std.num.max<f32>(0.0, item_w - REP_SMV_DOCK_PAD * 2.0)
+    let helper_lines = rep_wrap_split(mut v, rep_smv_dock_helper(enabled), theme.small(), inner_w)
+    let sec_bg = rep_flat(t.hover, t.panel)
+    let sec_st = v.style(ui.Style {
+        bg: .Some(sec_bg),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.panel)),
+    })
+    let title_col = if enabled {
+        t.text
+    } else {
+        t.muted
+    }
+    let helper_col = if enabled {
+        t.muted
+    } else {
+        t.faint
+    }
+    let sel: u64 = rep_dock_side_of(s).to_u64()
+    v.col("smv-dock", ui.Box {
+        w: .Fixed(item_w),
+        h: .Fixed(sec_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.xy(REP_SMV_DOCK_PAD, REP_SMV_DOCK_PAD),
+        style: sec_st,
+    }) { mut v =>
+        rep_label_w(
+            mut v,
+            "title",
+            "Files dock position",
+            theme.small_medium(),
+            title_col,
+            .Left,
+            inner_w,
+        )
+        rep_gap_h(mut v, "dg1", REP_SMV_DOCK_GAP)
+        rep_smv_dock_seg(mut v, "layout:dock", inner_w, sel, enabled, t)
+        rep_gap_h(mut v, "dg2", REP_SMV_DOCK_GAP)
+        rep_text_lines(mut v, "helper", helper_lines, theme.small(), helper_col, .Left, inner_w)
+    }
+}
+
+/// Split menu overlay layer: scrim + popover panel (`paintSplitMenu`, `split_menu.cpp:104-190`).
 /// Call inside the root stack while `s.overlay` is `.SplitMenu`; emits `overlay:scrim`,
-/// `split:panel`, `split:terminal`, `split:dock-files` and `overlay:close` (Esc).
+/// `split:panel`, `split:terminal`, `split:stack`, `layout:*` and `overlay:close` (Esc).
 pub fn rep_split_menu_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
     let vw = v.width()
-    let items = rep_smv_build_items(s, mut v, vw)
+    let vh = v.height()
+    let items = rep_smv_build_items(s, mut v, vw, vh)
     let pw = std.num.min<f32>(REP_SMV_PANEL_W, vw)
     let item_w = pw - REP_SMV_PAD * 2.0
     let col_w = item_w - REP_SMV_ITEM_PX * 2.0 - REP_SMV_ICON - REP_SMV_CHECK_W - REP_SMV_GAP_X * 2.0
+    let files_on = s.files_dock || s.view is .Sftp
+    let dock_enabled = files_on || !s.tabs.is_empty()
     let list_h = 0.0
     for it in items {
         list_h += it.h + REP_SMV_ITEM_GAP
     }
-    let panel_h = REP_SMV_PAD + list_h + REP_SMV_DIVIDER_H + REP_SMV_ITEM_GAP + REP_SMV_FOOTER_H + REP_SMV_PAD
+    let dock_h = rep_smv_dock_h(mut v, item_w, dock_enabled)
+    let panel_h = REP_SMV_PAD + list_h + dock_h + REP_SMV_ITEM_GAP + REP_SMV_DIVIDER_H + REP_SMV_ITEM_GAP
+        + REP_SMV_FOOTER_H + REP_SMV_PAD
     let panel_st = v.style(ui.Style {
         bg: .Some(t.panel),
         radius: theme.R_LG,
@@ -310,6 +592,8 @@ pub fn rep_split_menu_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>
                     }
                     rep_smv_row(items[i].clone(), item_w, col_w, t, mut v)
                 }
+                rep_gap_h(mut v, "dg0", REP_SMV_ITEM_GAP)
+                rep_smv_dock_section(s, item_w, dock_h, dock_enabled, t, mut v)
                 rep_gap_h(mut v, "dg", REP_SMV_ITEM_GAP)
                 v.rect("split-rule", ui.Box {
                     w: .Fixed(item_w),

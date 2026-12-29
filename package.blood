@@ -1,7 +1,7 @@
 /// BloodTerm - local-first SSH workspace.
 Package {
     name: "bloodterm"
-    version: "0.2.1"
+    version: "0.2.2"
     entry: "bloodterm.main"
     src: "src"
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Random, .Scheduler]

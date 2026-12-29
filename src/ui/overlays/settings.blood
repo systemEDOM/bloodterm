@@ -2,7 +2,7 @@
 /// header (H1 title, wrapped subtitle, Ghost X, hairline_soft divider) and a scrollable body of
 /// sections (Appearance, Terminal, Security, Updates [live only], About) built from cards. Every
 /// visible string, control id and colour follows the C++ source; visible product strings say
-/// BloodTerm ("BloodTerm 0.2.1 · demo build" / "BloodTerm 0.2.1 · Blood rewrite").
+/// BloodTerm ("BloodTerm 0.2.2 · demo build" / "BloodTerm 0.2.2 · Blood rewrite").
 ///
 /// Deviations / hooks:
 /// - The "Updates" card (`settings.cpp:204-330`) renders only in live mode (`!s.demo`, matching
@@ -14,7 +14,7 @@
 ///   of CppTerm's four stacked rounded layers.
 namespace bloodterm
 
-const REP_SET_VERSION: str = "0.2.1"
+const REP_SET_VERSION: str = "0.2.2"
 const REP_SET_MOTION_HELP: str = "Snap transitions and reveals instead of sliding them."
 const REP_SET_FONT_HELP: str = "JetBrains Mono, measured in points. Applies to every open session immediately."
 const REP_SET_SB_HELP_LIVE: str = "Lines kept per terminal session. Older lines are dropped first."

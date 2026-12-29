@@ -213,11 +213,8 @@ fn rep_tab_chip(c: RepChipLayout, active: bool, t: theme.Palette, mut v: ui.View
 }
 
 fn rep_tab_strip(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
-    let main_w = v.width() - if collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
+    // Main area width for the live (resizable) sidebar; collapsed => full window.
+    let main_w = rep_main_w(s, v.width())
     let start_x = if collapsed {
         42.0
     } else {

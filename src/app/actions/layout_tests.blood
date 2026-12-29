@@ -1,0 +1,1604 @@
+/// Resizable shell layout tests: sidebar / Files dock / split clamp formulas, side eligibility,
+/// layout geometry for all four dock sides and both split orientations, `layout:*` + `split:stack`
+/// commands, the drag state machine (start / move / end / cancel / double-click reset), live boot
+/// and demo scene defaults, and headless `ui.Scene` renders of the real `draw_rep_main` tree
+/// (handle nodes, badge, pane rects, split menu fit and pointer-driven drags).
+namespace bloodterm
+
+const RLT_W: f32 = 1280.0
+const RLT_H: f32 = 800.0
+
+fn rlt_near(a: f32, b: f32) -> bool {
+    let d = a - b
+    d > -0.0005 && d < 0.0005
+}
+
+fn rlt_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+// ---------------------------------------------------------------------------
+// Pure formulas
+// ---------------------------------------------------------------------------
+
+test "rep layout: sidebar and dock width clamp formulas" {
+    // Sidebar: clamp(stored, 220, clamp(winW - 520, 220, 420)).
+    assert rep_sidebar_max_w(1280.0) == 420.0
+    assert rep_sidebar_max_w(1600.0) == 420.0
+    assert rep_sidebar_max_w(800.0) == 280.0
+    assert rep_sidebar_max_w(720.0) == 220.0
+    assert rep_sidebar_max_w(600.0) == 220.0
+    assert rep_sidebar_eff_w(292.0, 1280.0) == 292.0
+    assert rep_sidebar_eff_w(100.0, 1280.0) == 220.0
+    assert rep_sidebar_eff_w(600.0, 1280.0) == 420.0
+    assert rep_sidebar_eff_w(350.0, 800.0) == 280.0
+    assert rep_sidebar_eff_w(292.0, 720.0) == 220.0
+    // clampSidebarWidth rounds to whole pixels.
+    assert rep_sidebar_clamp_w(301.6, 1280.0) == 302.0
+    assert rep_sidebar_clamp_w(301.4, 1280.0) == 301.0
+    assert rep_sidebar_clamp_w(10.0, 1280.0) == 220.0
+    assert rep_sidebar_clamp_w(999.0, 1280.0) == 420.0
+    assert rep_sidebar_clamp_w(999.0, 800.0) == 280.0
+
+    let s = new_rep_state()
+    assert s.sidebar_width == 292.0 && s.sidebar_collapsed == false
+    assert rep_sidebar_w(s, 1280.0) == 292.0
+    assert rep_main_w(s, 1280.0) == 988.0
+    s.sidebar_width = 360.0
+    assert rep_sidebar_w(s, 1280.0) == 360.0
+    assert rep_main_w(s, 1280.0) == 920.0
+    s.sidebar_collapsed = true
+    assert rep_sidebar_w(s, 1280.0) == 0.0
+    assert rep_main_w(s, 1280.0) == 1280.0
+
+    // Default dock width: round(clamp(winW * 0.42, 480, 600)).
+    assert rep_default_dock_w(1280.0) == 538.0
+    assert rep_default_dock_w(1000.0) == 480.0
+    assert rep_default_dock_w(1200.0) == 504.0
+    assert rep_default_dock_w(800.0) == 480.0
+    assert rep_default_dock_w(1600.0) == 600.0
+    assert rep_files_dock_width(1280.0) == 538.0
+
+    // Dock width bounds: hi = min(720, max(0, mainW - 300 - 1)), lo = min(360, hi).
+    let (lo, hi) = rep_dock_w_bounds(988.0)
+    assert lo == 360.0 && hi == 687.0
+    assert rep_dock_clamp_w(100.0, 988.0) == 360.0
+    assert rep_dock_clamp_w(1000.0, 988.0) == 687.0
+    assert rep_dock_clamp_w(538.4, 988.0) == 538.0
+    assert rep_dock_clamp_w(500.6, 988.0) == 501.0
+    // Small main area: the terminal keeps 300 px, so the dock shrinks below its 360 px minimum.
+    assert rep_dock_clamp_w(500.0, 500.0) == 199.0
+    assert rep_dock_clamp_w(10.0, 500.0) == 199.0
+    assert rep_dock_clamp_w(10.0, 200.0) == 0.0
+
+    // Effective dock width: 0 = automatic 42%, otherwise the stored width clamped.
+    let d = new_rep_state()
+    assert d.files_dock_width == 0.0
+    assert rep_dock_eff_w(d, 1280.0, 988.0) == 538.0
+    d.files_dock_width = 500.0
+    assert rep_dock_eff_w(d, 1280.0, 988.0) == 500.0
+    d.files_dock_width = 10.0
+    assert rep_dock_eff_w(d, 1280.0, 988.0) == 360.0
+    d.files_dock_width = 900.0
+    assert rep_dock_eff_w(d, 1280.0, 988.0) == 687.0
+
+    // Round-trip helper.
+    assert rep_layout_round_px(2.5) == 3.0
+    assert rep_layout_round_px(2.49) == 2.0
+    assert rep_layout_clamp(5.0, 0.0, 3.0) == 3.0
+    assert rep_layout_clamp(-1.0, 0.0, 3.0) == 0.0
+    assert rep_layout_clamp(2.0, 0.0, 3.0) == 2.0
+}
+
+test "rep layout: vertical dock bounds, eligibility, split ratio and badge text" {
+    // Vertical (Top/Bottom) dock height: automatic 38% of the content height, clamped 220..420;
+    // bounds 200..420, always leaving the terminal at least 220 px (+1 px divider).
+    assert rep_default_dock_h(726.0) == 276.0
+    assert rep_default_dock_h(500.0) == 220.0
+    assert rep_default_dock_h(1000.0) == 380.0
+    assert rep_default_dock_h(2000.0) == 420.0
+    let (lo, hi) = rep_dock_h_bounds(726.0)
+    assert lo == 200.0 && hi == 420.0
+    assert rep_dock_clamp_h(50.0, 726.0) == 200.0
+    assert rep_dock_clamp_h(999.0, 726.0) == 420.0
+    assert rep_dock_clamp_h(275.6, 726.0) == 276.0
+    let (lo2, hi2) = rep_dock_h_bounds(500.0)
+    assert lo2 == 200.0 && hi2 == 279.0
+    assert rep_dock_clamp_h(999.0, 500.0) == 279.0
+    // Content too short for the minimum: the dock shrinks to what is left above 220 px.
+    let (lo3, hi3) = rep_dock_h_bounds(300.0)
+    assert lo3 == 79.0 && hi3 == 79.0
+    assert rep_dock_clamp_h(200.0, 300.0) == 79.0
+    let d = new_rep_state()
+    assert d.files_dock_height == 0.0
+    assert rep_dock_eff_h(d, 726.0) == 276.0
+    d.files_dock_height = 320.0
+    assert rep_dock_eff_h(d, 726.0) == 320.0
+    d.files_dock_height = 10.0
+    assert rep_dock_eff_h(d, 726.0) == 200.0
+    d.files_dock_height = 999.0
+    assert rep_dock_eff_h(d, 726.0) == 420.0
+
+    // Side eligibility: Right/Left need mainW >= 360 + 300 + 1; Top/Bottom need
+    // contentH >= 200 + 220 + 1.
+    assert rep_dock_side_ok(REP_DOCK_RIGHT, 660.0, 726.0) == false
+    assert rep_dock_side_ok(REP_DOCK_RIGHT, 661.0, 726.0)
+    assert rep_dock_side_ok(REP_DOCK_LEFT, 661.0, 100.0)
+    assert rep_dock_side_ok(REP_DOCK_LEFT, 660.9, 726.0) == false
+    assert rep_dock_side_ok(REP_DOCK_TOP, 100.0, 420.0) == false
+    assert rep_dock_side_ok(REP_DOCK_TOP, 100.0, 421.0)
+    assert rep_dock_side_ok(REP_DOCK_BOTTOM, 0.0, 421.0)
+    assert rep_dock_side_is_h(REP_DOCK_RIGHT) && rep_dock_side_is_h(REP_DOCK_LEFT)
+    assert rep_dock_side_is_h(REP_DOCK_TOP) == false && rep_dock_side_is_h(REP_DOCK_BOTTOM) == false
+
+    // Dock side normalization / names / parsing.
+    let s = new_rep_state()
+    assert rep_dock_side_of(s) == REP_DOCK_RIGHT
+    s.files_dock_side = 9u8
+    assert rep_dock_side_of(s) == REP_DOCK_RIGHT
+    s.files_dock_side = REP_DOCK_TOP
+    assert rep_dock_side_of(s) == REP_DOCK_TOP
+    assert rep_dock_side_from_text("right") == 0i64
+    assert rep_dock_side_from_text("left") == 1i64
+    assert rep_dock_side_from_text("bottom") == 2i64
+    assert rep_dock_side_from_text("top") == 3i64
+    assert rep_dock_side_from_text("0") == 0i64
+    assert rep_dock_side_from_text("3") == 3i64
+    assert rep_dock_side_from_text("middle") == -1i64
+    assert rep_dock_side_from_text("4") == -1i64
+
+    // Split ratio clamp: 25%..75%, at least 200 px per pane when the area allows it.
+    assert rep_split_ratio_clamp(0.5, 988.0) == 0.5
+    assert rep_split_ratio_clamp(0.1, 988.0) == 0.25
+    assert rep_split_ratio_clamp(0.9, 988.0) == 0.75
+    assert rep_split_ratio_clamp(0.6, 988.0) == 0.6
+    // 700 px: 200 / 699 = 0.2861.., so 0.1 clamps to that and 0.95 to 1 - 200/699.
+    assert rlt_near(rep_split_ratio_clamp(0.1, 700.0), 0.28612)
+    assert rlt_near(rep_split_ratio_clamp(0.95, 700.0), 0.71388)
+    assert rep_split_ratio_clamp(0.65, 700.0) == 0.65
+    // 600 px: keeping 200 px per pane narrows the window to 200/599 .. 1 - 200/599.
+    assert rlt_near(rep_split_ratio_clamp(0.9, 600.0), 1.0 - 200.0 / 599.0)
+    assert rlt_near(rep_split_ratio_clamp(0.05, 600.0), 200.0 / 599.0)
+    assert rep_split_ratio_clamp(0.5, 600.0) == 0.5
+    // Too small for either limit: fall back to an even split.
+    assert rep_split_ratio_clamp(0.9, 400.0) == 0.5
+    assert rep_split_ratio_clamp(0.1, 350.0) == 0.5
+    assert rlt_near(rep_split_ratio_clamp(0.9, 402.0), 1.0 - 200.0 / 401.0)
+    assert rlt_near(rep_split_ratio_clamp(0.1, 402.0), 200.0 / 401.0)
+    assert rep_split_ratio_clamp(0.5, 10.0) == 0.5
+
+    // Badge text: "Sidebar <n> px", "Files <n> px", "Split <a>/<b>".
+    let b = new_rep_state()
+    apply_scene(mut b, "workspace")
+    b.layout_drag = REP_DRAG_SIDEBAR
+    assert rep_layout_badge_text(b, rep_layout_geom(b, 1280.0, 800.0)) == "Sidebar 292 px"
+    b.sidebar_width = 350.0
+    assert rep_layout_badge_text(b, rep_layout_geom(b, 1280.0, 800.0)) == "Sidebar 350 px"
+    b.layout_drag = REP_DRAG_DOCK
+    b.files_dock = true
+    b.files_dock_side = REP_DOCK_RIGHT
+    assert rep_layout_badge_text(b, rep_layout_geom(b, 1280.0, 800.0)) == "Files 538 px"
+    b.files_dock_side = REP_DOCK_TOP
+    assert rep_layout_badge_text(b, rep_layout_geom(b, 1280.0, 800.0)) == "Files 276 px"
+    // Split badge (only meaningful while a split is active, as during a split drag).
+    let sp = new_rep_state()
+    apply_scene(mut sp, "split")
+    sp.layout_drag = REP_DRAG_SPLIT
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == "Split 50/50"
+    sp.split_ratio = 0.62
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == "Split 62/38"
+    sp.split_ratio = 0.9
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == "Split 75/25"
+    sp.split_ratio = 0.1
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == "Split 25/75"
+    sp.split_ratio = 0.6
+    sp.split_stacked = true
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == "Split 60/40"
+    sp.layout_drag = REP_DRAG_NONE
+    assert rep_layout_badge_text(sp, rep_layout_geom(sp, 1280.0, 800.0)) == ""
+}
+
+// ---------------------------------------------------------------------------
+// Geometry snapshot (window logical px)
+// ---------------------------------------------------------------------------
+
+test "rep layout: geometry for the default workspace and all dock sides" {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    // Default 1280x800: sidebar 292, body 770 (800 - 30 status), content 726 under the 44 px strip.
+    let g = rep_layout_geom(s, 1280.0, 800.0)
+    assert g.side_w == 292.0 && g.body_h == 770.0 && g.main_w == 988.0 && g.content_h == 726.0
+    assert g.dock_ok == false && g.show_sftp_full == false
+    assert g.term_x == 292.0 && g.term_y == 44.0 && g.term_w == 988.0 && g.term_h == 726.0
+    assert g.split.active == false
+
+    // Sidebar collapsed: the dock and the terminal use the full window width.
+    s.sidebar_collapsed = true
+    let gc = rep_layout_geom(s, 1280.0, 800.0)
+    assert gc.side_w == 0.0 && gc.main_w == 1280.0 && gc.term_x == 0.0 && gc.term_w == 1280.0
+
+    // Files dock on the right: 538 wide dock, 1 px divider, 449 terminal.
+    s.sidebar_collapsed = false
+    s.files_dock = true
+    s.view = .Terminal
+    let gr = rep_layout_geom(s, 1280.0, 800.0)
+    assert gr.dock_ok && gr.show_sftp_full == false && gr.dock_side == REP_DOCK_RIGHT
+    assert gr.dock_w == 538.0 && gr.dock_h == 726.0 && gr.term_w == 449.0 && gr.term_h == 726.0
+    assert gr.term_x == 292.0 && gr.term_y == 44.0
+    assert gr.div_x == 741.0 && gr.div_y == 44.0
+    assert gr.dock_x == 742.0 && gr.dock_y == 44.0
+
+    // Dock on the left.
+    s.files_dock_side = REP_DOCK_LEFT
+    let gl = rep_layout_geom(s, 1280.0, 800.0)
+    assert gl.dock_ok && gl.dock_side == REP_DOCK_LEFT
+    assert gl.dock_x == 292.0 && gl.dock_w == 538.0 && gl.div_x == 830.0
+    assert gl.term_x == 831.0 && gl.term_w == 449.0 && gl.term_h == 726.0
+
+    // Dock at the bottom: 276 high dock, 449 terminal above it.
+    s.files_dock_side = REP_DOCK_BOTTOM
+    let gb = rep_layout_geom(s, 1280.0, 800.0)
+    assert gb.dock_ok && gb.dock_side == REP_DOCK_BOTTOM
+    assert gb.dock_h == 276.0 && gb.dock_w == 988.0 && gb.term_h == 449.0 && gb.term_w == 988.0
+    assert gb.term_y == 44.0 && gb.div_y == 493.0 && gb.dock_y == 494.0
+    assert gb.dock_x == 292.0 && gb.div_x == 292.0
+
+    // Dock at the top.
+    s.files_dock_side = REP_DOCK_TOP
+    let gt = rep_layout_geom(s, 1280.0, 800.0)
+    assert gt.dock_ok && gt.dock_side == REP_DOCK_TOP
+    assert gt.dock_y == 44.0 && gt.dock_h == 276.0 && gt.div_y == 320.0
+    assert gt.term_y == 321.0 && gt.term_h == 449.0 && gt.term_w == 988.0
+
+    // Stored dock sizes win over the automatic ones (clamped to the bounds).
+    s.files_dock_side = REP_DOCK_RIGHT
+    s.files_dock_width = 500.0
+    s.files_dock_height = 300.0
+    let gs = rep_layout_geom(s, 1280.0, 800.0)
+    assert gs.dock_w == 500.0 && gs.term_w == 487.0 && gs.div_x == 779.0 && gs.dock_x == 780.0
+    s.files_dock_side = REP_DOCK_BOTTOM
+    let gs2 = rep_layout_geom(s, 1280.0, 800.0)
+    assert gs2.dock_h == 300.0 && gs2.term_h == 425.0 && gs2.div_y == 469.0 && gs2.dock_y == 470.0
+    s.files_dock_width = 0.0
+    s.files_dock_height = 0.0
+
+    // Narrow windows: 1000 px wide with the 292 sidebar leaves 708 main -> dock shrinks so the
+    // terminal keeps 300 px (default 420 -> clamped to 407). 900 px wide (608 main) falls back to
+    // full-window Files.
+    s.files_dock_side = REP_DOCK_RIGHT
+    let gn = rep_layout_geom(s, 1000.0, 800.0)
+    assert gn.dock_ok && gn.dock_w == 407.0 && gn.term_w == 300.0 && gn.div_x == 592.0
+    let gn2 = rep_layout_geom(s, 900.0, 800.0)
+    assert gn2.dock_ok == false && gn2.show_sftp_full
+    assert gn2.term_w == 608.0 && gn2.term_h == 726.0
+
+    // A wider resized sidebar pushes the main area under the side-by-side threshold.
+    s.sidebar_width = 400.0
+    let gw = rep_layout_geom(s, 1040.0, 800.0)
+    assert gw.main_w == 640.0 && gw.dock_ok == false && gw.show_sftp_full
+    s.sidebar_width = 292.0
+
+    // Vertical eligibility: content height 421 is the minimum (window 495); 420 (494) falls back.
+    s.files_dock_side = REP_DOCK_TOP
+    let gv = rep_layout_geom(s, 1280.0, 495.0)
+    assert gv.content_h == 421.0 && gv.dock_ok
+    assert gv.dock_h == 200.0 && gv.term_h == 220.0 && gv.div_y == 244.0 && gv.term_y == 245.0
+    let gv2 = rep_layout_geom(s, 1280.0, 494.0)
+    assert gv2.dock_ok == false && gv2.show_sftp_full
+
+    // Full-window SFTP (view Sftp) never shows the dock beside the terminal.
+    s.files_dock = false
+    s.view = .Sftp
+    let gf = rep_layout_geom(s, 1280.0, 800.0)
+    assert gf.dock_ok == false && gf.show_sftp_full && gf.split.active == false
+
+    // No tabs: files_dock alone keeps the existing full-window fallback.
+    s.view = .Terminal
+    s.files_dock = true
+    s.tabs = []
+    let ge = rep_layout_geom(s, 1280.0, 800.0)
+    assert ge.dock_ok == false && ge.show_sftp_full
+
+    // The update strip (live, Ready, not dismissed) shrinks the body/content height by 32 px.
+    let u = new_rep_state()
+    u.demo = false
+    u.mode = .Unlocked
+    u.updater.phase = REP_UPD_READY
+    let gu = rep_layout_geom(u, 1280.0, 800.0)
+    assert gu.body_h == 738.0 && gu.content_h == 694.0
+}
+
+test "rep layout: split geometry side by side and stacked, with and without the dock" {
+    let s = new_rep_state()
+    apply_scene(mut s, "split")
+    let g = rep_layout_geom(s, 1280.0, 800.0)
+    let sp = g.split
+    assert sp.active && sp.stacked == false && sp.ratio == 0.5
+    // Default even split reproduces the original 50/50 truncating geometry: 493 | 1 | 494.
+    assert sp.area_x == 292.0 && sp.area_y == 44.0 && sp.area_w == 988.0 && sp.area_h == 726.0
+    assert sp.ax == 292.0 && sp.ay == 44.0 && sp.aw == 493.0 && sp.ah == 726.0
+    assert sp.dx == 785.0 && sp.dy == 44.0
+    assert sp.bx == 786.0 && sp.by == 44.0 && sp.bw == 494.0 && sp.bh == 726.0
+
+    // Ratio 0.6: trunc(987 * 0.6 = 592.2) = 592 | 1 | 395.
+    s.split_ratio = 0.6
+    let g6 = rep_layout_geom(s, 1280.0, 800.0).split
+    assert g6.aw == 592.0 && g6.dx == 884.0 && g6.bx == 885.0 && g6.bw == 395.0
+    // Out-of-range stored ratios clamp to 25..75%.
+    s.split_ratio = 0.01
+    let glo = rep_layout_geom(s, 1280.0, 800.0).split
+    assert glo.ratio == 0.25 && glo.aw == 246.0 && glo.bw == 741.0
+    s.split_ratio = 0.99
+    let ghi = rep_layout_geom(s, 1280.0, 800.0).split
+    assert ghi.ratio == 0.75 && ghi.aw == 740.0 && ghi.bw == 247.0
+    s.split_ratio = 0.5
+
+    // Stacked: top 362 | 1 | bottom 363 at even split.
+    s.split_stacked = true
+    let gst = rep_layout_geom(s, 1280.0, 800.0).split
+    assert gst.active && gst.stacked && gst.ratio == 0.5
+    assert gst.ax == 292.0 && gst.ay == 44.0 && gst.aw == 988.0 && gst.ah == 362.0
+    assert gst.dx == 292.0 && gst.dy == 406.0
+    assert gst.bx == 292.0 && gst.by == 407.0 && gst.bw == 988.0 && gst.bh == 363.0
+    // Stacked ratio 0.6: trunc(725 * 0.6 = 435) = 435 | 1 | 290.
+    s.split_ratio = 0.6
+    let gst6 = rep_layout_geom(s, 1280.0, 800.0).split
+    assert gst6.ah == 435.0 && gst6.dy == 479.0 && gst6.by == 480.0 && gst6.bh == 290.0
+    // Stacked ratio 0.7: trunc(725 * 0.7 = 507.5) = 507 | 1 | 218.
+    s.split_ratio = 0.7
+    let gst7 = rep_layout_geom(s, 1280.0, 800.0).split
+    assert gst7.ratio == 0.7 && gst7.ah == 507.0 && gst7.dy == 551.0 && gst7.bh == 218.0
+    // Stacked clamps on the height axis: the 200 px pane minimum gives 200/725 .. 1 - 200/725.
+    s.split_ratio = 0.95
+    let gsthi = rep_layout_geom(s, 1280.0, 800.0).split
+    assert rlt_near(gsthi.ratio, 1.0 - 200.0 / 725.0)
+    assert gsthi.ah == 525.0 || gsthi.ah == 524.0
+    s.split_ratio = 0.02
+    let gstlo = rep_layout_geom(s, 1280.0, 800.0).split
+    assert rlt_near(gstlo.ratio, 200.0 / 725.0)
+    assert gstlo.ah == 200.0
+    // Side-by-side at 988 px: 25%..75% are wider than the 200 px pane minimum.
+    s.split_stacked = false
+    s.split_ratio = 0.95
+    let gsxhi = rep_layout_geom(s, 1280.0, 800.0).split
+    assert gsxhi.ratio == 0.75 && gsxhi.aw == 740.0 && gsxhi.bw == 247.0
+    s.split_ratio = 0.02
+    let gsxlo = rep_layout_geom(s, 1280.0, 800.0).split
+    assert gsxlo.ratio == 0.25 && gsxlo.aw == 246.0 && gsxlo.bw == 741.0
+
+    // Side-by-side split inside the Right dock's terminal area (449 wide): 224 | 1 | 224.
+    s.split_stacked = false
+    s.split_ratio = 0.5
+    s.files_dock = true
+    let gd = rep_layout_geom(s, 1280.0, 800.0)
+    assert gd.dock_ok && gd.split.area_x == 292.0 && gd.split.area_w == 449.0
+    assert gd.split.aw == 224.0 && gd.split.dx == 516.0 && gd.split.bx == 517.0 && gd.split.bw == 224.0
+    // Stacked split inside the Bottom dock's terminal area (449 tall): 224 | 1 | 224.
+    s.split_stacked = true
+    s.files_dock_side = REP_DOCK_BOTTOM
+    let gd2 = rep_layout_geom(s, 1280.0, 800.0)
+    assert gd2.dock_ok && gd2.split.area_y == 44.0 && gd2.split.area_h == 449.0
+    assert gd2.split.ah == 224.0 && gd2.split.dy == 268.0 && gd2.split.by == 269.0 && gd2.split.bh == 224.0
+    // Side-by-side split while the dock is not eligible (full-window Files) is inactive.
+    s.split_stacked = false
+    s.files_dock_side = REP_DOCK_RIGHT
+    let gnf = rep_layout_geom(s, 900.0, 800.0)
+    assert gnf.show_sftp_full && gnf.split.active == false
+
+    // Single tab / no split: inactive.
+    apply_scene(mut s, "workspace")
+    let g1 = rep_layout_geom(s, 1280.0, 800.0).split
+    assert g1.active == false && g1.aw == g1.area_w && g1.ah == g1.area_h
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+test "rep layout: explicit layouts, dock placement, orientation toggle and resets" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "workspace")
+
+        // layout:split opens the dock on the stored side (Right by default) and closes the menu.
+        rlt_cmd(mut s, "split-action")
+        assert s.overlay is .SplitMenu
+        rlt_cmd(mut s, "layout:split")
+        assert s.overlay is .None && s.view is .Terminal && s.files_dock
+        assert s.toasts.len() == 0u64
+
+        // layout:terminal hides Files and keeps the menu closed.
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:terminal")
+        assert s.overlay is .None && s.view is .Terminal && s.files_dock == false
+        assert s.toasts.len() == 0u64
+
+        // layout:sftp maximizes the full-window Files browser.
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:sftp")
+        assert s.overlay is .None && s.view is .Sftp && s.files_dock == false
+        assert s.view is .Sftp
+
+        // Dock placement switches back to the docked layout on the chosen side.
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:dock:left")
+        assert s.overlay is .None && s.files_dock_side == REP_DOCK_LEFT
+        assert s.view is .Terminal && s.files_dock
+        // Segment commands use the numeric suffix (index == REP_DOCK_*).
+        rlt_cmd(mut s, "layout:dock:2")
+        assert s.files_dock_side == REP_DOCK_BOTTOM && s.files_dock && s.view is .Terminal
+        rlt_cmd(mut s, "layout:dock:top")
+        assert s.files_dock_side == REP_DOCK_TOP
+        rlt_cmd(mut s, "layout:dock:0")
+        assert s.files_dock_side == REP_DOCK_RIGHT
+        // Unknown side / malformed ids are harmless no-ops.
+        rlt_cmd(mut s, "layout:dock:middle")
+        assert s.files_dock_side == REP_DOCK_RIGHT
+        let before = s.files_dock_side
+        rlt_cmd(mut s, "layout:dock:9")
+        assert s.files_dock_side == before
+        // Dock placement from the full-window SFTP view returns to the docked layout.
+        rlt_cmd(mut s, "layout:sftp")
+        assert s.view is .Sftp
+        rlt_cmd(mut s, "layout:dock:bottom")
+        assert s.view is .Terminal && s.files_dock && s.files_dock_side == REP_DOCK_BOTTOM
+
+        // split:stack toggles orientation, closes the menu and preserves the active split.
+        apply_scene(mut s, "split")
+        assert s.split_tab == 2i64 && s.split_stacked == false
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "split:stack")
+        assert s.overlay is .None && s.split_stacked && s.split_tab == 2i64
+        assert s.active_tab == 1i64 && s.focus_pane == 1u8 && s.focused_terminal == 2u64
+        rlt_cmd(mut s, "split:stack")
+        assert s.split_stacked == false && s.split_tab == 2i64
+        // split:dock-files keeps its legacy toggle semantics.
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "split:dock-files")
+        assert s.files_dock && s.view is .Terminal && s.overlay is .None
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "split:dock-files")
+        assert s.files_dock == false && s.view is .Terminal
+
+        // No tabs: layout:split / layout:sftp / layout:dock:* toast and change nothing.
+        apply_scene(mut s, "empty-session")
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:split")
+        assert s.overlay is .None && s.files_dock == false && s.view is .Terminal
+        assert s.toasts.len() == 1u64 && s.toasts[0u64].kind == REP_TOAST_INFO
+        assert s.toasts[0u64].text == "Connect to a host first"
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:sftp")
+        assert s.view is .Terminal && s.toasts.len() == 2u64
+        assert s.toasts[1u64].text == "Connect to a host first"
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:dock:left")
+        assert s.files_dock_side == REP_DOCK_RIGHT && s.files_dock == false
+        assert s.toasts.len() == 3u64 && s.toasts[2u64].text == "Connect to a host first"
+        // layout:terminal with no tabs: no toast, nothing to hide.
+        rlt_cmd(mut s, "split-action")
+        rlt_cmd(mut s, "layout:terminal")
+        assert s.overlay is .None && s.view is .Terminal && s.files_dock == false
+        assert s.toasts.len() == 3u64
+
+        // Double-click reset commands.
+        let r = new_rep_state()
+        apply_scene(mut r, "split")
+        r.sidebar_width = 380.0
+        r.files_dock_width = 500.0
+        r.files_dock_height = 300.0
+        r.split_ratio = 0.7
+        r.layout_drag = REP_DRAG_SIDEBAR
+        rlt_cmd(mut r, "layout:reset:sidebar")
+        assert r.sidebar_width == 292.0 && r.layout_drag == REP_DRAG_NONE
+        r.layout_drag = REP_DRAG_DOCK
+        rlt_cmd(mut r, "layout:reset:dock")
+        assert r.files_dock_width == 0.0 && r.files_dock_height == 0.0 && r.layout_drag == REP_DRAG_NONE
+        r.layout_drag = REP_DRAG_SPLIT
+        rlt_cmd(mut r, "layout:reset:split")
+        assert r.split_ratio == 0.5 && r.layout_drag == REP_DRAG_NONE
+        assert r.split_tab == 2i64 && r.split_stacked == false
+        // Unknown reset kind / layout id are safe no-ops.
+        rlt_cmd(mut r, "layout:reset:bogus")
+        rlt_cmd(mut r, "layout:bogus")
+        assert r.split_ratio == 0.5 && r.sidebar_width == 292.0
+        // A layout command only closes the Split menu, never another overlay.
+        apply_scene(mut r, "settings")
+        assert r.overlay is .Settings
+        rlt_cmd(mut r, "layout:sftp")
+        assert r.overlay is .Settings && r.view is .Sftp
+    }
+}
+
+test "rep layout: drag state machine for sidebar, dock and split dividers" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "workspace")
+
+        // --- Sidebar ---
+        // Start stores the effective width + raw stored value and the press position.
+        rlt_cmd(mut s, "layout:drag-start:sidebar:300:200")
+        assert s.layout_drag == REP_DRAG_SIDEBAR
+        assert s.layout_drag_start_x == 300.0 && s.layout_drag_start_y == 200.0
+        assert s.layout_drag_base == 292.0 && s.layout_drag_stored == 292.0
+        assert s.layout_drag_px == 300.0 && s.layout_drag_py == 200.0
+        // Move: clampSidebarWidth(base + dx).
+        rlt_cmd(mut s, "layout:drag-move:350:210")
+        assert s.sidebar_width == 342.0 && s.layout_drag_px == 350.0 && s.layout_drag_py == 210.0
+        rlt_cmd(mut s, "layout:drag-move:1000:200")
+        assert s.sidebar_width == 420.0
+        rlt_cmd(mut s, "layout:drag-move:-500:200")
+        assert s.sidebar_width == 220.0
+        rlt_cmd(mut s, "layout:drag-move:260:200")
+        assert s.sidebar_width == 252.0
+        // End keeps the new width and clears the drag.
+        rlt_cmd(mut s, "layout:drag-end")
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 252.0
+        // Move without a drag is ignored.
+        rlt_cmd(mut s, "layout:drag-move:500:500")
+        assert s.sidebar_width == 252.0
+
+        // Cancel restores the raw stored value (even when it was outside the clamp).
+        s.sidebar_width = 500.0
+        rlt_cmd(mut s, "layout:drag-start:sidebar:300:200")
+        assert s.layout_drag_base == 420.0 && s.layout_drag_stored == 500.0
+        rlt_cmd(mut s, "layout:drag-move:270:200")
+        assert s.sidebar_width == 390.0
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 500.0
+        assert rep_sidebar_w(s, 1280.0) == 420.0
+        // End after a cancel (pointer release) is harmless.
+        rlt_cmd(mut s, "layout:drag-end")
+        assert s.layout_drag == REP_DRAG_NONE
+        // Cancel without a drag is a no-op.
+        s.sidebar_width = 330.0
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.sidebar_width == 330.0
+
+        // Collapsed sidebar: the handle is hidden, so a drag never starts.
+        s.sidebar_collapsed = true
+        rlt_cmd(mut s, "layout:drag-start:sidebar:300:200")
+        assert s.layout_drag == REP_DRAG_NONE
+        s.sidebar_collapsed = false
+        s.sidebar_width = 292.0
+
+        // Malformed coordinates / kind / missing dock are ignored.
+        rlt_cmd(mut s, "layout:drag-start:sidebar:abc:200")
+        rlt_cmd(mut s, "layout:drag-start:bogus:1:2")
+        assert s.layout_drag == REP_DRAG_NONE
+        rlt_cmd(mut s, "layout:drag-start:dock:100:100")
+        assert s.layout_drag == REP_DRAG_NONE
+
+        // --- Dock, Right: dragging left widens (base - dx). ---
+        rlt_cmd(mut s, "layout:split")
+        assert s.files_dock && s.files_dock_side == REP_DOCK_RIGHT
+        rlt_cmd(mut s, "layout:drag-start:dock:741:300")
+        assert s.layout_drag == REP_DRAG_DOCK
+        assert s.layout_drag_base == 538.0 && s.layout_drag_stored == 0.0
+        rlt_cmd(mut s, "layout:drag-move:681:300")
+        assert s.files_dock_width == 598.0
+        rlt_cmd(mut s, "layout:drag-move:1400:300")
+        assert s.files_dock_width == 360.0
+        rlt_cmd(mut s, "layout:drag-move:-600:300")
+        assert s.files_dock_width == 687.0
+        rlt_cmd(mut s, "layout:drag-move:741:300")
+        assert s.files_dock_width == 538.0
+        // Escape restores the stored raw value (0 = automatic again).
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.files_dock_width == 0.0 && s.layout_drag == REP_DRAG_NONE
+        assert rep_dock_eff_w(s, 1280.0, 988.0) == 538.0
+
+        // --- Dock, Left: dragging right widens (base + dx). ---
+        rlt_cmd(mut s, "layout:dock:left")
+        rlt_cmd(mut s, "layout:drag-start:dock:830:300")
+        assert s.layout_drag_base == 538.0
+        rlt_cmd(mut s, "layout:drag-move:870:300")
+        assert s.files_dock_width == 578.0
+        rlt_cmd(mut s, "layout:drag-move:-300:300")
+        assert s.files_dock_width == 360.0
+        rlt_cmd(mut s, "layout:drag-move:2000:300")
+        assert s.files_dock_width == 687.0
+        rlt_cmd(mut s, "layout:drag-end")
+        assert s.layout_drag == REP_DRAG_NONE && s.files_dock_width == 687.0
+
+        // --- Dock, Bottom: dragging up widens (base - dy); stored in files_dock_height. ---
+        rlt_cmd(mut s, "layout:dock:bottom")
+        s.files_dock_width = 0.0
+        rlt_cmd(mut s, "layout:drag-start:dock:600:493")
+        assert s.layout_drag_base == 276.0 && s.layout_drag_stored == 0.0
+        rlt_cmd(mut s, "layout:drag-move:600:443")
+        assert s.files_dock_height == 326.0 && s.files_dock_width == 0.0
+        rlt_cmd(mut s, "layout:drag-move:600:-500")
+        assert s.files_dock_height == 420.0
+        rlt_cmd(mut s, "layout:drag-move:600:1200")
+        assert s.files_dock_height == 200.0
+        // Cancel restores the raw stored height only.
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.files_dock_height == 0.0 && s.layout_drag == REP_DRAG_NONE
+
+        // --- Dock, Top: dragging down widens (base + dy). ---
+        rlt_cmd(mut s, "layout:dock:top")
+        rlt_cmd(mut s, "layout:drag-start:dock:600:320")
+        assert s.layout_drag_base == 276.0
+        rlt_cmd(mut s, "layout:drag-move:600:370")
+        assert s.files_dock_height == 326.0
+        rlt_cmd(mut s, "layout:drag-end")
+        assert s.layout_drag == REP_DRAG_NONE && s.files_dock_height == 326.0
+        // Stored height survives a side switch (kept for the next Top/Bottom layout).
+        rlt_cmd(mut s, "layout:dock:right")
+        let gh = rep_layout_geom(s, 1280.0, 800.0)
+        assert gh.dock_h == 726.0 && gh.dock_w == 538.0
+        s.files_dock_height = 0.0
+
+        // --- Split, side by side: ratio = base + dx / (area_w - 1). ---
+        apply_scene(mut s, "split")
+        rlt_cmd(mut s, "layout:drag-start:split:785:300")
+        assert s.layout_drag == REP_DRAG_SPLIT
+        assert s.layout_drag_base == 0.5 && s.layout_drag_stored == 0.5
+        rlt_cmd(mut s, "layout:drag-move:884:300")
+        // 0.5 + 99 / 987 = 0.60030.. -> trunc(987 * ratio) = 592.
+        assert rlt_near(s.split_ratio, 0.5 + 99.0 / 987.0)
+        let g1 = rep_layout_geom(s, 1280.0, 800.0).split
+        assert g1.aw == 592.0 && g1.dx == 884.0 && g1.bw == 395.0
+        rlt_cmd(mut s, "layout:drag-move:3000:300")
+        assert s.split_ratio == 0.75
+        rlt_cmd(mut s, "layout:drag-move:-3000:300")
+        assert s.split_ratio == 0.25
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.split_ratio == 0.5 && s.layout_drag == REP_DRAG_NONE
+        // End keeps the dragged ratio.
+        rlt_cmd(mut s, "layout:drag-start:split:785:300")
+        rlt_cmd(mut s, "layout:drag-move:686:300")
+        assert rlt_near(s.split_ratio, 0.5 - 99.0 / 987.0)
+        rlt_cmd(mut s, "layout:drag-end")
+        assert s.layout_drag == REP_DRAG_NONE && rlt_near(s.split_ratio, 0.5 - 99.0 / 987.0)
+        assert s.split_tab == 2i64
+
+        // --- Split, stacked: ratio = base + dy / (area_h - 1). ---
+        apply_scene(mut s, "split")
+        rlt_cmd(mut s, "split:stack")
+        assert s.split_stacked
+        rlt_cmd(mut s, "layout:drag-start:split:500:406")
+        assert s.layout_drag_base == 0.5
+        rlt_cmd(mut s, "layout:drag-move:500:479")
+        // 0.5 + 73 / 725 = 0.60069.. -> trunc(725 * ratio) = 435.
+        assert rlt_near(s.split_ratio, 0.5 + 73.0 / 725.0)
+        let gs = rep_layout_geom(s, 1280.0, 800.0).split
+        assert gs.stacked && gs.ah == 435.0 && gs.dy == 479.0 && gs.bh == 290.0
+        // Stacked axis 726 px: the 200 px pane minimum limits the ratio to 200/725 .. 1 - 200/725.
+        rlt_cmd(mut s, "layout:drag-move:500:2000")
+        assert rlt_near(s.split_ratio, 1.0 - 200.0 / 725.0)
+        rlt_cmd(mut s, "layout:drag-move:500:-2000")
+        assert rlt_near(s.split_ratio, 200.0 / 725.0)
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.split_ratio == 0.5 && s.layout_drag == REP_DRAG_NONE
+
+        // No active split: a split drag never starts.
+        apply_scene(mut s, "workspace")
+        rlt_cmd(mut s, "layout:drag-start:split:785:300")
+        assert s.layout_drag == REP_DRAG_NONE
+
+        // Split drag inside the Right dock: uses the docked terminal area width (449 -> 448).
+        apply_scene(mut s, "split")
+        rlt_cmd(mut s, "layout:split")
+        let gd = rep_layout_geom(s, 1280.0, 800.0).split
+        assert gd.area_w == 449.0 && gd.aw == 224.0 && gd.dx == 516.0
+        rlt_cmd(mut s, "layout:drag-start:split:516:300")
+        // Dragging 7 px left: 0.5 - 7 / 448 = 0.484375 exactly -> trunc(448 * ratio) = 217.
+        rlt_cmd(mut s, "layout:drag-move:509:300")
+        assert s.split_ratio == 0.484375
+        let gd2 = rep_layout_geom(s, 1280.0, 800.0).split
+        assert gd2.aw == 217.0 && gd2.dx == 509.0 && gd2.bw == 231.0
+        // The 449 px terminal cannot go past 1 - 200/448 (the right pane keeps its 200 px minimum).
+        rlt_cmd(mut s, "layout:drag-move:561:300")
+        assert s.split_ratio > 0.5535 && s.split_ratio < 0.5537
+        let gd3 = rep_layout_geom(s, 1280.0, 800.0).split
+        assert gd3.bw >= 200.0 && gd3.bw <= 201.0 && gd3.aw + gd3.bw + 1.0 == 449.0
+        rlt_cmd(mut s, "layout:drag-end")
+        // Narrow fallback (full-window Files): the split handle is hidden -> no drag start.
+        s.split_ratio = 0.5
+        s.width = 900.0
+        rlt_cmd(mut s, "layout:drag-start:split:500:300")
+        assert s.layout_drag == REP_DRAG_NONE
+        s.width = 1280.0
+
+        // A stored out-of-range ratio restores the raw value on cancel.
+        apply_scene(mut s, "split")
+        s.split_ratio = 0.9
+        rlt_cmd(mut s, "layout:drag-start:split:786:300")
+        assert rlt_near(s.layout_drag_base, 0.75) && s.layout_drag_stored == 0.9
+        rlt_cmd(mut s, "layout:drag-move:700:300")
+        // 0.75 - 86 / 987 (the drag starts from the clamped effective ratio, not the raw 0.9).
+        assert rlt_near(s.split_ratio, 0.75 - 86.0 / 987.0)
+        rlt_cmd(mut s, "layout:drag-cancel")
+        assert s.split_ratio == 0.9 && s.layout_drag == REP_DRAG_NONE
+        assert rep_layout_geom(s, 1280.0, 800.0).split.ratio == 0.75
+    }
+}
+
+test "rep layout: live boot and demo scenes reset the layout fields" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        // Every demo scene starts from the default layout.
+        let s = new_rep_state()
+        let names = ["workspace", "sftp", "split", "empty-session", "settings"]
+        for name in names {
+            s.sidebar_width = 400.0
+            s.files_dock_width = 500.0
+            s.files_dock_height = 300.0
+            s.files_dock_side = REP_DOCK_LEFT
+            s.split_ratio = 0.7
+            s.split_stacked = true
+            s.layout_drag = REP_DRAG_SPLIT
+            s.layout_drag_start_x = 12.0
+            s.layout_drag_start_y = 34.0
+            s.layout_drag_base = 0.6
+            s.layout_drag_stored = 0.55
+            s.layout_drag_px = 56.0
+            s.layout_drag_py = 78.0
+            apply_scene(mut s, name)
+            assert s.sidebar_width == 292.0
+            assert s.files_dock_width == 0.0 && s.files_dock_height == 0.0
+            assert s.files_dock_side == REP_DOCK_RIGHT
+            assert s.split_ratio == 0.5 && s.split_stacked == false
+            assert s.layout_drag == REP_DRAG_NONE
+            assert s.layout_drag_start_x == 0.0 && s.layout_drag_start_y == 0.0
+            assert s.layout_drag_base == 0.0 && s.layout_drag_stored == 0.0
+            assert s.layout_drag_px == 0.0 && s.layout_drag_py == 0.0
+        }
+        // Defaults of a fresh state too.
+        let d = new_rep_state()
+        assert d.sidebar_width == 292.0 && d.files_dock_width == 0.0 && d.files_dock_height == 0.0
+        assert d.files_dock_side == REP_DOCK_RIGHT && d.split_ratio == 0.5 && d.split_stacked == false
+        assert d.layout_drag == REP_DRAG_NONE
+
+        // liveBoot resets the layout fields (sidebar 292, auto dock, right side, even side-by-side
+        // split, no drag).
+        let l = new_rep_state()
+        apply_scene(mut l, "split")
+        l.sidebar_width = 380.0
+        l.files_dock_width = 500.0
+        l.files_dock_height = 300.0
+        l.files_dock_side = REP_DOCK_TOP
+        l.split_ratio = 0.65
+        l.split_stacked = true
+        l.layout_drag = REP_DRAG_SIDEBAR
+        l.layout_drag_start_x = 10.0
+        l.layout_drag_start_y = 20.0
+        l.layout_drag_base = 300.0
+        l.layout_drag_stored = 310.0
+        l.layout_drag_px = 30.0
+        l.layout_drag_py = 40.0
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-layout-boot-${bloodterm.model.now_millis()}"
+        rep_live_boot_at(mut l, dir)
+        assert l.demo == false && l.mode is .Onboarding
+        assert l.sidebar_width == 292.0 && l.sidebar_collapsed == false
+        assert l.files_dock_width == 0.0 && l.files_dock_height == 0.0
+        assert l.files_dock_side == REP_DOCK_RIGHT
+        assert l.split_ratio == 0.5 && l.split_stacked == false
+        assert l.layout_drag == REP_DRAG_NONE && l.layout_drag_base == 0.0 && l.layout_drag_stored == 0.0
+        assert l.layout_drag_start_x == 0.0 && l.layout_drag_start_y == 0.0
+        assert l.layout_drag_px == 0.0 && l.layout_drag_py == 0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless scene renders of the real `draw_rep_main` tree
+// ---------------------------------------------------------------------------
+
+fn rlt_draw(s: RepState, mut v: ui.View<RepMsg>) {
+    draw_rep_main(ui.app.MAIN, s, mut v)
+}
+
+fn rlt_on(mut s: RepState, move msg: RepMsg, move cmds: ui.Cmds<RepMsg>) -> ui.Cmds<RepMsg> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    match move msg {
+        .Cmd(id) => rep_cmd(mut s, id, mut cmds)
+        .Edit(field, value) => rep_edit(mut s, field, value)
+        _ => ()
+    }
+    cmds
+}
+
+fn rlt_scene(mut s: RepState, name: str, w: f32, h: f32) -> ui.Scene<RepMsg> {
+    apply_scene(mut s, name)
+    s.width = w
+    s.height = h
+    let sc = ui.Scene.open<RepMsg>(64u64, w, h)
+    sc.prefer(ui.MotionPref.Instant)
+    sc
+}
+
+fn rlt_step(mut w: ui.Scene<RepMsg>, s: RepState, mut sh: ui.FakeShell, text: ui.OutlineText) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rlt_draw)
+    let _ = w.step_with(s, mut sh, text, rlt_draw)
+}
+
+fn rlt_rect(w: ui.Scene<RepMsg>, id: ui.Id) -> ui.Rect {
+    match w.rect_of(id) {
+        .Some(r) => r,
+        .None => ui.Rect {
+            x: -1.0,
+            y: -1.0,
+            w: -1.0,
+            h: -1.0,
+        },
+    }
+}
+
+fn rlt_has(w: ui.Scene<RepMsg>, id: ui.Id) -> bool {
+    match w.rect_of(id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn rlt_sidebar() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-body").child("rep-body-row").child("rep-sidebar")
+}
+
+fn rlt_main() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-body").child("rep-body-row").child("rep-main")
+}
+
+fn rlt_handles() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-body").child("rep-handles")
+}
+
+fn rlt_sidebar_handle() -> ui.Id {
+    rlt_handles().child("at-sb-resize").child("sidebar-resize")
+}
+
+fn rlt_dock_handle() -> ui.Id {
+    rlt_handles().child("at-dock-resize").child("dock-resize")
+}
+
+fn rlt_split_handle() -> ui.Id {
+    rlt_handles().child("at-split-resize").child("split-resize")
+}
+
+fn rlt_badge() -> ui.Id {
+    rlt_handles().child("at-layout-badge").child("layout-badge-pill")
+}
+
+fn rlt_content() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-body").child("rep-body-row").child("rep-main").child("rep-content")
+}
+
+fn rlt_sftp_full() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-body").child("rep-body-row").child("rep-main").child("rep-content-sftp")
+}
+
+test "rep layout render: default sidebar, resized sidebar and handle nodes" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "workspace", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_step(mut w, s, mut sh, text)
+
+        // Default sidebar 292 + 1 px hairline inside the 770 px body; main fills the rest.
+        let sb = rlt_rect(w, rlt_sidebar())
+        assert sb.x == 0.0 && sb.y == 0.0 && sb.w == 292.0 && sb.h == 770.0
+        let mn = rlt_rect(w, rlt_main())
+        assert mn.x == 292.0 && mn.w == 988.0 && mn.h == 770.0
+        // Sidebar resize handle: 8 px inside the sidebar's right edge, body height.
+        let shd = rlt_rect(w, rlt_sidebar_handle())
+        assert shd.x == 284.0 && shd.y == 0.0 && shd.w == 8.0 && shd.h == 770.0
+        // Resting visuals: glow + 1 px seam at the hairline + 3x26 pill; no drag line or badge.
+        let hpath = rlt_sidebar_handle()
+        assert rlt_has(w, hpath.child("at-v-glow").child("g"))
+        assert rlt_has(w, hpath.child("at-v-seam").child("s"))
+        // The resting seam is local to the pill: 48 px center + 24 px softer shoulders each side
+        // (337..433 in the 770 px body) on the hairline column x = 291.
+        let seam = rlt_rect(w, hpath.child("at-v-seam").child("s"))
+        assert seam.x == 291.0 && seam.y == 361.0 && seam.w == 1.0 && seam.h == 48.0
+        let seam_t = rlt_rect(w, hpath.child("at-v-seam-top").child("s"))
+        assert seam_t.x == 291.0 && seam_t.y == 337.0 && seam_t.w == 1.0 && seam_t.h == 24.0
+        let seam_b = rlt_rect(w, hpath.child("at-v-seam-bot").child("s"))
+        assert seam_b.x == 291.0 && seam_b.y == 409.0 && seam_b.w == 1.0 && seam_b.h == 24.0
+        let pill = rlt_rect(w, hpath.child("at-v-pill").child("p"))
+        assert pill.w == 3.0 && pill.h == 26.0 && pill.y == 372.0
+        assert rlt_has(w, hpath.child("at-v-line").child("l")) == false
+        assert rlt_has(w, rlt_badge()) == false
+        // No dock and no split: those handles are absent (and the handles overlay exists).
+        assert rlt_has(w, rlt_handles())
+        assert rlt_has(w, rlt_dock_handle()) == false
+        assert rlt_has(w, rlt_split_handle()) == false
+
+        // Resized sidebar (340): sidebar + main + handle follow the stored width.
+        s.sidebar_width = 340.0
+        rlt_step(mut w, s, mut sh, text)
+        let sb2 = rlt_rect(w, rlt_sidebar())
+        assert sb2.w == 340.0 && sb2.h == 770.0
+        let mn2 = rlt_rect(w, rlt_main())
+        assert mn2.x == 340.0 && mn2.w == 940.0
+        let shd2 = rlt_rect(w, rlt_sidebar_handle())
+        assert shd2.x == 332.0 && shd2.w == 8.0
+        let seam2 = rlt_rect(w, rlt_sidebar_handle().child("at-v-seam").child("s"))
+        assert seam2.x == 339.0
+
+        // Dragging frame (state-driven): active line + glow + 56 px pill + size badge.
+        s.layout_drag = REP_DRAG_SIDEBAR
+        s.layout_drag_px = 336.0
+        s.layout_drag_py = 300.0
+        rlt_step(mut w, s, mut sh, text)
+        let hpath2 = rlt_sidebar_handle()
+        assert rlt_has(w, hpath2.child("at-v-line").child("l"))
+        assert rlt_has(w, hpath2.child("at-v-seam").child("s")) == false
+        let line = rlt_rect(w, hpath2.child("at-v-line").child("l"))
+        assert line.x == 338.0 && line.w == 2.0 && line.h == 770.0
+        let glow = rlt_rect(w, hpath2.child("at-v-glow").child("g"))
+        assert glow.x == 333.0 && glow.w == 7.0 && glow.h == 770.0
+        let pill2 = rlt_rect(w, hpath2.child("at-v-pill").child("p"))
+        assert pill2.w == 5.0 && pill2.h == 56.0
+        assert rlt_has(w, rlt_badge())
+        let bd = rlt_rect(w, rlt_badge())
+        // Badge ("Sidebar 340 px") is centered on the divider (x=340) at pointer y + 22 = 322.
+        assert bd.h == 24.0 && bd.y == 322.0
+        assert bd.x > 260.0 && bd.x + bd.w > 340.0 && bd.w > 60.0 && bd.w < 200.0
+        s.layout_drag = REP_DRAG_NONE
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_badge()) == false
+
+        // Narrow sidebar (220): the inner column is 219 + 1 px hairline and the collapse button,
+        // search trigger and footer tools all stay inside the sidebar.
+        let sb_head = rlt_sidebar().child("sb-col").child("sb-head")
+        let collapse_btn = sb_head.child("sb-collapse").child("collapse-sidebar")
+        let search_trig = rlt_sidebar().child("sb-col").child("sb-search-row").child("search-trigger")
+        s.sidebar_width = 220.0
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_rect(w, rlt_sidebar()).w == 220.0
+        assert rlt_rect(w, rlt_sidebar().child("sb-col")).w == 219.0
+        assert rlt_rect(w, rlt_sidebar().child("sb-hairline")).x == 219.0
+        let cb = rlt_rect(w, collapse_btn)
+        assert cb.x == 182.0 && cb.w == 30.0 && cb.x + cb.w <= 220.0
+        let st = rlt_rect(w, search_trig)
+        assert st.x == 14.0 && st.w == 192.0 && st.x + st.w <= 220.0
+        // The "by OmSoft" byline drops out on narrow sidebars instead of colliding.
+        assert rlt_has(w, sb_head.child("sb-by")) == false
+        assert rlt_rect(w, rlt_sidebar_handle()).x == 212.0
+
+        // Wide sidebar (420): collapse button follows the right edge; byline present again.
+        s.sidebar_width = 420.0
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_rect(w, rlt_sidebar()).w == 420.0
+        let cb2 = rlt_rect(w, collapse_btn)
+        assert cb2.x == 382.0 && cb2.w == 30.0
+        let st2 = rlt_rect(w, search_trig)
+        assert st2.x == 14.0 && st2.w == 392.0
+        assert rlt_has(w, sb_head.child("sb-by"))
+        assert rlt_rect(w, rlt_main()).x == 420.0 && rlt_rect(w, rlt_main()).w == 860.0
+        assert rlt_rect(w, rlt_sidebar_handle()).x == 412.0
+        // Stored widths beyond the clamp (e.g. after the window narrows) snap to the bounds.
+        s.sidebar_width = 600.0
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_rect(w, rlt_sidebar()).w == 420.0
+        s.sidebar_width = 292.0
+        rlt_step(mut w, s, mut sh, text)
+
+        // Collapsed sidebar: no sidebar, no handle, main starts at 0.
+        s.sidebar_collapsed = true
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_sidebar()) == false
+        assert rlt_has(w, rlt_sidebar_handle()) == false
+        assert rlt_has(w, rlt_handles()) == false
+        let mn3 = rlt_rect(w, rlt_main())
+        assert mn3.x == 0.0 && mn3.w == 1280.0
+    }
+}
+
+test "rep layout render: Files dock on Right, Left, Top and Bottom" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "workspace", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_step(mut w, s, mut sh, text)
+
+        let content = rlt_content()
+        let term = content.child("content-term")
+        let div = content.child("content-dock-div")
+        let dock = content.child("content-dock")
+
+        // --- Right: term 449 | 1 | dock 538 over the 726 px content ---
+        rlt_cmd(mut s, "layout:split")
+        rlt_step(mut w, s, mut sh, text)
+        let tr = rlt_rect(w, term)
+        assert tr.x == 292.0 && tr.y == 44.0 && tr.w == 449.0 && tr.h == 726.0
+        let dr = rlt_rect(w, div)
+        assert dr.x == 741.0 && dr.y == 44.0 && dr.w == 1.0 && dr.h == 726.0
+        let dk = rlt_rect(w, dock)
+        assert dk.x == 742.0 && dk.y == 44.0 && dk.w == 538.0 && dk.h == 726.0
+        // Dock divider handle: 9 px across the hairline, content height.
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 737.0 && dh.y == 44.0 && dh.w == 9.0 && dh.h == 726.0
+        let dseam = rlt_rect(w, rlt_dock_handle().child("at-v-seam").child("s"))
+        assert dseam.x == 741.0 && dseam.y == 383.0 && dseam.w == 1.0 && dseam.h == 48.0
+        // Dock header exposes maximize Files + close; the dock header title is "Files".
+        let dock_flow = dock.child("files-dock").child("dock-flow")
+        let hdr = dock_flow.child("dock-hdr")
+        assert rlt_has(w, hdr)
+        // Tall Right dock: both panes (303 px each) keep their full chrome (header, crumbs, cols).
+        let r_panes = dock_flow.child("dock-panes")
+        assert rlt_rect(w, r_panes).h == 607.0
+        let r_wrap = r_panes.child("wrap-remote")
+        assert rlt_rect(w, r_wrap).h == 303.0
+        let r_sfp = r_wrap.child("sfpane-remote")
+        assert rlt_has(w, r_sfp.child("phe-remote"))
+        assert rlt_has(w, r_sfp.child("crumbs"))
+        assert rlt_has(w, r_sfp.child("cols"))
+        assert rlt_rect(w, r_sfp.child("phe-remote")).w == 538.0
+        // A single tab: no split handle.
+        assert rlt_has(w, rlt_split_handle()) == false
+
+        // --- Left: dock 538 | 1 | term 449 ---
+        rlt_cmd(mut s, "layout:dock:left")
+        rlt_step(mut w, s, mut sh, text)
+        let dk = rlt_rect(w, dock)
+        assert dk.x == 292.0 && dk.y == 44.0 && dk.w == 538.0 && dk.h == 726.0
+        let dr = rlt_rect(w, div)
+        assert dr.x == 830.0 && dr.y == 44.0 && dr.w == 1.0 && dr.h == 726.0
+        let tr = rlt_rect(w, term)
+        assert tr.x == 831.0 && tr.y == 44.0 && tr.w == 449.0 && tr.h == 726.0
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 826.0 && dh.y == 44.0 && dh.w == 9.0 && dh.h == 726.0
+
+        // --- Bottom: term 449 tall | 1 | dock 276 tall ---
+        rlt_cmd(mut s, "layout:dock:bottom")
+        rlt_step(mut w, s, mut sh, text)
+        let tr = rlt_rect(w, term)
+        assert tr.x == 292.0 && tr.y == 44.0 && tr.w == 988.0 && tr.h == 449.0
+        let dr = rlt_rect(w, div)
+        assert dr.x == 292.0 && dr.y == 493.0 && dr.w == 988.0 && dr.h == 1.0
+        let dk = rlt_rect(w, dock)
+        assert dk.x == 292.0 && dk.y == 494.0 && dk.w == 988.0 && dk.h == 276.0
+        // Short Bottom dock (276 px): the two dock panes get 78 px each and degrade cleanly
+        // (pane header + breadcrumbs only; no column header or list rows spilling past the pane).
+        let b_panes = dock.child("files-dock").child("dock-flow").child("dock-panes")
+        assert rlt_rect(w, b_panes).h == 157.0 && rlt_rect(w, b_panes).w == 988.0
+        let b_wr = b_panes.child("wrap-remote")
+        let b_wl = b_panes.child("wrap-local")
+        assert rlt_rect(w, b_wr).h == 78.0 && rlt_rect(w, b_wl).h == 78.0
+        let b_sfr = b_wr.child("sfpane-remote")
+        assert rlt_has(w, b_sfr.child("phe-remote"))
+        assert rlt_has(w, b_sfr.child("crumbs"))
+        assert rlt_has(w, b_sfr.child("cols")) == false
+        assert rlt_rect(w, b_sfr.child("phe-remote")).h == 40.0
+        assert rlt_has(w, b_wl.child("sfpane-local").child("phe-local"))
+        assert rlt_has(w, b_wl.child("sfpane-local").child("cols")) == false
+        // Horizontal divider handle: 9 px tall across the hairline, main width.
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 292.0 && dh.y == 489.0 && dh.w == 988.0 && dh.h == 9.0
+        let dh_seam = rlt_rect(w, rlt_dock_handle().child("at-h-seam").child("s"))
+        assert dh_seam.x == 762.0 && dh_seam.y == 493.0 && dh_seam.w == 48.0 && dh_seam.h == 1.0
+        let dh_seam_l = rlt_rect(w, rlt_dock_handle().child("at-h-seam-l").child("s"))
+        let dh_seam_r = rlt_rect(w, rlt_dock_handle().child("at-h-seam-r").child("s"))
+        assert dh_seam_l.x == 738.0 && dh_seam_l.w == 24.0 && dh_seam_r.x == 810.0 && dh_seam_r.w == 24.0
+        let dh_pill = rlt_rect(w, rlt_dock_handle().child("at-h-pill").child("p"))
+        assert dh_pill.w == 26.0 && dh_pill.h == 3.0
+
+        // --- Top: dock 276 tall | 1 | term 449 tall ---
+        rlt_cmd(mut s, "layout:dock:top")
+        rlt_step(mut w, s, mut sh, text)
+        let dk = rlt_rect(w, dock)
+        assert dk.x == 292.0 && dk.y == 44.0 && dk.w == 988.0 && dk.h == 276.0
+        let dr = rlt_rect(w, div)
+        assert dr.x == 292.0 && dr.y == 320.0 && dr.w == 988.0 && dr.h == 1.0
+        let tr = rlt_rect(w, term)
+        assert tr.x == 292.0 && tr.y == 321.0 && tr.w == 988.0 && tr.h == 449.0
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 292.0 && dh.y == 316.0 && dh.w == 988.0 && dh.h == 9.0
+
+        // Dragging the Top divider: active line + glow + size badge.
+        s.layout_drag = REP_DRAG_DOCK
+        s.layout_drag_px = 600.0
+        s.layout_drag_py = 320.0
+        rlt_step(mut w, s, mut sh, text)
+        let hpath = rlt_dock_handle()
+        let line = rlt_rect(w, hpath.child("at-h-line").child("l"))
+        assert line.x == 292.0 && line.y == 320.0 && line.w == 988.0 && line.h == 2.0
+        let glow = rlt_rect(w, hpath.child("at-h-glow").child("g"))
+        assert glow.x == 292.0 && glow.y == 317.0 && glow.w == 988.0 && glow.h == 7.0
+        let pill = rlt_rect(w, hpath.child("at-h-pill").child("p"))
+        assert pill.w == 56.0 && pill.h == 5.0
+        let bd = rlt_rect(w, rlt_badge())
+        assert rlt_has(w, rlt_badge()) && bd.y == 342.0 && bd.h == 24.0
+        s.layout_drag = REP_DRAG_NONE
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_badge()) == false
+
+        // Resized dock width (500) drives the rects on the Right side.
+        rlt_cmd(mut s, "layout:dock:right")
+        s.files_dock_width = 500.0
+        rlt_step(mut w, s, mut sh, text)
+        let tr = rlt_rect(w, term)
+        assert tr.w == 487.0
+        let dr = rlt_rect(w, div)
+        assert dr.x == 779.0
+        let dk = rlt_rect(w, dock)
+        assert dk.x == 780.0 && dk.w == 500.0
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 775.0 && dh.w == 9.0
+        s.files_dock_width = 0.0
+
+        // Full-window SFTP (Maximize SFTP) has no dock handle and no content-term.
+        rlt_cmd(mut s, "layout:sftp")
+        assert s.view is .Sftp && s.files_dock == false
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_sftp_full())
+        assert rlt_has(w, rlt_sftp_full().child("sftp-full"))
+        assert rlt_has(w, dock) == false
+        assert rlt_has(w, rlt_dock_handle()) == false
+        assert rlt_has(w, rlt_sidebar_handle())
+    }
+}
+
+test "rep layout render: split pane rects side by side and stacked" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "split", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_step(mut w, s, mut sh, text)
+
+        // No dock: `rep_terminal_area` draws straight into the main column (no `rep-content` row).
+        let ts = rlt_main().child("term-split")
+        let pl = ts.child("pane-left")
+        let pd = ts.child("split-divider")
+        let pr = ts.child("pane-right")
+
+        // Default: side by side 493 | 1 | 494 at y=44, full content height.
+        let l = rlt_rect(w, pl)
+        assert l.x == 292.0 && l.y == 44.0 && l.w == 493.0 && l.h == 726.0
+        let d = rlt_rect(w, pd)
+        assert d.x == 785.0 && d.y == 44.0 && d.w == 1.0 && d.h == 726.0
+        let r = rlt_rect(w, pr)
+        assert r.x == 786.0 && r.y == 44.0 && r.w == 494.0 && r.h == 726.0
+        // Split divider handle: 9 px across the hairline, centered on x = 785.5.
+        let shd = rlt_rect(w, rlt_split_handle())
+        assert shd.x == 781.0 && shd.y == 44.0 && shd.w == 9.0 && shd.h == 726.0
+        let seam = rlt_rect(w, rlt_split_handle().child("at-v-seam").child("s"))
+        assert seam.x == 785.0 && seam.y == 383.0 && seam.w == 1.0 && seam.h == 48.0
+        assert rlt_rect(w, rlt_split_handle().child("at-v-seam-top").child("s")).y == 359.0
+        assert rlt_rect(w, rlt_split_handle().child("at-v-seam-bot").child("s")).y == 431.0
+        // Both pane headers are present (28 px), so the surfaces get 698 px.
+        assert rlt_has(w, pl.child("pane-head"))
+        assert rlt_has(w, pr.child("pane-head"))
+
+        // Ratio 0.6 -> 592 | 1 | 395.
+        s.split_ratio = 0.6
+        rlt_step(mut w, s, mut sh, text)
+        let l2 = rlt_rect(w, pl)
+        assert l2.w == 592.0
+        let d2 = rlt_rect(w, pd)
+        assert d2.x == 884.0
+        let r2 = rlt_rect(w, pr)
+        assert r2.x == 885.0 && r2.w == 395.0
+        let shd2 = rlt_rect(w, rlt_split_handle())
+        assert shd2.x == 880.0 && shd2.w == 9.0
+
+        // Stacked: top 362 | 1 | bottom 363, full content width.
+        s.split_ratio = 0.5
+        rlt_cmd(mut s, "split:stack")
+        rlt_step(mut w, s, mut sh, text)
+        let ts = rlt_main().child("term-split")
+        let l3 = rlt_rect(w, ts.child("pane-left"))
+        assert l3.x == 292.0 && l3.y == 44.0 && l3.w == 988.0 && l3.h == 362.0
+        let d3 = rlt_rect(w, ts.child("split-divider"))
+        assert d3.x == 292.0 && d3.y == 406.0 && d3.w == 988.0 && d3.h == 1.0
+        let r3 = rlt_rect(w, ts.child("pane-right"))
+        assert r3.x == 292.0 && r3.y == 407.0 && r3.w == 988.0 && r3.h == 363.0
+        let shd3 = rlt_rect(w, rlt_split_handle())
+        assert shd3.x == 292.0 && shd3.y == 402.0 && shd3.w == 988.0 && shd3.h == 9.0
+        let hseam = rlt_rect(w, rlt_split_handle().child("at-h-seam").child("s"))
+        assert hseam.x == 762.0 && hseam.y == 406.0 && hseam.w == 48.0 && hseam.h == 1.0
+
+        // Stacked ratio 0.6 -> top 435 | 1 | bottom 290.
+        s.split_ratio = 0.6
+        rlt_step(mut w, s, mut sh, text)
+        let l4 = rlt_rect(w, ts.child("pane-left"))
+        assert l4.h == 435.0
+        let d4 = rlt_rect(w, ts.child("split-divider"))
+        assert d4.y == 479.0
+        let r4 = rlt_rect(w, ts.child("pane-right"))
+        assert r4.y == 480.0 && r4.h == 290.0
+        let shd4 = rlt_rect(w, rlt_split_handle())
+        assert shd4.y == 475.0 && shd4.h == 9.0
+
+        // Stacked split + Bottom dock: the split lives in the 449 px terminal area (224 | 1 | 224).
+        let content = rlt_content()
+        s.split_ratio = 0.5
+        rlt_cmd(mut s, "layout:dock:bottom")
+        rlt_step(mut w, s, mut sh, text)
+        let tsb = content.child("content-term").child("term-split")
+        let lb = rlt_rect(w, tsb.child("pane-left"))
+        assert lb.x == 292.0 && lb.y == 44.0 && lb.w == 988.0 && lb.h == 224.0
+        let db = rlt_rect(w, tsb.child("split-divider"))
+        assert db.x == 292.0 && db.y == 268.0 && db.w == 988.0 && db.h == 1.0
+        let rb = rlt_rect(w, tsb.child("pane-right"))
+        assert rb.x == 292.0 && rb.y == 269.0 && rb.w == 988.0 && rb.h == 224.0
+        let shdb = rlt_rect(w, rlt_split_handle())
+        assert shdb.x == 292.0 && shdb.y == 264.0 && shdb.w == 988.0 && shdb.h == 9.0
+
+        // Split + Right dock, side by side: the panes split the 449 px terminal width.
+        rlt_cmd(mut s, "split:stack")
+        rlt_cmd(mut s, "layout:dock:right")
+        s.split_ratio = 0.5
+        rlt_step(mut w, s, mut sh, text)
+        let tsr = content.child("content-term").child("term-split")
+        let lr = rlt_rect(w, tsr.child("pane-left"))
+        assert lr.x == 292.0 && lr.y == 44.0 && lr.w == 224.0 && lr.h == 726.0
+        let dr = rlt_rect(w, tsr.child("split-divider"))
+        assert dr.x == 516.0 && dr.y == 44.0 && dr.w == 1.0 && dr.h == 726.0
+        let rr = rlt_rect(w, tsr.child("pane-right"))
+        assert rr.x == 517.0 && rr.y == 44.0 && rr.w == 224.0 && rr.h == 726.0
+        let shdr = rlt_rect(w, rlt_split_handle())
+        assert shdr.x == 512.0 && shdr.y == 44.0 && shdr.w == 9.0 && shdr.h == 726.0
+
+        // Live split drag frame: active line + badge, split handle only.
+        s.layout_drag = REP_DRAG_SPLIT
+        s.layout_drag_px = 516.0
+        s.layout_drag_py = 300.0
+        rlt_step(mut w, s, mut sh, text)
+        let hpath = rlt_split_handle()
+        let line = rlt_rect(w, hpath.child("at-v-line").child("l"))
+        assert line.x == 516.0 && line.w == 2.0 && line.h == 726.0
+        let pill = rlt_rect(w, hpath.child("at-v-pill").child("p"))
+        assert pill.w == 5.0 && pill.h == 56.0
+        assert rlt_has(w, rlt_badge())
+        s.layout_drag = REP_DRAG_NONE
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_badge()) == false
+    }
+}
+
+test "rep layout render: pointer drag, Escape cancel and double-click reset" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "workspace", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_step(mut w, s, mut sh, text)
+
+        // --- Synthetic sidebar drag through ui.Input on the 8 px handle (x 284..292) ---
+        w.input_with(mut s, ui.Input.Down { x: 288.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_SIDEBAR
+        assert s.layout_drag_base == 292.0 && s.layout_drag_stored == 292.0
+        assert s.layout_drag_start_x == 288.0 && s.layout_drag_start_y == 300.0
+        w.input_with(mut s, ui.Input.Move { x: 338.0, y: 320.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 342.0
+        assert s.layout_drag_px == 338.0 && s.layout_drag_py == 320.0
+        w.input_with(mut s, ui.Input.Move { x: 380.0, y: 320.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 384.0
+        w.input_with(mut s, ui.Input.Up { x: 380.0, y: 320.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 384.0
+        rlt_step(mut w, s, mut sh, text)
+        let sb = rlt_rect(w, rlt_sidebar())
+        assert sb.w == 384.0
+        let shd = rlt_rect(w, rlt_sidebar_handle())
+        assert shd.x == 376.0 && shd.w == 8.0
+
+        // --- Double-click resets the sidebar to 292 ---
+        let hx = 380.0 // inside the handle (376..384)
+        w.input_with(mut s, ui.Input.Down { x: hx, y: 300.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: hx, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 384.0
+        w.input_with(mut s, ui.Input.Down { x: hx, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 292.0 && s.layout_drag == REP_DRAG_NONE
+        w.input_with(mut s, ui.Input.Up { x: hx, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 292.0 && s.layout_drag == REP_DRAG_NONE
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_rect(w, rlt_sidebar()).w == 292.0
+
+        // Pressing right on the resting grip pill (window 290, 385) also grabs the handle: the
+        // pill and seam are plain visuals inside the draggable handle box.
+        w.input_with(mut s, ui.Input.Down { x: 290.0, y: 385.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_SIDEBAR && s.layout_drag_start_x == 290.0
+        w.input_with(mut s, ui.Input.Move { x: 320.0, y: 385.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 322.0
+        w.input_with(mut s, ui.Input.Up { x: 320.0, y: 385.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 322.0
+        // Put the sidebar back to 292 for the next checks.
+        rlt_cmd(mut s, "layout:reset:sidebar")
+        rlt_step(mut w, s, mut sh, text)
+        assert s.sidebar_width == 292.0
+
+        // --- Escape cancels the drag and restores the stored width ---
+        w.input_with(mut s, ui.Input.Down { x: 288.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_SIDEBAR
+        w.input_with(mut s, ui.Input.Move { x: 338.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 342.0
+        // Commit the drag frame (it binds Escape while `layout_drag != 0`), then press Escape.
+        rlt_step(mut w, s, mut sh, text)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.sidebar_width == 292.0
+        w.input_with(mut s, ui.Input.Up { x: 338.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.sidebar_width == 292.0 && s.layout_drag == REP_DRAG_NONE
+        // Without a drag in progress Escape is not consumed by the layout binding.
+        rlt_step(mut w, s, mut sh, text)
+
+        // --- Dock drag on the Right divider (x 741, handle 737..746) ---
+        rlt_cmd(mut s, "layout:split")
+        rlt_step(mut w, s, mut sh, text)
+        w.input_with(mut s, ui.Input.Down { x: 741.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_DOCK && s.layout_drag_base == 538.0
+        w.input_with(mut s, ui.Input.Move { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.files_dock_width == 588.0
+        // Escape restores the automatic width (stored 0).
+        rlt_step(mut w, s, mut sh, text)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.files_dock_width == 0.0
+        w.input_with(mut s, ui.Input.Up { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        rlt_step(mut w, s, mut sh, text)
+
+        // Drag again (a fresh press point, so it is not read as a double click), release (End
+        // keeps the new width), then double-click resets to automatic.
+        w.input_with(mut s, ui.Input.Down { x: 741.0, y: 330.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_DOCK
+        w.input_with(mut s, ui.Input.Move { x: 691.0, y: 330.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: 691.0, y: 330.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.files_dock_width == 588.0
+        rlt_step(mut w, s, mut sh, text)
+        // Divider moved to x = 292 + (988 - 588 - 1) = 691 (handle 687..696).
+        let dh = rlt_rect(w, rlt_dock_handle())
+        assert dh.x == 687.0 && dh.w == 9.0
+        w.input_with(mut s, ui.Input.Down { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Down { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.files_dock_width == 0.0 && s.layout_drag == REP_DRAG_NONE
+        w.input_with(mut s, ui.Input.Up { x: 691.0, y: 300.0 }, rlt_draw, rlt_on)
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_rect(w, rlt_dock_handle()).x == 737.0
+
+        // --- Split divider drag on the split scene (divider x=785, handle 781..790) ---
+        apply_scene(mut s, "split")
+        s.layout_drag = REP_DRAG_NONE
+        rlt_cmd(mut s, "layout:terminal")
+        rlt_step(mut w, s, mut sh, text)
+        w.input_with(mut s, ui.Input.Down { x: 785.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_SPLIT && s.layout_drag_base == 0.5
+        w.input_with(mut s, ui.Input.Move { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert rlt_near(s.split_ratio, 0.5 + 99.0 / 987.0)
+        // Escape restores the pre-drag ratio.
+        rlt_step(mut w, s, mut sh, text)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.split_ratio == 0.5
+        w.input_with(mut s, ui.Input.Up { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+        rlt_step(mut w, s, mut sh, text)
+        // Release-drag (fresh press point) keeps the ratio; double-click resets it to 0.5.
+        w.input_with(mut s, ui.Input.Down { x: 785.0, y: 330.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Move { x: 884.0, y: 330.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: 884.0, y: 330.0 }, rlt_draw, rlt_on)
+        assert s.layout_drag == REP_DRAG_NONE && rlt_near(s.split_ratio, 0.5 + 99.0 / 987.0)
+        rlt_step(mut w, s, mut sh, text)
+        let nd = rlt_rect(w, rlt_split_handle())
+        assert nd.x == 880.0
+        w.input_with(mut s, ui.Input.Down { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Down { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+        assert s.split_ratio == 0.5 && s.layout_drag == REP_DRAG_NONE
+        w.input_with(mut s, ui.Input.Up { x: 884.0, y: 300.0 }, rlt_draw, rlt_on)
+    }
+}
+
+test "rep layout render: split menu rows, dock position control and 1280x800 fit" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "workspace", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_step(mut w, s, mut sh, text)
+
+        rlt_cmd(mut s, "split-action")
+        assert s.overlay is .SplitMenu
+        rlt_step(mut w, s, mut sh, text)
+
+        let panel = ui.key("rep-frame").child("rep-ov-host").child("rep-split-layer").child("split-pos").child("split-panel")
+        let pr = rlt_rect(w, panel)
+        // 324 px panel right-aligned 10 px from the window edge, 6 px under the 44 px tab strip,
+        // fully inside the 1280x800 window (all rows + dock picker + footer visible).
+        assert pr.x == 946.0 && pr.w == 324.0 && pr.y == 50.0
+        assert pr.h > 380.0 && pr.h < 742.0
+        assert pr.y + pr.h <= 800.0
+        // Five option rows, in order, each fully inside the panel.
+        let rows = ["split:terminal", "split:stack", "layout:terminal", "layout:split", "layout:sftp"]
+        let mut_y = 0.0
+        for i in 0..rows.len() {
+            let row = panel.child(rows[i].clone())
+            assert rlt_has(w, row)
+            let rr = rlt_rect(w, row)
+            assert rr.x == 952.0 && rr.w == 312.0
+            assert rr.y > mut_y
+            if i > 0u64 {
+                assert rr.y >= mut_y
+            }
+            mut_y = rr.y + rr.h
+            assert rr.y + rr.h < pr.y + pr.h
+            // Icon tile + title + helper + check slot.
+            assert rlt_has(w, row.child("tile"))
+            assert rlt_has(w, row.child("txt"))
+            assert rlt_has(w, row.child("check-slot"))
+        }
+        // "Stack panes top and bottom" is the second row (checked only when split_stacked).
+        let stack_row = panel.child("split:stack")
+        assert rlt_has(w, stack_row.child("check-slot").child("check")) == false
+        // Files dock position box + 4-way segmented control below the rows, above the footer.
+        let dock_box = panel.child("smv-dock")
+        assert rlt_has(w, dock_box)
+        let db = rlt_rect(w, dock_box)
+        assert db.x == 952.0 && db.w == 312.0 && db.h > 60.0 && db.h < 120.0
+        assert db.y >= mut_y
+        let seg = dock_box.child("layout:dock")
+        assert rlt_has(w, seg)
+        let sr = rlt_rect(w, seg)
+        assert sr.h == 30.0 && sr.w == 296.0 && sr.x == 960.0
+        let seg0 = rlt_rect(w, seg.child("items").child("seg0"))
+        let seg1 = rlt_rect(w, seg.child("items").child("seg1"))
+        let seg2 = rlt_rect(w, seg.child("items").child("seg2"))
+        let seg3 = rlt_rect(w, seg.child("items").child("seg3"))
+        assert seg1.x == seg0.x + seg0.w && seg2.x == seg1.x + seg1.w && seg3.x == seg2.x + seg2.w
+        assert seg0.y == sr.y + 2.0 && seg0.h == 26.0
+        // Selected plate sits on Right (index 0) by default.
+        let plate = rlt_rect(w, seg.child("rail").child("choice"))
+        assert plate.x == seg0.x && plate.w == seg0.w
+        // Footer (kbd + hint) is inside the panel bottom.
+        let foot = rlt_rect(w, panel.child("split-foot"))
+        assert foot.y + foot.h <= pr.y + pr.h && foot.y > db.y + db.h
+        // Scrim covers the window; Esc closes the menu.
+        assert rlt_has(w, ui.key("rep-frame").child("rep-ov-host").child("rep-split-layer").child("split-scrim"))
+
+        // Click the "Left" segment (seg1) with the pointer: dock moves to the left side, the
+        // popover closes and the next frame shows the dock left of the terminal.
+        let cx = seg1.x + seg1.w * 0.5
+        let cy = seg1.y + seg1.h * 0.5
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, rlt_draw, rlt_on)
+        assert s.files_dock_side == REP_DOCK_LEFT && s.files_dock && s.view is .Terminal
+        assert s.overlay is .None
+        rlt_step(mut w, s, mut sh, text)
+        let content = rlt_content()
+        assert rlt_rect(w, content.child("content-dock")).x == 292.0
+        assert rlt_rect(w, content.child("content-dock")).w == 538.0
+
+        // Reopen: checked states follow the new state (Split terminal & Files checked, dock plate
+        // on Left = seg1, Stack row unchecked).
+        rlt_cmd(mut s, "split-action")
+        rlt_step(mut w, s, mut sh, text)
+        let panel2 = ui.key("rep-frame").child("rep-ov-host").child("rep-split-layer").child("split-pos").child("split-panel")
+        assert rlt_has(w, panel2.child("layout:split").child("check-slot").child("check"))
+        assert rlt_has(w, panel2.child("layout:sftp").child("check-slot").child("check")) == false
+        assert rlt_has(w, panel2.child("layout:terminal").child("check-slot").child("check")) == false
+        let seg_b = panel2.child("smv-dock").child("layout:dock")
+        let plate2 = rlt_rect(w, seg_b.child("rail").child("choice"))
+        let seg1b = rlt_rect(w, seg_b.child("items").child("seg1"))
+        assert plate2.x == seg1b.x
+
+        // One tab and no split: the orientation row is disabled (no click message), so clicking
+        // it leaves the menu open and the orientation unchanged.
+        assert rlt_has(w, panel2.child("split:terminal").child("check-slot").child("check")) == false
+        assert rlt_has(w, panel2.child("split:stack").child("check-slot").child("check")) == false
+        let row_stack_off = rlt_rect(w, panel2.child("split:stack"))
+        w.input_with(mut s, ui.Input.Down { x: row_stack_off.x + 60.0, y: row_stack_off.y + 14.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: row_stack_off.x + 60.0, y: row_stack_off.y + 14.0 }, rlt_draw, rlt_on)
+        assert s.split_stacked == false && s.overlay is .SplitMenu
+
+        // Split scene (two tabs, split on): both split rows are enabled; the menu still fits.
+        apply_scene(mut s, "split")
+        rlt_cmd(mut s, "split-action")
+        rlt_step(mut w, s, mut sh, text)
+        let pr3 = rlt_rect(w, panel)
+        assert pr3.y == 50.0 && pr3.y + pr3.h <= 800.0
+        assert rlt_has(w, panel.child("split:terminal").child("check-slot").child("check"))
+        assert rlt_has(w, panel.child("split:stack").child("check-slot").child("check")) == false
+        // Clicking "Stack panes top and bottom" toggles orientation, preserves the split and
+        // closes the menu.
+        let row_stack = panel.child("split:stack")
+        let rs = rlt_rect(w, row_stack)
+        w.input_with(mut s, ui.Input.Down { x: rs.x + 60.0, y: rs.y + 14.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: rs.x + 60.0, y: rs.y + 14.0 }, rlt_draw, rlt_on)
+        assert s.split_stacked && s.overlay is .None
+        assert s.split_tab == 2i64 && s.focus_pane == 1u8 && s.focused_terminal == 2u64
+        rlt_step(mut w, s, mut sh, text)
+        // The stacked split now renders top/bottom in the real tree.
+        let ts_st = rlt_main().child("term-split")
+        assert rlt_rect(w, ts_st.child("pane-left")).h == 362.0
+        assert rlt_rect(w, ts_st.child("pane-right")).y == 407.0
+        assert rlt_rect(w, rlt_split_handle()).y == 402.0
+
+        // Reopen: both split rows checked; clicking "Maximize terminal" closes the menu and leaves
+        // only the terminal view (the split itself stays on).
+        rlt_cmd(mut s, "split-action")
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, panel.child("split:stack").child("check-slot").child("check"))
+        let row_term = panel.child("layout:terminal")
+        let rt = rlt_rect(w, row_term)
+        w.input_with(mut s, ui.Input.Down { x: rt.x + 60.0, y: rt.y + 14.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: rt.x + 60.0, y: rt.y + 14.0 }, rlt_draw, rlt_on)
+        assert s.overlay is .None && s.view is .Terminal && s.files_dock == false
+        assert s.split_tab == 2i64 && s.split_stacked
+
+        // Empty session (no tabs): every actionable row is disabled (no click messages) and the
+        // dock picker renders without a selected plate, still fully on screen.
+        apply_scene(mut s, "empty-session")
+        rlt_cmd(mut s, "split-action")
+        rlt_step(mut w, s, mut sh, text)
+        let pr4 = rlt_rect(w, panel)
+        assert pr4.y + pr4.h <= 800.0
+        assert rlt_has(w, panel.child("smv-dock").child("layout:dock").child("rail")) == false
+        let row_split = rlt_rect(w, panel.child("layout:split"))
+        w.input_with(mut s, ui.Input.Down { x: row_split.x + 60.0, y: row_split.y + 14.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: row_split.x + 60.0, y: row_split.y + 14.0 }, rlt_draw, rlt_on)
+        // Disabled row: no command ran, the menu stays open and no toast was queued.
+        assert s.overlay is .SplitMenu && s.toasts.len() == 0u64 && s.files_dock == false
+    }
+}
+
+test "rep layout: Files headers expose the layout buttons (dock header maximize/close)" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = rlt_scene(mut s, "workspace", RLT_W, RLT_H)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        rlt_cmd(mut s, "layout:split")
+        rlt_step(mut w, s, mut sh, text)
+
+        let content = rlt_content()
+        // Dock header: maximize Files (ArrowRight -> layout:sftp) then close (X -> layout:terminal).
+        let dock_hdr = content.child("content-dock").child("files-dock").child("dock-flow").child("dock-hdr")
+        let max_btn = dock_hdr.child("at-max").child("max-files")
+        let close_btn = dock_hdr.child("at-close").child("close")
+        assert rlt_has(w, max_btn) && rlt_has(w, close_btn)
+        let mr = rlt_rect(w, max_btn)
+        let cr = rlt_rect(w, close_btn)
+        assert mr.w == 26.0 && mr.h == 26.0 && cr.w == 26.0 && cr.h == 26.0
+        // 4 px gap; 10 px right margin inside the 538 px dock (dock starts at x = 742).
+        assert cr.x == 742.0 + 538.0 - 36.0
+        assert mr.x == cr.x - 4.0 - 26.0
+
+        // Click maximize Files -> full-window SFTP with the C++ header buttons.
+        w.input_with(mut s, ui.Input.Down { x: mr.x + 13.0, y: mr.y + 13.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: mr.x + 13.0, y: mr.y + 13.0 }, rlt_draw, rlt_on)
+        assert s.view is .Sftp && s.files_dock == false
+        rlt_step(mut w, s, mut sh, text)
+        let sftp_hdr = rlt_sftp_full().child("sftp-full").child("sftp-flow").child("sftp-hdr")
+        assert rlt_has(w, sftp_hdr)
+        let split_btn = sftp_hdr.child("at-split").child("split-btn")
+        let term_btn = sftp_hdr.child("at-max-term").child("max-term-btn")
+        assert rlt_has(w, split_btn) && rlt_has(w, term_btn)
+        let sbr = rlt_rect(w, split_btn)
+        let tbr = rlt_rect(w, term_btn)
+        // "Split" sits left of "Maximize terminal" (8 px gap); the pair ends 16 px from the edge.
+        // Full SFTP view starts at x = 292 and is 988 wide.
+        assert tbr.x + tbr.w == 292.0 + 988.0 - 16.0
+        assert sbr.x + sbr.w == tbr.x - 8.0
+        assert sbr.y == 44.0 + 13.0 && sbr.h == 28.0 && tbr.h == 28.0
+        // The connection badge stays visible at 1280x800 (title column stays wide).
+        assert rlt_has(w, sftp_hdr.child("at-badge").child("b"))
+
+        // Clicking "Split" docks Files beside the terminal again (stored side).
+        w.input_with(mut s, ui.Input.Down { x: sbr.x + 12.0, y: sbr.y + 14.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: sbr.x + 12.0, y: sbr.y + 14.0 }, rlt_draw, rlt_on)
+        assert s.view is .Terminal && s.files_dock == true
+        rlt_step(mut w, s, mut sh, text)
+
+        // Clicking the dock header close button returns to the terminal-only layout.
+        let close_btn2 = rlt_content().child("content-dock").child("files-dock").child("dock-flow").child("dock-hdr").child("at-close").child("close")
+        let cr2 = rlt_rect(w, close_btn2)
+        w.input_with(mut s, ui.Input.Down { x: cr2.x + 13.0, y: cr2.y + 13.0 }, rlt_draw, rlt_on)
+        w.input_with(mut s, ui.Input.Up { x: cr2.x + 13.0, y: cr2.y + 13.0 }, rlt_draw, rlt_on)
+        assert s.view is .Terminal && s.files_dock == false
+        rlt_step(mut w, s, mut sh, text)
+        assert rlt_has(w, rlt_content().child("content-dock")) == false
+    }
+}

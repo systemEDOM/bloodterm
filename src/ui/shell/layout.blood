@@ -1,0 +1,940 @@
+/// Resizable shell layout: the sidebar width, Files dock width/height/placement and the terminal
+/// split ratio/orientation. One source of truth (`rep_layout_geom`) feeds the draw code
+/// (`rep_shell_view`, `rep_content`, `rep_terminal_area`, `rep_files_dock_view`), the live PTY grid
+/// (`rep_live_grid_dims`) and the drag commands (`layout:drag-*`), so paint and pointer drags can
+/// never disagree. Formulas follow CppTerm `App::effectiveSidebarWidth` / `clampSidebarWidth` /
+/// `effectiveDockWidth` / `clampDockWidth` (`actions.cpp:190-224`) plus vertical dock bounds for
+/// the Top/Bottom sides and a clamped split ratio for the two terminal panes.
+///
+/// Everything here is pure state math; the resize handles and the drag size badge render in the
+/// shell overlay (`rep_layout_handles`) above the shell content and below overlays and toasts.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Limits (CppTerm `state.h:19-24` + vertical dock / split pane additions)
+// ---------------------------------------------------------------------------
+pub const REP_SIDEBAR_MIN_W: f32 = 220.0
+pub const REP_SIDEBAR_MAX_W: f32 = 420.0
+/// Narrowest main area (tab strip + content) kept while the sidebar grows.
+pub const REP_SIDEBAR_MIN_MAIN_W: f32 = 520.0
+/// Files dock width bounds for the Right/Left sides (and the terminal's minimum beside them).
+pub const REP_DOCK_MIN_W: f32 = 360.0
+pub const REP_DOCK_MAX_W: f32 = 720.0
+pub const REP_DOCK_MIN_TERMINAL_W: f32 = 300.0
+/// Files dock height bounds for the Top/Bottom sides: 200..420 px, automatic height 38% of the
+/// content height (clamped 220..420), always leaving the terminal at least 220 px (+1 px divider).
+pub const REP_DOCK_MIN_H: f32 = 200.0
+pub const REP_DOCK_MAX_H: f32 = 420.0
+pub const REP_DOCK_MIN_TERMINAL_H: f32 = 220.0
+pub const REP_DOCK_DEFAULT_H_FRAC: f32 = 0.38
+/// Split terminal ratio bounds: 25%..75% and at least 200 px per pane when the area allows it.
+pub const REP_SPLIT_MIN_RATIO: f32 = 0.25
+pub const REP_SPLIT_MAX_RATIO: f32 = 0.75
+pub const REP_SPLIT_MIN_PANE: f32 = 200.0
+/// Resize handle hit zones: 8 px inside the sidebar's right edge, 9 px across dock/split dividers.
+pub const REP_RESIZE_SIDEBAR_HIT: f32 = 8.0
+pub const REP_RESIZE_DIV_HIT: f32 = 9.0
+
+// ---------------------------------------------------------------------------
+// Small numeric helpers (round half away from zero like C++ `std::round`)
+// ---------------------------------------------------------------------------
+pub fn rep_layout_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn rep_layout_round_px(x: f32) -> f32 {
+    if x >= 0.0 {
+        (x + 0.5).to_i64().to_f32()
+    } else {
+        -((-x + 0.5).to_i64().to_f32())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar width (`effectiveSidebarWidth` / `clampSidebarWidth`)
+// ---------------------------------------------------------------------------
+/// Largest sidebar width that still keeps `SIDEBAR_MIN_MAIN_W` for the main area.
+pub fn rep_sidebar_max_w(win_w: f32) -> f32 {
+    rep_layout_clamp(win_w - REP_SIDEBAR_MIN_MAIN_W, REP_SIDEBAR_MIN_W, REP_SIDEBAR_MAX_W)
+}
+
+/// Effective sidebar width for a stored value (unrounded, like C++ `effectiveSidebarWidth`).
+pub fn rep_sidebar_eff_w(stored: f32, win_w: f32) -> f32 {
+    let v = if std.f32.is_finite(stored) {
+        stored
+    } else {
+        theme.SIDEBAR_W
+    }
+    rep_layout_clamp(v, REP_SIDEBAR_MIN_W, rep_sidebar_max_w(win_w))
+}
+
+/// Rounded width stored while dragging (`clampSidebarWidth`).
+pub fn rep_sidebar_clamp_w(req: f32, win_w: f32) -> f32 {
+    rep_layout_round_px(rep_sidebar_eff_w(req, win_w))
+}
+
+/// Sidebar width actually painted: 0 when collapsed, else the clamped stored width.
+pub fn rep_sidebar_w(s: RepState, win_w: f32) -> f32 {
+    if s.sidebar_collapsed {
+        0.0
+    } else {
+        rep_sidebar_eff_w(s.sidebar_width, win_w)
+    }
+}
+
+/// Main area width (window minus the painted sidebar).
+pub fn rep_main_w(s: RepState, win_w: f32) -> f32 {
+    std.num.max<f32>(0.0, win_w - rep_sidebar_w(s, win_w))
+}
+
+// ---------------------------------------------------------------------------
+// Files dock width (Right/Left) and height (Top/Bottom)
+// ---------------------------------------------------------------------------
+/// Automatic dock width: `round(clamp(windowW * 0.42, 480, 600))` (538 at 1280), shared with
+/// the SFTP lane's `rep_files_dock_width`.
+pub fn rep_default_dock_w(win_w: f32) -> f32 {
+    rep_files_dock_width(win_w)
+}
+
+/// Width bounds `(lo, hi)` for a dock beside a terminal of `main_w`.
+pub fn rep_dock_w_bounds(main_w: f32) -> (f32, f32) {
+    let hi = std.num.min<f32>(
+        REP_DOCK_MAX_W,
+        std.num.max<f32>(0.0, main_w - REP_DOCK_MIN_TERMINAL_W - 1.0),
+    )
+    let lo = std.num.min<f32>(REP_DOCK_MIN_W, hi)
+    (lo, hi)
+}
+
+pub fn rep_dock_clamp_w(req: f32, main_w: f32) -> f32 {
+    let (lo, hi) = rep_dock_w_bounds(main_w)
+    rep_layout_round_px(rep_layout_clamp(req, lo, std.num.max<f32>(lo, hi)))
+}
+
+/// Effective dock width for the stored value (0 = automatic 42%).
+pub fn rep_dock_eff_w(s: RepState, win_w: f32, main_w: f32) -> f32 {
+    let desired = if s.files_dock_width > 0.0 {
+        s.files_dock_width
+    } else {
+        rep_default_dock_w(win_w)
+    }
+    rep_dock_clamp_w(desired, main_w)
+}
+
+/// Automatic dock height: `round(clamp(contentH * 0.38, 220, 420))` (276 at 1280x800).
+pub fn rep_default_dock_h(content_h: f32) -> f32 {
+    rep_layout_round_px(rep_layout_clamp(
+        content_h * REP_DOCK_DEFAULT_H_FRAC,
+        220.0,
+        REP_DOCK_MAX_H,
+    ))
+}
+
+/// Height bounds `(lo, hi)` for a dock above/below a terminal in `content_h`.
+pub fn rep_dock_h_bounds(content_h: f32) -> (f32, f32) {
+    let hi = std.num.min<f32>(
+        REP_DOCK_MAX_H,
+        std.num.max<f32>(0.0, content_h - REP_DOCK_MIN_TERMINAL_H - 1.0),
+    )
+    let lo = std.num.min<f32>(REP_DOCK_MIN_H, hi)
+    (lo, hi)
+}
+
+pub fn rep_dock_clamp_h(req: f32, content_h: f32) -> f32 {
+    let (lo, hi) = rep_dock_h_bounds(content_h)
+    rep_layout_round_px(rep_layout_clamp(req, lo, std.num.max<f32>(lo, hi)))
+}
+
+/// Effective dock height for the stored value (0 = automatic 38%).
+pub fn rep_dock_eff_h(s: RepState, content_h: f32) -> f32 {
+    let desired = if s.files_dock_height > 0.0 {
+        s.files_dock_height
+    } else {
+        rep_default_dock_h(content_h)
+    }
+    rep_dock_clamp_h(desired, content_h)
+}
+
+// ---------------------------------------------------------------------------
+// Dock side helpers + eligibility
+// ---------------------------------------------------------------------------
+/// Stored dock side, normalized to a valid `REP_DOCK_*` value (defaults to Right).
+pub fn rep_dock_side_of(s: RepState) -> u8 {
+    if s.files_dock_side <= REP_DOCK_TOP {
+        s.files_dock_side
+    } else {
+        REP_DOCK_RIGHT
+    }
+}
+
+/// True for the sides that split the main width (Right/Left), false for Top/Bottom.
+pub fn rep_dock_side_is_h(side: u8) -> bool {
+    side == REP_DOCK_RIGHT || side == REP_DOCK_LEFT
+}
+
+/// Maps "right"/"left"/"bottom"/"top" (or the segment index "0".."3") to a `REP_DOCK_*` value;
+/// -1 when the text names no side.
+pub fn rep_dock_side_from_text(text: str) -> i64 {
+    if text == "right" || text == "0" {
+        REP_DOCK_RIGHT.to_i64()
+    } else if text == "left" || text == "1" {
+        REP_DOCK_LEFT.to_i64()
+    } else if text == "bottom" || text == "2" {
+        REP_DOCK_BOTTOM.to_i64()
+    } else if text == "top" || text == "3" {
+        REP_DOCK_TOP.to_i64()
+    } else {
+        -1i64
+    }
+}
+
+/// Side-by-side eligibility: Right/Left need `DOCK_MIN_W + DOCK_MIN_TERMINAL_W + 1` of main width;
+/// Top/Bottom need `DOCK_MIN_H + DOCK_MIN_TERMINAL_H + 1` of content height.
+pub fn rep_dock_side_ok(side: u8, main_w: f32, content_h: f32) -> bool {
+    if rep_dock_side_is_h(side) {
+        main_w >= REP_DOCK_MIN_W + REP_DOCK_MIN_TERMINAL_W + 1.0
+    } else {
+        content_h >= REP_DOCK_MIN_H + REP_DOCK_MIN_TERMINAL_H + 1.0
+    }
+}
+
+/// `filesDockSideBySide`: the Files dock is visible beside the terminal at the current size.
+pub fn rep_files_dock_side_by_side(s: RepState, win_w: f32, win_h: f32) -> bool {
+    rep_layout_geom(s, win_w, win_h).dock_ok
+}
+
+// ---------------------------------------------------------------------------
+// Terminal split ratio
+// ---------------------------------------------------------------------------
+/// Clamps a split ratio for a split axis of `axis_len` px (including the 1 px divider): 25%..75%
+/// and at least `REP_SPLIT_MIN_PANE` per pane; falls back to an even 0.5 when both cannot hold.
+pub fn rep_split_ratio_clamp(ratio: f32, axis_len: f32) -> f32 {
+    let r = if std.f32.is_finite(ratio) {
+        ratio
+    } else {
+        0.5
+    }
+    let principal = axis_len - 1.0
+    let lo = REP_SPLIT_MIN_RATIO
+    let hi = REP_SPLIT_MAX_RATIO
+    let min_r = lo
+    let max_r = hi
+    if principal > 0.0 {
+        let pane_r = REP_SPLIT_MIN_PANE / principal
+        if pane_r > min_r {
+            min_r = pane_r
+        }
+        let inv_r = 1.0 - pane_r
+        if inv_r < max_r {
+            max_r = inv_r
+        }
+    }
+    if min_r > max_r {
+        0.5
+    } else {
+        rep_layout_clamp(r, min_r, max_r)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry (window logical px)
+// ---------------------------------------------------------------------------
+/// Terminal split geometry: the two panes (each includes its 28 px pane header) and the 1 px
+/// divider. `pane-left` is the left or top pane, `pane-right` the right or bottom pane.
+@derive(Copy) pub struct RepSplitGeom {
+    active: bool = false,
+    stacked: bool = false,
+    area_x: f32 = 0.0,
+    area_y: f32 = 0.0,
+    area_w: f32 = 0.0,
+    area_h: f32 = 0.0,
+    /// First pane rect (left when side by side, top when stacked).
+    ax: f32 = 0.0,
+    ay: f32 = 0.0,
+    aw: f32 = 0.0,
+    ah: f32 = 0.0,
+    /// Second pane rect (right when side by side, bottom when stacked).
+    bx: f32 = 0.0,
+    by: f32 = 0.0,
+    bw: f32 = 0.0,
+    bh: f32 = 0.0,
+    /// 1 px divider origin (the divider spans the whole area on its cross axis).
+    dx: f32 = 0.0,
+    dy: f32 = 0.0,
+    /// Effective (clamped) ratio of the first pane.
+    ratio: f32 = 0.5,
+}
+
+/// Whole-shell layout snapshot: sidebar/main split, Files dock pane + divider (when the dock is
+/// eligible beside the terminal), the terminal area rect and the terminal split geometry.
+@derive(Copy) pub struct RepLayoutGeom {
+    win_w: f32 = 0.0,
+    win_h: f32 = 0.0,
+    /// Painted sidebar width (0 while collapsed).
+    side_w: f32 = 0.0,
+    /// Shell body height: window minus status bar and the live update strip.
+    body_h: f32 = 0.0,
+    main_w: f32 = 0.0,
+    /// Content height under the tab strip (inside the main area).
+    content_h: f32 = 0.0,
+    /// True when the Files dock sits beside the terminal (side-by-side layout).
+    dock_ok: bool = false,
+    dock_side: u8 = 0u8,
+    dock_w: f32 = 0.0,
+    dock_h: f32 = 0.0,
+    /// Files dock pane rect (window logical px); valid when `dock_ok`.
+    dock_x: f32 = 0.0,
+    dock_y: f32 = 0.0,
+    /// Terminal area rect (window logical px).
+    term_x: f32 = 0.0,
+    term_y: f32 = 0.0,
+    term_w: f32 = 0.0,
+    term_h: f32 = 0.0,
+    /// 1 px Files dock divider origin (spans the content on its cross axis); valid when `dock_ok`.
+    div_x: f32 = 0.0,
+    div_y: f32 = 0.0,
+    /// True when the full-window SFTP view replaces the terminal area.
+    show_sftp_full: bool = false,
+    split: RepSplitGeom = RepSplitGeom {},
+}
+
+fn rep_split_geom_of(s: RepState, area_x: f32, area_y: f32, area_w: f32, area_h: f32) -> RepSplitGeom {
+    let g = RepSplitGeom {
+        area_x,
+        area_y,
+        area_w,
+        area_h,
+        ax: area_x,
+        ay: area_y,
+        aw: area_w,
+        ah: area_h,
+        bx: area_x,
+        by: area_y,
+        bw: area_w,
+        bh: area_h,
+        dx: area_x + std.num.max<f32>(0.0, area_w - 1.0),
+        dy: area_y + std.num.max<f32>(0.0, area_h - 1.0),
+    }
+    let ai = rep_tab_index(s, s.active_tab)
+    let bi = rep_tab_index(s, s.split_tab)
+    if !(s.view is .Terminal) || ai < 0i64 || bi < 0i64 || ai == bi || area_w <= 0.0 || area_h <= 0.0 {
+        return g
+    }
+    g.active = true
+    g.stacked = s.split_stacked
+    if s.split_stacked {
+        g.ratio = rep_split_ratio_clamp(s.split_ratio, area_h)
+        let principal = std.num.max<f32>(0.0, area_h - 1.0)
+        // Truncate like the original 50/50 geometry so the default even split lands identically.
+        let top_h = (principal * g.ratio).to_i64().to_f32()
+        let bot_h = std.num.max<f32>(0.0, area_h - top_h - 1.0)
+        g.ax = area_x
+        g.ay = area_y
+        g.aw = area_w
+        g.ah = top_h
+        g.bx = area_x
+        g.by = area_y + top_h + 1.0
+        g.bw = area_w
+        g.bh = bot_h
+        g.dx = area_x
+        g.dy = area_y + top_h
+    } else {
+        g.ratio = rep_split_ratio_clamp(s.split_ratio, area_w)
+        let principal = std.num.max<f32>(0.0, area_w - 1.0)
+        let left_w = (principal * g.ratio).to_i64().to_f32()
+        let right_w = std.num.max<f32>(0.0, area_w - left_w - 1.0)
+        g.ax = area_x
+        g.ay = area_y
+        g.aw = left_w
+        g.ah = area_h
+        g.bx = area_x + left_w + 1.0
+        g.by = area_y
+        g.bw = right_w
+        g.bh = area_h
+        g.dx = area_x + left_w
+        g.dy = area_y
+    }
+    g
+}
+
+/// Computes the full shell layout for a window size (`win_w` x `win_h` logical px).
+pub fn rep_layout_geom(s: RepState, win_w: f32, win_h: f32) -> RepLayoutGeom {
+    let side_w = rep_sidebar_w(s, win_w)
+    let main_w = std.num.max<f32>(0.0, win_w - side_w)
+    let body_h = std.num.max<f32>(0.0, win_h - theme.STATUS_H - rep_upd_strip_h(s))
+    let content_h = std.num.max<f32>(0.0, body_h - theme.TAB_STRIP_H)
+    let side = rep_dock_side_of(s)
+    let top = theme.TAB_STRIP_H
+    let g = RepLayoutGeom {
+        win_w,
+        win_h,
+        side_w,
+        body_h,
+        main_w,
+        content_h,
+        dock_side: side,
+        dock_w: main_w,
+        dock_h: content_h,
+        dock_x: side_w,
+        dock_y: top,
+        term_x: side_w,
+        term_y: top,
+        term_w: main_w,
+        term_h: content_h,
+        div_x: side_w,
+        div_y: top,
+    }
+    let want_dock = s.files_dock && (s.view is .Terminal) && !s.tabs.is_empty()
+    if want_dock && rep_dock_side_ok(side, main_w, content_h) {
+        g.dock_ok = true
+        if rep_dock_side_is_h(side) {
+            let dw = rep_dock_eff_w(s, win_w, main_w)
+            let tw = std.num.max<f32>(0.0, main_w - dw - 1.0)
+            g.dock_w = dw
+            g.dock_h = content_h
+            g.term_w = tw
+            g.term_h = content_h
+            g.div_y = top
+            if side == REP_DOCK_RIGHT {
+                g.term_x = side_w
+                g.term_y = top
+                g.div_x = side_w + tw
+                g.dock_x = g.div_x + 1.0
+                g.dock_y = top
+            } else {
+                g.dock_x = side_w
+                g.dock_y = top
+                g.div_x = side_w + dw
+                g.term_x = g.div_x + 1.0
+                g.term_y = top
+            }
+        } else {
+            let dh = rep_dock_eff_h(s, content_h)
+            let th = std.num.max<f32>(0.0, content_h - dh - 1.0)
+            g.dock_w = main_w
+            g.dock_h = dh
+            g.term_w = main_w
+            g.term_h = th
+            g.div_x = side_w
+            if side == REP_DOCK_BOTTOM {
+                g.term_x = side_w
+                g.term_y = top
+                g.div_y = top + th
+                g.dock_x = side_w
+                g.dock_y = g.div_y + 1.0
+            } else {
+                g.dock_x = side_w
+                g.dock_y = top
+                g.div_y = top + dh
+                g.term_x = side_w
+                g.term_y = g.div_y + 1.0
+            }
+        }
+    } else {
+        g.show_sftp_full = (s.view is .Sftp) || s.files_dock
+    }
+    g.split = rep_split_geom_of(s, g.term_x, g.term_y, g.term_w, g.term_h)
+    if g.show_sftp_full {
+        g.split.active = false
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Resize handles + drag size badge (shell overlay above the content)
+// ---------------------------------------------------------------------------
+/// Absolute placement inside a stack: `body` is laid out with its origin at the stack's top-left
+/// plus `(x, y)` (the same pattern as the SFTP lane's `rep_sf_at`).
+fn rep_layout_at(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    x: f32,
+    y: f32,
+    body: |mut ui.View<RepMsg>| -> (),
+) {
+    v.row("at-${key}", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets {
+            left: x,
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Draws one handle's visuals inside its box (`thick` x `len` for vertical dividers, `len` x
+/// `thick` for horizontal ones). `sidebar` selects the sidebar-edge geometry (8 px zone whose
+/// seam sits on the sidebar's right hairline); dock/split handles straddle a centered 1 px line
+/// inside a 9 px zone.
+fn rep_resize_visuals(
+    mut v: ui.View<RepMsg>,
+    horizontal: bool,
+    sidebar: bool,
+    thick: f32,
+    len: f32,
+    active: bool,
+    accent: ui.Color,
+) {
+    let clear = ui.Color.clear()
+    let glow_a = rep_with_a(accent, 0.16)
+    let glow_hover = rep_with_a(accent, 0.09)
+    let pill_rest = rep_with_a(accent, 0.52)
+    let pill_hover = rep_with_a(accent, 0.90)
+    if horizontal {
+        // Horizontal divider: seam along y, pill centered across x.
+        let hover_glow_x = 0.0
+        let hover_glow_w = len
+        if active {
+            rep_layout_at(mut v, "h-glow", 0.0, 1.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(len),
+                    h: .Fixed(7.0),
+                    style: v.style(ui.Style { bg: .Some(glow_a) }),
+                })
+            })
+            rep_layout_at(mut v, "h-line", 0.0, 4.0, |mut v| {
+                v.rect("l", ui.Box {
+                    w: .Fixed(len),
+                    h: .Fixed(2.0),
+                    style: v.style(ui.Style { bg: .Some(accent) }),
+                })
+            })
+            let pw = 56.0
+            let px = std.num.max<f32>(0.0, (len - pw) * 0.5)
+            rep_layout_at(mut v, "h-pill", px, 2.0, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(pw),
+                    h: .Fixed(5.0),
+                    style: v.style(ui.Style { bg: .Some(accent), radius: 2.5 }),
+                })
+            })
+        } else {
+            // Resting hint: a short accent seam fading around a centered 3x26 pill (CppTerm
+            // `paintRestSeam` + grip). The seam is three stepped pieces (no gradient surface is
+            // available): bright 48 px center + 24 px softer shoulders, 96 px total.
+            rep_layout_at(mut v, "h-glow", hover_glow_x, 2.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(hover_glow_w),
+                    h: .Fixed(5.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(clear),
+                        hover_bg: .Some(glow_hover),
+                        inherit_hover: true,
+                        radius: 0.0,
+                    }),
+                })
+            })
+            let half = std.num.min<f32>(48.0, len * 0.5)
+            let inner = half * 0.5
+            let cx = len * 0.5
+            rep_seam_piece(mut v, "h-seam-l", cx - half, 4.0, half - inner, 1.0, 0.16, accent)
+            rep_seam_piece(mut v, "h-seam", cx - inner, 4.0, inner * 2.0, 1.0, 0.42, accent)
+            rep_seam_piece(mut v, "h-seam-r", cx + inner, 4.0, half - inner, 1.0, 0.16, accent)
+            let pw = 26.0
+            rep_layout_at(mut v, "h-pill", cx - pw * 0.5, 3.0, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(pw),
+                    h: .Fixed(3.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(pill_rest),
+                        hover_bg: .Some(pill_hover),
+                        inherit_hover: true,
+                        radius: 1.5,
+                    }),
+                })
+            })
+        }
+    } else if sidebar {
+        // Sidebar right edge (hit zone 8 px); the resting seam overlays the 1 px hairline.
+        if active {
+            rep_layout_at(mut v, "v-glow", 1.0, 0.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(7.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style { bg: .Some(glow_a) }),
+                })
+            })
+            rep_layout_at(mut v, "v-line", thick - 2.0, 0.0, |mut v| {
+                v.rect("l", ui.Box {
+                    w: .Fixed(2.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style { bg: .Some(accent) }),
+                })
+            })
+            let ph = 56.0
+            rep_layout_at(mut v, "v-pill", thick - 5.0, (len - ph) * 0.5, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(5.0),
+                    h: .Fixed(ph),
+                    style: v.style(ui.Style { bg: .Some(accent), radius: 2.5 }),
+                })
+            })
+        } else {
+            rep_layout_at(mut v, "v-glow", 3.0, 0.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(5.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style {
+                        bg: .Some(clear),
+                        hover_bg: .Some(glow_hover),
+                        inherit_hover: true,
+                        radius: 0.0,
+                    }),
+                })
+            })
+            // Resting hint centered on the body: 96 px stepped seam on the hairline + 3x26 pill.
+            let half = std.num.min<f32>(48.0, len * 0.5)
+            let inner = half * 0.5
+            let cy = len * 0.5
+            let sx = thick - 1.0
+            rep_seam_piece(mut v, "v-seam-top", sx, cy - half, 1.0, half - inner, 0.16, accent)
+            rep_seam_piece(mut v, "v-seam", sx, cy - inner, 1.0, inner * 2.0, 0.42, accent)
+            rep_seam_piece(mut v, "v-seam-bot", sx, cy + inner, 1.0, half - inner, 0.16, accent)
+            let ph = 26.0
+            rep_layout_at(mut v, "v-pill", thick - 3.0, cy - ph * 0.5, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(3.0),
+                    h: .Fixed(ph),
+                    style: v.style(ui.Style {
+                        bg: .Some(pill_rest),
+                        hover_bg: .Some(pill_hover),
+                        inherit_hover: true,
+                        radius: 1.5,
+                    }),
+                })
+            })
+        }
+    } else {
+        // Dock / split divider (hit zone 9 px straddling the 1 px hairline at local x = 4).
+        if active {
+            rep_layout_at(mut v, "v-glow", 1.0, 0.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(7.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style { bg: .Some(glow_a) }),
+                })
+            })
+            rep_layout_at(mut v, "v-line", 4.0, 0.0, |mut v| {
+                v.rect("l", ui.Box {
+                    w: .Fixed(2.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style { bg: .Some(accent) }),
+                })
+            })
+            let ph = 56.0
+            rep_layout_at(mut v, "v-pill", 2.0, (len - ph) * 0.5, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(5.0),
+                    h: .Fixed(ph),
+                    style: v.style(ui.Style { bg: .Some(accent), radius: 2.5 }),
+                })
+            })
+        } else {
+            rep_layout_at(mut v, "v-glow", 2.0, 0.0, |mut v| {
+                v.rect("g", ui.Box {
+                    w: .Fixed(5.0),
+                    h: .Fixed(len),
+                    style: v.style(ui.Style {
+                        bg: .Some(clear),
+                        hover_bg: .Some(glow_hover),
+                        inherit_hover: true,
+                        radius: 0.0,
+                    }),
+                })
+            })
+            // Resting hint centered on the divider: 96 px stepped seam on the hairline + pill.
+            let half = std.num.min<f32>(48.0, len * 0.5)
+            let inner = half * 0.5
+            let cy = len * 0.5
+            rep_seam_piece(mut v, "v-seam-top", 4.0, cy - half, 1.0, half - inner, 0.16, accent)
+            rep_seam_piece(mut v, "v-seam", 4.0, cy - inner, 1.0, inner * 2.0, 0.42, accent)
+            rep_seam_piece(mut v, "v-seam-bot", 4.0, cy + inner, 1.0, half - inner, 0.16, accent)
+            let ph = 26.0
+            rep_layout_at(mut v, "v-pill", 3.0, cy - ph * 0.5, |mut v| {
+                v.rect("p", ui.Box {
+                    w: .Fixed(3.0),
+                    h: .Fixed(ph),
+                    style: v.style(ui.Style {
+                        bg: .Some(pill_rest),
+                        hover_bg: .Some(pill_hover),
+                        inherit_hover: true,
+                        radius: 1.5,
+                    }),
+                })
+            })
+        }
+    }
+}
+
+/// One 1 px seam piece of the resting resize hint: `rest_a` accent strength that brightens to
+/// 72% on hover through `Style.inherit_hover`.
+fn rep_seam_piece(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rest_a: f32,
+    accent: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(rep_with_a(accent, rest_a)),
+        hover_bg: .Some(rep_with_a(accent, 0.72)),
+        inherit_hover: true,
+    })
+    rep_layout_at(mut v, key, x, y, |mut v| {
+        v.rect("s", ui.Box {
+            w: .Fixed(w),
+            h: .Fixed(h),
+            style: st,
+        })
+    })
+}
+
+/// One resize handle: a transparent hit box carrying the drag handler (Start/Move/End/Cancel ->
+/// `layout:drag-*` commands) and the double-click reset (`layout:reset:<kind>` via `on_input`
+/// clicks >= 2; a single press returns `.Pass` so the engine starts the drag as usual).
+fn rep_resize_handle(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    kind: str,
+    horizontal: bool,
+    sidebar: bool,
+    thick: f32,
+    len: f32,
+    active: bool,
+    accent: ui.Color,
+) {
+    let box_w = if horizontal { len } else { thick }
+    let box_h = if horizontal { thick } else { len }
+    v.stack(key, ui.Box {
+        w: .Fixed(box_w),
+        h: .Fixed(box_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.on_drag(|ev| -> Option<RepMsg> {
+            let px = ev.x.to_i64()
+            let py = ev.y.to_i64()
+            let res: Option<RepMsg> = .None
+            if ev.kind is .Move {
+                res = .Some(.Cmd("layout:drag-move:${px}:${py}"))
+            } else if ev.kind is .End {
+                res = .Some(.Cmd("layout:drag-end"))
+            } else if ev.kind is .Cancel {
+                res = .Some(.Cmd("layout:drag-cancel"))
+            } else {
+                res = .Some(.Cmd("layout:drag-start:${kind}:${px}:${py}"))
+            }
+            res
+        })
+        rep_resize_visuals(mut v, horizontal, sidebar, thick, len, active, accent)
+    }
+    // `View.on_input` attaches to the node just closed, so the handler goes right after the handle
+    // container closes. A single press returns `.Pass` (the engine then starts the drag as usual);
+    // a double click (clicks >= 2 within 400 ms / 4 pt) resets the divider to its default.
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<RepMsg> {
+        match e.kind {
+            .Down { button, clicks } => {
+                if button is .Left && clicks >= 2u32 {
+                    .Send(.Cmd("layout:reset:${kind}"))
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// Text shown in the floating size badge while a divider is dragged.
+pub fn rep_layout_badge_text(s: RepState, g: RepLayoutGeom) -> str {
+    if s.layout_drag == REP_DRAG_SIDEBAR {
+        "Sidebar ${rep_layout_round_px(g.side_w).to_i64()} px"
+    } else if s.layout_drag == REP_DRAG_DOCK {
+        if rep_dock_side_is_h(g.dock_side) {
+            "Files ${rep_layout_round_px(g.dock_w).to_i64()} px"
+        } else {
+            "Files ${rep_layout_round_px(g.dock_h).to_i64()} px"
+        }
+    } else if s.layout_drag == REP_DRAG_SPLIT {
+        let p1 = (g.split.ratio * 100.0 + 0.5).to_i64()
+        let p2 = 100i64 - p1
+        "Split ${p1}/${p2}"
+    } else {
+        ""
+    }
+}
+
+/// Floating readout that follows the pointer while a divider is dragged (`paintResizeBadge`):
+/// 24 px pill, `t.panel` fill, accent_line border, MICRO text.
+fn rep_layout_badge(s: RepState, g: RepLayoutGeom, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let label = rep_layout_badge_text(s, g)
+    if label.is_empty() {
+        return
+    }
+    let tw = v.measure_text(label.clone(), theme.micro())
+    let bw = 12.0 + tw + 12.0
+    let bh = 24.0
+    let anchor_x = if s.layout_drag == REP_DRAG_SIDEBAR {
+        g.side_w
+    } else if s.layout_drag == REP_DRAG_DOCK {
+        if rep_dock_side_is_h(g.dock_side) {
+            g.div_x + 0.5
+        } else {
+            s.layout_drag_px
+        }
+    } else if g.split.stacked {
+        s.layout_drag_px
+    } else {
+        g.split.dx + 0.5
+    }
+    let max_x = std.num.max<f32>(8.0, g.win_w - bw - 8.0)
+    let max_y = std.num.max<f32>(8.0, g.body_h - bh - 8.0)
+    let bx = rep_layout_clamp(anchor_x - bw * 0.5, 8.0, max_x)
+    let by = rep_layout_clamp(s.layout_drag_py + 22.0, 8.0, max_y)
+    let pill_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.accent_line, t.panel)),
+        shadow_blur: 2.0,
+        shadow_dy: 2.0,
+        shadow_alpha: rep_clamp01(t.shadow_soft.a),
+    })
+    rep_layout_at(mut v, "layout-badge", bx, by, |mut v| {
+        v.col("layout-badge-pill", ui.Box {
+            w: .Fixed(bw),
+            h: .Fixed(bh),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+            style: pill_st,
+        }) { mut v =>
+            rep_label_w(mut v, "t", label.clone(), theme.micro(), t.text, .Center, bw)
+        }
+    })
+}
+
+/// Shell resize overlay: sidebar edge, Files dock divider and split divider handles plus the drag
+/// size badge. Call inside the `rep-body` stack after the body row, so the handles sit above the
+/// content and below overlays (`rep-ov-host`) and toasts.
+fn rep_layout_handles(
+    s: RepState,
+    g: RepLayoutGeom,
+    tsb: theme.Palette,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let split_on = g.split.active && !g.show_sftp_full
+    if g.side_w <= 0.0 && !g.dock_ok && !split_on && s.layout_drag == REP_DRAG_NONE {
+        return
+    }
+    v.stack("rep-handles", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+    }) { mut v =>
+        // Sidebar right edge: 8 px hit zone kept inside the sidebar.
+        if g.side_w > 0.0 && g.body_h > 0.0 {
+            let hx = g.side_w - REP_RESIZE_SIDEBAR_HIT
+            rep_layout_at(mut v, "sb-resize", hx, 0.0, |mut v| {
+                rep_resize_handle(
+                    mut v,
+                    "sidebar-resize",
+                    "sidebar",
+                    false,
+                    true,
+                    REP_RESIZE_SIDEBAR_HIT,
+                    g.body_h,
+                    s.layout_drag == REP_DRAG_SIDEBAR,
+                    tsb.accent,
+                )
+            })
+        }
+        // Files dock divider: 9 px across the hairline between terminal and dock.
+        if g.dock_ok && g.content_h > 0.0 {
+            if rep_dock_side_is_h(g.dock_side) {
+                let hx = g.div_x - 4.0
+                rep_layout_at(mut v, "dock-resize", hx, theme.TAB_STRIP_H, |mut v| {
+                    rep_resize_handle(
+                        mut v,
+                        "dock-resize",
+                        "dock",
+                        false,
+                        false,
+                        REP_RESIZE_DIV_HIT,
+                        g.content_h,
+                        s.layout_drag == REP_DRAG_DOCK,
+                        t.accent,
+                    )
+                })
+            } else {
+                let hy = g.div_y - 4.0
+                rep_layout_at(mut v, "dock-resize", g.term_x, hy, |mut v| {
+                    rep_resize_handle(
+                        mut v,
+                        "dock-resize",
+                        "dock",
+                        true,
+                        false,
+                        REP_RESIZE_DIV_HIT,
+                        g.main_w,
+                        s.layout_drag == REP_DRAG_DOCK,
+                        t.accent,
+                    )
+                })
+            }
+        }
+        // Terminal split divider: 9 px across the 1 px line between the two panes.
+        if split_on {
+            if g.split.stacked {
+                let hy = g.split.dy - 4.0
+                rep_layout_at(mut v, "split-resize", g.split.area_x, hy, |mut v| {
+                    rep_resize_handle(
+                        mut v,
+                        "split-resize",
+                        "split",
+                        true,
+                        false,
+                        REP_RESIZE_DIV_HIT,
+                        g.split.area_w,
+                        s.layout_drag == REP_DRAG_SPLIT,
+                        t.accent,
+                    )
+                })
+            } else {
+                let hx = g.split.dx - 4.0
+                rep_layout_at(mut v, "split-resize", hx, g.split.area_y, |mut v| {
+                    rep_resize_handle(
+                        mut v,
+                        "split-resize",
+                        "split",
+                        false,
+                        false,
+                        REP_RESIZE_DIV_HIT,
+                        g.split.area_h,
+                        s.layout_drag == REP_DRAG_SPLIT,
+                        t.accent,
+                    )
+                })
+            }
+        }
+        if s.layout_drag != REP_DRAG_NONE {
+            rep_layout_badge(s, g, t, mut v)
+        }
+    }
+}

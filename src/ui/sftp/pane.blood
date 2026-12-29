@@ -479,9 +479,15 @@ fn rep_sftp_pane(
     t: theme.Palette,
     mut v: ui.View<RepMsg>,
 ) {
-    if pw <= 0.0 || ph <= 8.0 {
+    // Compact heights (short Top/Bottom docks): a pane only gets the rows it has room for, so
+    // nothing spills past its box. Under 40 px even the 40 px pane header cannot fit (blank);
+    // under 76 px the breadcrumb row is dropped; under 102 px the column header (which only
+    // labels the hidden file list) is dropped too. Full-height panes keep the original layout.
+    if pw <= 0.0 || ph < 40.0 {
         return
     }
+    let show_crumbs = ph >= 76.0
+    let show_cols = ph >= 102.0
     let sn = rep_sf_side_name(side)
     let is_local = side == REP_SIDE_LOCAL
     let active = s.sftp.active_side == side
@@ -505,9 +511,13 @@ fn rep_sftp_pane(
         style: v.style(ui.Style { bg: .Some(pane_bg) }),
     }) { mut v =>
         rep_sftp_pane_header(side, pw, active, pane_bg, entries.len(), t, mut v)
-        rep_sftp_crumbs(is_local, pw, path, pane_bg, t, mut v)
-        rep_sftp_cols(pw, pane_bg, t, mut v)
-        if list_h > 1.0 {
+        if show_crumbs {
+            rep_sftp_crumbs(is_local, pw, path, pane_bg, t, mut v)
+        }
+        if show_cols {
+            rep_sftp_cols(pw, pane_bg, t, mut v)
+        }
+        if show_cols && list_h > 1.0 {
             if entries.is_empty() {
                 rep_sftp_empty(pw, list_h, is_local, dock, t, mut v)
             } else {

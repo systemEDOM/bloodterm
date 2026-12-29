@@ -2,7 +2,7 @@
 /// strength (`App::passwordStrength`, `app.cpp:426-453`) and the byte right-pad helper.
 namespace bloodterm
 
-const REP_AUTH_VERSION: str = "0.2.1"
+const REP_AUTH_VERSION: str = "0.2.2"
 const REP_AUTH_GAP: f32 = 15.0
 const REP_AUTH_LOCKED_GAP: f32 = 16.0
 const REP_AUTH_INPUT_H: f32 = 34.0

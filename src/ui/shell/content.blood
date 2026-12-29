@@ -9,45 +9,116 @@ namespace bloodterm
 // Content area: files dock / SFTP placeholder / terminal area (shell.cpp:746-777)
 // ---------------------------------------------------------------------------
 
-fn rep_content(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
-    let win_w = v.width()
-    let main_w = win_w - if collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
-    if s.files_dock && s.view is .Terminal && win_w >= REP_FILES_DOCK_MIN_W && !s.tabs.is_empty() {
-        // `filesDockSideBySide`: terminal left, 1 px hairline, SFTP dock right.
-        let dock_w = rep_files_dock_width(win_w)
-        let term_w = main_w - dock_w - 1.0
-        v.row("rep-content", ui.Box {
-            w: .Fill,
-            h: .Fill,
-            gap: 0.0,
-        }) { mut v =>
-            v.col("content-term", ui.Box {
-                w: .Fixed(term_w),
-                h: .Fill,
-                gap: 0.0,
-            }) { mut v =>
-                rep_terminal_area(s, collapsed, t, mut v)
-            }
-            v.rect("content-dock-div", ui.Box {
-                w: .Fixed(1.0),
-                h: .Fill,
-                style: v.style(ui.Style { bg: .Some(t.hairline) }),
-            })
-            v.col("content-dock", ui.Box {
+fn rep_content(s: RepState, g: RepLayoutGeom, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    if g.dock_ok && s.files_dock && s.view is .Terminal && !s.tabs.is_empty() {
+        // `filesDockSideBySide`: terminal + 1 px hairline + SFTP dock. Right/Left split the main
+        // width (`content-term` | divider | `content-dock`); Bottom/Top split the content height
+        // and stack the same panes in a column. The `RepLayoutGeom` rects are the single source
+        // of truth for the sizes and the divider position.
+        if rep_dock_side_is_h(g.dock_side) {
+            v.row("rep-content", ui.Box {
                 w: .Fill,
                 h: .Fill,
                 gap: 0.0,
-                style: v.style(ui.Style { bg: .Some(t.bg) }),
             }) { mut v =>
-                rep_files_dock_view(s, t, mut v)
+                if g.dock_side == REP_DOCK_RIGHT {
+                    v.col("content-term", ui.Box {
+                        w: .Fixed(g.term_w),
+                        h: .Fill,
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_terminal_area(s, g, t, mut v)
+                    }
+                    v.rect("content-dock-div", ui.Box {
+                        w: .Fixed(1.0),
+                        h: .Fill,
+                        style: v.style(ui.Style { bg: .Some(t.hairline) }),
+                    })
+                    v.col("content-dock", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        gap: 0.0,
+                        style: v.style(ui.Style { bg: .Some(t.bg) }),
+                    }) { mut v =>
+                        rep_files_dock_view(s, g, t, mut v)
+                    }
+                } else {
+                    v.col("content-dock", ui.Box {
+                        w: .Fixed(g.dock_w),
+                        h: .Fill,
+                        gap: 0.0,
+                        style: v.style(ui.Style { bg: .Some(t.bg) }),
+                    }) { mut v =>
+                        rep_files_dock_view(s, g, t, mut v)
+                    }
+                    v.rect("content-dock-div", ui.Box {
+                        w: .Fixed(1.0),
+                        h: .Fill,
+                        style: v.style(ui.Style { bg: .Some(t.hairline) }),
+                    })
+                    v.col("content-term", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_terminal_area(s, g, t, mut v)
+                    }
+                }
+            }
+        } else {
+            v.col("rep-content", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                if g.dock_side == REP_DOCK_BOTTOM {
+                    v.col("content-term", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_terminal_area(s, g, t, mut v)
+                    }
+                    v.rect("content-dock-div", ui.Box {
+                        w: .Fill,
+                        h: .Fixed(1.0),
+                        style: v.style(ui.Style { bg: .Some(t.hairline) }),
+                    })
+                    v.col("content-dock", ui.Box {
+                        w: .Fill,
+                        h: .Fixed(g.dock_h),
+                        gap: 0.0,
+                        style: v.style(ui.Style { bg: .Some(t.bg) }),
+                    }) { mut v =>
+                        rep_files_dock_view(s, g, t, mut v)
+                    }
+                } else {
+                    v.col("content-dock", ui.Box {
+                        w: .Fill,
+                        h: .Fixed(g.dock_h),
+                        gap: 0.0,
+                        style: v.style(ui.Style { bg: .Some(t.bg) }),
+                    }) { mut v =>
+                        rep_files_dock_view(s, g, t, mut v)
+                    }
+                    v.rect("content-dock-div", ui.Box {
+                        w: .Fill,
+                        h: .Fixed(1.0),
+                        style: v.style(ui.Style { bg: .Some(t.hairline) }),
+                    })
+                    v.col("content-term", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_terminal_area(s, g, t, mut v)
+                    }
+                }
             }
         }
     } else if (s.view is .Sftp) || s.files_dock {
         // Full-window SFTP / Files view (`paintSftp`): fades in on mount (no vertical travel).
+        // Also the fallback while the window is too narrow for a side-by-side dock.
         v.col("rep-content-sftp", ui.Box {
             w: .Fill,
             h: .Fill,
@@ -57,54 +128,81 @@ fn rep_content(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<Re
             rep_sftp_view(s, t, mut v)
         }
     } else {
-        rep_terminal_area(s, collapsed, t, mut v)
+        rep_terminal_area(s, g, t, mut v)
     }
 }
 
 /// `paintTerminalArea` (`shell.cpp:608-631`): launcher when there are no tabs, two panes when
 /// the active and split tabs both resolve and differ, else the single tab straight in `area`.
-fn rep_terminal_area(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+/// The split geometry (`RepLayoutGeom.split`) carries the pane rects for both orientations:
+/// side by side (row) or stacked top/bottom (column), with a 1 px divider between them.
+fn rep_terminal_area(s: RepState, g: RepLayoutGeom, t: theme.Palette, mut v: ui.View<RepMsg>) {
     if s.tabs.is_empty() {
-        rep_launcher(s, collapsed, t, mut v)
+        rep_launcher(s, g.term_w, g.term_h, t, mut v)
         return
     }
     let ai = rep_tab_index(s, s.active_tab)
     let bi = rep_tab_index(s, s.split_tab)
-    let area_w = v.width() - if collapsed {
-        0.0
-    } else {
-        theme.SIDEBAR_W
-    }
-    let area_h = v.height() - theme.STATUS_H - theme.TAB_STRIP_H - rep_upd_strip_h(s)
-    if ai >= 0i64 && bi >= 0i64 && ai != bi {
-        let left_w = ((area_w - 1.0) * 0.5).to_i64().to_f32()
-        let right_w = area_w - left_w - 1.0
-        let pane_h = area_h - 28.0
-        v.row("term-split", ui.Box {
-            w: .Fill,
-            h: .Fill,
-            gap: 0.0,
-        }) { mut v =>
-            v.col("pane-left", ui.Box {
-                w: .Fixed(left_w),
+    let sp = g.split
+    if sp.active {
+        // Each pane is `pane_h` below its 28 px header (`rep_split_pane` draws header + surface).
+        let pane_a_h = std.num.max<f32>(0.0, sp.ah - 28.0)
+        let pane_b_h = std.num.max<f32>(0.0, sp.bh - 28.0)
+        if sp.stacked {
+            v.col("term-split", ui.Box {
+                w: .Fill,
                 h: .Fill,
                 gap: 0.0,
-                style: v.style(ui.Style { bg: .Some(t.term_bg) }),
             }) { mut v =>
-                rep_split_pane(s, ai.to_u64(), left_w, pane_h, s.focus_pane == 0u8, t, mut v)
+                v.col("pane-left", ui.Box {
+                    w: .Fixed(sp.aw),
+                    h: .Fixed(sp.ah),
+                    gap: 0.0,
+                    style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+                }) { mut v =>
+                    rep_split_pane(s, ai.to_u64(), sp.aw, pane_a_h, s.focus_pane == 0u8, t, mut v)
+                }
+                v.rect("split-divider", ui.Box {
+                    w: .Fill,
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(t.term_line) }),
+                })
+                v.col("pane-right", ui.Box {
+                    w: .Fixed(sp.bw),
+                    h: .Fixed(sp.bh),
+                    gap: 0.0,
+                    style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+                }) { mut v =>
+                    rep_split_pane(s, bi.to_u64(), sp.bw, pane_b_h, s.focus_pane == 1u8, t, mut v)
+                }
             }
-            v.rect("split-divider", ui.Box {
-                w: .Fixed(1.0),
-                h: .Fill,
-                style: v.style(ui.Style { bg: .Some(t.term_line) }),
-            })
-            v.col("pane-right", ui.Box {
-                w: .Fixed(right_w),
+        } else {
+            v.row("term-split", ui.Box {
+                w: .Fill,
                 h: .Fill,
                 gap: 0.0,
-                style: v.style(ui.Style { bg: .Some(t.term_bg) }),
             }) { mut v =>
-                rep_split_pane(s, bi.to_u64(), right_w, pane_h, s.focus_pane == 1u8, t, mut v)
+                v.col("pane-left", ui.Box {
+                    w: .Fixed(sp.aw),
+                    h: .Fill,
+                    gap: 0.0,
+                    style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+                }) { mut v =>
+                    rep_split_pane(s, ai.to_u64(), sp.aw, pane_a_h, s.focus_pane == 0u8, t, mut v)
+                }
+                v.rect("split-divider", ui.Box {
+                    w: .Fixed(1.0),
+                    h: .Fill,
+                    style: v.style(ui.Style { bg: .Some(t.term_line) }),
+                })
+                v.col("pane-right", ui.Box {
+                    w: .Fixed(sp.bw),
+                    h: .Fill,
+                    gap: 0.0,
+                    style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+                }) { mut v =>
+                    rep_split_pane(s, bi.to_u64(), sp.bw, pane_b_h, s.focus_pane == 1u8, t, mut v)
+                }
             }
         }
     } else {
@@ -114,10 +212,10 @@ fn rep_terminal_area(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.V
             bi
         }
         if ti < 0i64 {
-            rep_launcher(s, collapsed, t, mut v)
+            rep_launcher(s, g.term_w, g.term_h, t, mut v)
             return
         }
-        rep_terminal_surface(s, s.tabs[ti.to_u64()], area_w, area_h, true, s.settings.term_px, t, mut v)
+        rep_terminal_surface(s, s.tabs[ti.to_u64()], g.term_w, g.term_h, true, s.settings.term_px, t, mut v)
     }
 }
 

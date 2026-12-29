@@ -1,7 +1,7 @@
 /// BloodTerm self-updater core: release contract constants and limits.
 ///
 /// Release contract (repo `systemEDOM/bloodterm`, see docs):
-/// - current version: [`APP_VERSION`] (`0.2.1`); update candidates are only stable
+/// - current version: [`APP_VERSION`] (`0.2.2`); update candidates are only stable
 ///   `vMAJOR.MINOR.PATCH` GitHub releases newer than it (drafts/prereleases are ignored).
 /// - API: `GET https://api.github.com/repos/systemEDOM/bloodterm/releases/latest`
 ///   (`Accept: application/vnd.github+json`, response capped at [`API_MAX_BYTES`]).
@@ -17,7 +17,7 @@
 namespace bloodterm.updater
 
 /// Running application version (`package.blood` version); also the update baseline.
-pub const APP_VERSION: str = "0.2.1"
+pub const APP_VERSION: str = "0.2.2"
 /// `owner/name` of the public GitHub repository that publishes releases.
 pub const REPO_SLUG: str = "systemEDOM/bloodterm"
 /// GitHub "latest release" API endpoint.

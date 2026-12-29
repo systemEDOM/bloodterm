@@ -19,7 +19,7 @@ Painless release packaging for the in-app updater contract (docs/UPDATER.md):
   5. Prints the produced files with sizes; exits non-zero on any failure.
 
 .PARAMETER Version
-Release version as MAJOR.MINOR.PATCH (no leading "v", no leading zeros). Defaults to 0.2.1,
+Release version as MAJOR.MINOR.PATCH (no leading "v", no leading zeros). Defaults to 0.2.2,
 matching package.blood.
 
 .PARAMETER SkipBuild
@@ -27,14 +27,14 @@ Reuse the existing target\bloodterm.exe instead of running scripts\build.ps1 -Re
 
 .EXAMPLE
 $env:BLOODTERM_UPDATE_SIGNING_KEY = '<43-char unpadded base64url Ed25519 seed>'
-.\scripts\package-release.ps1 -Version 0.2.1
+.\scripts\package-release.ps1 -Version 0.2.2
 Remove-Item Env:\BLOODTERM_UPDATE_SIGNING_KEY
 
 .EXAMPLE
 .\scripts\package-release.ps1 -SkipBuild
 #>
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.2.2",
     [switch]$SkipBuild
 )
 
