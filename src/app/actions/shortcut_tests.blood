@@ -251,7 +251,7 @@ priv fn rep_sc_field_draw(s: RepScFieldApp, mut v: ui.View<RepScFieldMsg>) {
         h: .Fixed(160.0),
         gap: 8.0,
     }) { mut v =>
-        rep_field_enter(
+        rep_field_enter_gen(
             mut v,
             "f",
             "Name",

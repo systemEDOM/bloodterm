@@ -18,6 +18,30 @@ fn rep_hk_arm(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
     cmds.after(std.time.millis(500i64), .Housekeep)
 }
 
+/// Hover cursor commands (`cursor:text`, `cursor:default`, `cursor:ew`, `cursor:ns`,
+/// `cursor:pointer`): records the requested `ui.PointerCursor` raw shape in `s.cursor_kind`.
+/// Emitted by the `on_input` hover handlers on text inputs and layout resize handles. Returns
+/// true when `id` is a cursor command (even when the shape is unchanged), so `rep_update` can
+/// take a state-only fast path and skip the command/live/persist work on every pointer move.
+fn rep_cursor_cmd(mut s: RepState, id: str) -> bool {
+    if !id.starts_with("cursor:") {
+        return false
+    }
+    let arg = id[7u64..].clone()
+    if arg == "text" {
+        s.cursor_kind = REP_CURSOR_TEXT
+    } else if arg == "ew" {
+        s.cursor_kind = REP_CURSOR_EW
+    } else if arg == "ns" {
+        s.cursor_kind = REP_CURSOR_NS
+    } else if arg == "pointer" {
+        s.cursor_kind = REP_CURSOR_POINTER
+    } else {
+        s.cursor_kind = REP_CURSOR_DEFAULT
+    }
+    true
+}
+
 fn rep_update(mut s: RepState, move msg: RepMsg, mut cmds: ui.Cmds<RepMsg>) needs {
     std.sys.Clock,
     std.sys.Random,
@@ -46,6 +70,11 @@ fn rep_update(mut s: RepState, move msg: RepMsg, mut cmds: ui.Cmds<RepMsg>) need
     }
     match move msg {
         .Cmd(id) => {
+            // Hover cursor hints from text inputs / resize handles: state-only fast path so a
+            // pointer move over a control never runs the command/live pumps or persistence.
+            if rep_cursor_cmd(mut s, id) {
+                return
+            }
             rep_cmd(mut s, id, mut cmds)
             if !s.snap && s.live_tick_armed {
                 // A live `.Tick` timer is already pending (it runs the SFTP tick/arm itself);
@@ -190,6 +219,17 @@ fn run_rep(move args: Vec<str>) -> u8 needs {
         },
     ) {
         frames += 1u64
+        // Apply the hover-requested pointer cursor (I-beam over text inputs, resize arrows over
+        // the layout dividers) through the official `ui.Window.set_cursor` API; the ui window
+        // deduplicates unchanged shapes, so this is a cheap no-op on most turns.
+        let _ = r.with_window(ui.app.MAIN, { mut w: ui.Window =>
+            match ui.PointerCursor.from_raw(s.cursor_kind.to_u32()) {
+                .Some(c) => {
+                    let _ = w.set_cursor(c)
+                }
+                .None => ()
+            }
+        })
         if s.quit || (s.snap && frames >= 4u64) {
             break
         }

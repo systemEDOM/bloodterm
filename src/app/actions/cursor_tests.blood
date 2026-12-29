@@ -1,0 +1,252 @@
+/// Hover pointer cursor tests: `cursor:*` command mapping + state-only fast path, I-beam over
+/// enabled single-line fields and text areas (never disabled fields), and resize arrows over the
+/// sidebar / Files dock / split handles (EW for vertical dividers, NS for horizontal ones),
+/// including `Move`/`Leave` events routed through a headless `ui.Scene` running the real
+/// `draw_rep_main` tree.
+namespace bloodterm
+
+fn curt_on(mut s: RepState, move msg: RepMsg, move cmds: ui.Cmds<RepMsg>) -> ui.Cmds<RepMsg> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    match move msg {
+        .Cmd(id) => {
+            if !rep_cursor_cmd(mut s, id) {
+                rep_cmd(mut s, id, mut cmds)
+            }
+        }
+        .Edit(field, value) => rep_edit(mut s, field, value)
+        _ => ()
+    }
+    cmds
+}
+
+fn curt_fields_draw(_s: RepState, mut v: ui.View<RepMsg>) {
+    let t = theme.dark()
+    v.col("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+    }) { mut v =>
+        rep_field(
+            mut v,
+            "f",
+            "Name",
+            "",
+            "placeholder",
+            RepFieldSpec {
+                w: 280.0,
+                h: 34.0,
+            },
+            t,
+            { move n: str => .Edit("f", n) },
+        )
+        rep_field(
+            mut v,
+            "off",
+            "Disabled",
+            "x",
+            "",
+            RepFieldSpec {
+                w: 280.0,
+                h: 34.0,
+                enabled: false,
+            },
+            t,
+            { move n: str => .Edit("off", n) },
+        )
+        rep_text_area(
+            mut v,
+            "ta",
+            "Notes",
+            "",
+            "notes",
+            RepAreaSpec {
+                w: 280.0,
+                h: 60.0,
+                mono: false,
+                invalid: false,
+                enabled: true,
+                focused: false,
+            },
+            t,
+            { move edit: RepTextEdit => .Edit("ta", rep_text_apply("", move edit)) },
+        )
+    }
+}
+
+test "rep cursor: commands map to ui.PointerCursor shapes and take the state-only fast path" {
+    // The REP_CURSOR_* constants mirror the host wire discriminants (ui.PointerCursor.raw()).
+    assert REP_CURSOR_DEFAULT.to_u32() == ui.PointerCursor.Default.raw()
+    assert REP_CURSOR_POINTER.to_u32() == ui.PointerCursor.Pointer.raw()
+    assert REP_CURSOR_TEXT.to_u32() == ui.PointerCursor.Text.raw()
+    assert REP_CURSOR_EW.to_u32() == ui.PointerCursor.ResizeEW.raw()
+    assert REP_CURSOR_NS.to_u32() == ui.PointerCursor.ResizeNS.raw()
+
+    let s = new_rep_state()
+    assert s.cursor_kind == REP_CURSOR_DEFAULT
+    assert rep_cursor_cmd(mut s, "cursor:text")
+    assert s.cursor_kind == REP_CURSOR_TEXT
+    assert rep_cursor_cmd(mut s, "cursor:ew")
+    assert s.cursor_kind == REP_CURSOR_EW
+    assert rep_cursor_cmd(mut s, "cursor:ns")
+    assert s.cursor_kind == REP_CURSOR_NS
+    assert rep_cursor_cmd(mut s, "cursor:pointer")
+    assert s.cursor_kind == REP_CURSOR_POINTER
+    assert rep_cursor_cmd(mut s, "cursor:default")
+    assert s.cursor_kind == REP_CURSOR_DEFAULT
+    // Unknown cursor suffix falls back to the arrow; non-cursor commands are untouched.
+    assert rep_cursor_cmd(mut s, "cursor:reset")
+    assert s.cursor_kind == REP_CURSOR_DEFAULT
+    s.cursor_kind = REP_CURSOR_TEXT
+    assert rep_cursor_cmd(mut s, "noop") == false
+    assert rep_cursor_cmd(mut s, "layout:reset:sidebar") == false
+    assert s.cursor_kind == REP_CURSOR_TEXT
+
+    // rep_update handles cursor commands before the command pump: no timer is armed, no cmds
+    // are queued, and the shape still updates; a normal command keeps the full live path.
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let live = new_rep_state()
+        live.settings_snapshot = rep_settings_encode(live.settings)
+        live.workspace_snapshot = rep_workspace_encode(live)
+        let c1 = ui.Cmds.new<RepMsg>()
+        rep_update(mut live, .Cmd("cursor:ew"), mut c1)
+        assert live.cursor_kind == REP_CURSOR_EW
+        assert !live.hk_armed && c1.len() == 0u64
+        let c2 = ui.Cmds.new<RepMsg>()
+        rep_update(mut live, .Cmd("cursor:default"), mut c2)
+        assert live.cursor_kind == REP_CURSOR_DEFAULT
+        assert !live.hk_armed && c2.len() == 0u64
+        let c3 = ui.Cmds.new<RepMsg>()
+        rep_update(mut live, .Cmd("noop"), mut c3)
+        assert live.hk_armed && c3.len() == 1u64
+    }
+}
+
+test "rep cursor: I-beam over enabled fields and text areas, arrow elsewhere" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = ui.Scene.open<RepMsg>(64u64, 400.0, 240.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, curt_fields_draw)
+        let _ = w.step_with(s, mut sh, text, curt_fields_draw)
+
+        let rf = match w.rect_of(ui.key("root").child("rf-f")) {
+            .Some(r) => r
+            .None => ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 },
+        }
+        let ro = match w.rect_of(ui.key("root").child("rf-off")) {
+            .Some(r) => r
+            .None => ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 },
+        }
+        let rt = match w.rect_of(ui.key("root").child("ra-ta")) {
+            .Some(r) => r
+            .None => ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 },
+        }
+        assert rf.w == 280.0 && rf.h == 34.0
+        assert ro.w == 280.0 && ro.h == 34.0
+        assert rt.w == 280.0 && rt.h == 60.0
+
+        // Enabled single-line field -> Text; leaving it for empty space -> Default.
+        w.input_with(mut s, ui.Input.Move { x: rf.x + 40.0, y: rf.y + 16.0 }, curt_fields_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_TEXT
+        w.input_with(mut s, ui.Input.Move { x: 360.0, y: 220.0 }, curt_fields_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_DEFAULT
+        // Disabled field never requests the I-beam.
+        w.input_with(mut s, ui.Input.Move { x: ro.x + 40.0, y: ro.y + 16.0 }, curt_fields_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_DEFAULT
+        // Enabled multiline text area -> Text; moving onto the disabled field -> Default.
+        w.input_with(mut s, ui.Input.Move { x: rt.x + 40.0, y: rt.y + 20.0 }, curt_fields_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_TEXT
+        w.input_with(mut s, ui.Input.Move { x: ro.x + 40.0, y: ro.y + 16.0 }, curt_fields_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_DEFAULT
+    }
+}
+
+test "rep cursor: resize arrows over sidebar, dock and split handles" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        let w = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        apply_scene(mut s, "workspace")
+        s.width = 1280.0
+        s.height = 800.0
+        rlt_step(mut w, s, mut sh, text)
+
+        // Sidebar right edge (8 px hit zone x 284..292) -> ResizeEW; terminal body -> Default.
+        w.input_with(mut s, ui.Input.Move { x: 288.0, y: 300.0 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_EW
+        // The resting grip pill is a plain child visual: hovering it still hits the handle.
+        w.input_with(mut s, ui.Input.Move { x: 290.0, y: 385.0 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_EW
+        // Dragging keeps the resize cursor even when the pointer leaves the handle; releasing
+        // outside restores the arrow.
+        w.input_with(mut s, ui.Input.Down { x: 290.0, y: 385.0 }, rlt_draw, curt_on)
+        assert s.layout_drag == REP_DRAG_SIDEBAR && s.cursor_kind == REP_CURSOR_EW
+        w.input_with(mut s, ui.Input.Move { x: 600.0, y: 300.0 }, rlt_draw, curt_on)
+        assert s.layout_drag == REP_DRAG_SIDEBAR && s.cursor_kind == REP_CURSOR_EW
+        w.input_with(mut s, ui.Input.Up { x: 600.0, y: 300.0 }, rlt_draw, curt_on)
+        assert s.layout_drag == REP_DRAG_NONE && s.cursor_kind == REP_CURSOR_DEFAULT
+        rlt_cmd(mut s, "layout:reset:sidebar")
+        rlt_step(mut w, s, mut sh, text)
+        assert s.sidebar_width == 292.0
+        w.input_with(mut s, ui.Input.Move { x: 640.0, y: 400.0 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_DEFAULT
+
+        // Files dock on the right -> vertical divider -> ResizeEW.
+        s.files_dock = true
+        rlt_step(mut w, s, mut sh, text)
+        let dr = rlt_rect(w, rlt_dock_handle())
+        assert dr.w == 9.0 && dr.h > 0.0
+        w.input_with(mut s, ui.Input.Move { x: dr.x + dr.w * 0.5, y: dr.y + 100.0 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_EW
+
+        // Files dock on the bottom -> horizontal divider -> ResizeNS; leaving -> Default.
+        s.files_dock_side = REP_DOCK_BOTTOM
+        rlt_step(mut w, s, mut sh, text)
+        let db = rlt_rect(w, rlt_dock_handle())
+        assert db.h == 9.0 && db.w > 0.0
+        w.input_with(mut s, ui.Input.Move { x: db.x + 100.0, y: db.y + db.h * 0.5 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_NS
+        w.input_with(mut s, ui.Input.Move { x: 60.0, y: 300.0 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_DEFAULT
+
+        // Files dock on the top -> ResizeNS too.
+        s.files_dock_side = REP_DOCK_TOP
+        rlt_step(mut w, s, mut sh, text)
+        let dt = rlt_rect(w, rlt_dock_handle())
+        assert dt.h == 9.0 && dt.w > 0.0
+        w.input_with(mut s, ui.Input.Move { x: dt.x + 100.0, y: dt.y + dt.h * 0.5 }, rlt_draw, curt_on)
+        assert s.cursor_kind == REP_CURSOR_NS
+
+        // Split terminal in the "split" scene: side by side -> ResizeEW; stacked -> ResizeNS.
+        let s2 = new_rep_state()
+        let w2 = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)
+        w2.prefer(ui.MotionPref.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        apply_scene(mut s2, "split")
+        s2.width = 1280.0
+        s2.height = 800.0
+        rlt_step(mut w2, s2, mut sh2, text2)
+        let sp = rlt_rect(w2, rlt_split_handle())
+        assert sp.w == 9.0 && sp.h > 0.0
+        w2.input_with(mut s2, ui.Input.Move { x: sp.x + sp.w * 0.5, y: sp.y + 100.0 }, rlt_draw, curt_on)
+        assert s2.cursor_kind == REP_CURSOR_EW
+        s2.split_stacked = true
+        rlt_step(mut w2, s2, mut sh2, text2)
+        let ss = rlt_rect(w2, rlt_split_handle())
+        assert ss.h == 9.0 && ss.w > 0.0
+        w2.input_with(mut s2, ui.Input.Move { x: ss.x + 100.0, y: ss.y + ss.h * 0.5 }, rlt_draw, curt_on)
+        assert s2.cursor_kind == REP_CURSOR_NS
+        w2.input_with(mut s2, ui.Input.Move { x: 640.0, y: 600.0 }, rlt_draw, curt_on)
+        assert s2.cursor_kind == REP_CURSOR_DEFAULT
+    }
+}

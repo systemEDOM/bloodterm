@@ -73,6 +73,7 @@ fn rep_live_boot_at(mut s: RepState, dir: str) needs { std.sys.Fs } {
     s.layout_drag_stored = 0.0
     s.layout_drag_px = 0.0
     s.layout_drag_py = 0.0
+    s.cursor_kind = REP_CURSOR_DEFAULT
     s.tabs = []
     s.active_tab = -1i64
     s.split_tab = -1i64

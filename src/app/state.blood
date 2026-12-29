@@ -49,6 +49,15 @@ const REP_DRAG_NONE: u8 = 0u8
 const REP_DRAG_SIDEBAR: u8 = 1u8
 const REP_DRAG_DOCK: u8 = 2u8
 const REP_DRAG_SPLIT: u8 = 3u8
+/// Hover-requested pointer cursor shape (`RepState.cursor_kind`), matching `ui.PointerCursor.raw()`:
+/// Default/arrow 0, Pointer/hand 1, Text/I-beam 2, ResizeEW (horizontal resize) 3, ResizeNS 4.
+/// Hovered text inputs and resize handles emit `cursor:*` commands; `run_rep` applies the stored
+/// shape to the window through `ui.Window.set_cursor`.
+const REP_CURSOR_DEFAULT: u8 = 0u8
+const REP_CURSOR_POINTER: u8 = 1u8
+const REP_CURSOR_TEXT: u8 = 2u8
+const REP_CURSOR_EW: u8 = 3u8
+const REP_CURSOR_NS: u8 = 4u8
 /// Toast lifetime in ms (`app.cpp:827`: now + 3.6 s); max 4 visible (`app.cpp:825`).
 const REP_TOAST_TTL_MS: i64 = 3600i64
 const REP_TOAST_MAX: u64 = 4u64
@@ -652,6 +661,9 @@ struct RepState {
     /// Latest pointer position during the drag (positions the floating size badge).
     layout_drag_px: f32 = 0.0,
     layout_drag_py: f32 = 0.0,
+    /// Pointer cursor shape requested by the hovered control (`REP_CURSOR_*`, runtime-only;
+    /// applied by `run_rep` through `ui.Window.set_cursor`).
+    cursor_kind: u8 = 0u8,
     settings: RepSettings = RepSettings {},
     // --- domain data (bloodterm.model) ---
     hosts: Vec<bloodterm.model.Host> = [],

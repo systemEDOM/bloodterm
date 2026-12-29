@@ -101,17 +101,20 @@ pub fn rep_mask_edit(raw: str, edited: str) -> str {
 /// `caret_ink`. Focus is shown by the engine's FOCUS paint state (`pressed_border` = focus;
 /// width stays 1 px where CppTerm uses 1.5 px) plus the engine's keyboard focus ring, which
 /// CppTerm does not draw. Disabled fields render the same box as a static row without input.
-pub fn rep_field<M>(
-    mut v: ui.View<M>,
+pub fn rep_field(
+    mut v: ui.View<RepMsg>,
     key: str,
     label: str,
     value: str,
     placeholder: str,
     spec: RepFieldSpec,
     t: theme.Palette,
-    send: |move str| -> M,
+    send: |move str| -> RepMsg,
 ) {
-    rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, Option<M>.None)
+    rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, Option<RepMsg>.None)
+    if spec.enabled {
+        rep_field_cursor(mut v)
+    }
 }
 
 /// Like `rep_field`, plus Enter while this field holds keyboard focus dispatches `move submit`.
@@ -119,7 +122,26 @@ pub fn rep_field<M>(
 /// and the overlay command handlers already own those `submit:*` ids. The binding is focus-owned
 /// (`View.on_key` on the field node), so Enter still activates a focused button elsewhere in the
 /// same form and never leaks to the other fields.
-pub fn rep_field_enter<M>(
+pub fn rep_field_enter(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    spec: RepFieldSpec,
+    t: theme.Palette,
+    send: |move str| -> RepMsg,
+    move submit: RepMsg,
+) {
+    rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, .Some(move submit))
+    if spec.enabled {
+        rep_field_cursor(mut v)
+    }
+}
+
+/// Generic (message-agnostic) variant of `rep_field_enter` for views whose message type is not
+/// `RepMsg` (e.g. the headless Enter-to-submit test). It does not attach the hover cursor hint.
+pub fn rep_field_enter_gen<M>(
     mut v: ui.View<M>,
     key: str,
     label: str,
@@ -131,6 +153,23 @@ pub fn rep_field_enter<M>(
     move submit: M,
 ) {
     rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, .Some(move submit))
+}
+
+/// Hover cursor hint for one single-line input: attaches to the just-closed `rf-<key>` stack
+/// container (the caller builds the field immediately before calling this) and emits the
+/// state-only `cursor:text` / `cursor:default` commands while the pointer is over the field or
+/// its inner engine control. Masked to Move/Leave so clicks, keys and text are untouched.
+priv fn rep_field_cursor(mut v: ui.View<RepMsg>) {
+    v.on_input_masked(
+        ui.InputMask.of(.Move).with(.Leave),
+        |move e: ui.InputEvent| -> ui.Reply<RepMsg> {
+            match e.kind {
+                .Move => .Send(.Cmd("cursor:text")),
+                .Leave => .Send(.Cmd("cursor:default")),
+                _ => .Pass
+            }
+        },
+    )
 }
 
 priv fn rep_field_impl<M>(

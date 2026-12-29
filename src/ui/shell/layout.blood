@@ -746,8 +746,12 @@ fn rep_resize_handle(
     // `View.on_input` attaches to the node just closed, so the handler goes right after the handle
     // container closes. A single press returns `.Pass` (the engine then starts the drag as usual);
     // a double click (clicks >= 2 within 400 ms / 4 pt) resets the divider to its default.
+    // Move/Leave drive the pointer cursor shape: ResizeNS over horizontal dividers (dock on
+    // Top/Bottom, stacked split) and ResizeEW over vertical ones (sidebar, side dock, split).
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<RepMsg> {
         match e.kind {
+            .Move => .Send(.Cmd(if horizontal { "cursor:ns" } else { "cursor:ew" })),
+            .Leave => .Send(.Cmd("cursor:default")),
             .Down { button, clicks } => {
                 if button is .Left && clicks >= 2u32 {
                     .Send(.Cmd("layout:reset:${kind}"))

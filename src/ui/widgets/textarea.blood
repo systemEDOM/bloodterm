@@ -172,15 +172,15 @@ fn rep_area_content<M>(
 
 /// Editable multiline text area. The caller owns `value` and the focus flag (`spec.focused`)
 /// and applies the emitted `RepTextEdit` messages with `rep_text_apply`.
-pub fn rep_text_area<M>(
-    mut v: ui.View<M>,
+pub fn rep_text_area(
+    mut v: ui.View<RepMsg>,
     key: str,
     label: str,
     value: str,
     placeholder: str,
     spec: RepAreaSpec,
     t: theme.Palette,
-    send: |move RepTextEdit| -> M,
+    send: |move RepTextEdit| -> RepMsg,
 ) {
     let _ = label
     let st = v.style(rep_area_style(spec, t))
@@ -193,8 +193,11 @@ pub fn rep_text_area<M>(
         rep_area_content(mut v, value, placeholder, spec, t)
     }
     if spec.enabled {
-        v.on_input(|move e: ui.InputEvent| -> ui.Reply<M> {
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<RepMsg> {
             match e.kind {
+                // Hover cursor hint: I-beam over the text area, default arrow when it leaves.
+                .Move => .Send(.Cmd("cursor:text")),
+                .Leave => .Send(.Cmd("cursor:default")),
                 .Down { button, clicks } => {
                     let _ = clicks
                     if button is .Left {

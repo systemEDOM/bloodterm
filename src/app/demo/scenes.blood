@@ -72,6 +72,7 @@ fn rep_init_demo(mut s: RepState) {
     s.layout_drag_stored = 0.0
     s.layout_drag_px = 0.0
     s.layout_drag_py = 0.0
+    s.cursor_kind = REP_CURSOR_DEFAULT
     // Dark-only: `RepSettings {}` already carries the fixed "dark" theme.
     s.settings = RepSettings {}
     // auth forms
