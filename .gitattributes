@@ -1,0 +1,10 @@
+# Keep text sources LF everywhere (Blood / Python / PowerShell scripts) and mark binaries.
+* text=auto eol=lf
+*.ttf binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.exe binary
+*.bin binary
+*.zip binary
+*.pdf binary

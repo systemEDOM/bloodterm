@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Blood 0.0.26
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -Uri 'https://blood-lang.org/install.ps1' -OutFile $installer -UseBasicParsing
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          & pwsh -NoProfile -File $installer -Version 0.0.26 -InstallRoot $root -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed with exit code $LASTEXITCODE" }
+          "BLOOD_TOOLCHAIN_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path -LiteralPath (Join-Path $llvm 'clang.exe')) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          & (Join-Path $root 'bin\blood.exe') -V
+
+      - name: Install signing helper dependency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check --quiet cryptography
+          python -c "import cryptography; print('cryptography', cryptography.__version__)"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\blood\cache
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-Content -Raw -Encoding UTF8 package.blood
+          if ($pkg -notmatch 'version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"') { throw 'package.blood version not found' }
+          $ver = $Matches[1]
+          $upd = Get-Content -Raw -Encoding UTF8 src/updater/updater.blood
+          if ($upd -notmatch 'APP_VERSION:\s*str\s*=\s*"([^"]+)"') { throw 'APP_VERSION not found in src/updater/updater.blood' }
+          if ($Matches[1] -ne $ver) { throw "APP_VERSION $($Matches[1]) != package.blood $ver" }
+          $set = Get-Content -Raw -Encoding UTF8 src/ui/overlays/settings.blood
+          if ($set -notmatch 'REP_SET_VERSION:\s*str\s*=\s*"([^"]+)"') { throw 'REP_SET_VERSION not found in src/ui/overlays/settings.blood' }
+          if ($Matches[1] -ne $ver) { throw "REP_SET_VERSION $($Matches[1]) != package.blood $ver" }
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+            if ($tag -ne "v$ver") { throw "Tag $tag does not match project version v$ver" }
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "BloodTerm version: $ver"
+
+      - name: Fetch dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\env.ps1
+          & $env:BLOOD_BIN pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\env.ps1
+          & $env:BLOOD_BIN check --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\env.ps1
+          $env:BLOOD_NO_VERDICT_CACHE = '1'
+          & $env:BLOOD_BIN test --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build, package and sign
+        shell: pwsh
+        env:
+          BLOODTERM_UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:BLOODTERM_UPDATE_SIGNING_KEY)) { throw 'UPDATE_SIGNING_KEY repository secret is not set' }
+          & .\scripts\package-release.ps1 -Version "${{ steps.ver.outputs.VERSION }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodterm-${{ steps.ver.outputs.VERSION }}-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.ver.outputs.VERSION }}"
+          $tag = "${{ github.ref_name }}"
+          $assets = @(
+            "dist/bloodterm-$ver-windows-x64-updater-payload.bin",
+            "dist/BloodTerm-$ver-x64.exe",
+            "dist/SHA256SUMS.txt",
+            "dist/SHA256SUMS.txt.sig"
+          )
+          gh release create $tag @assets --repo "${{ github.repository }}" --title "BloodTerm $tag" --generate-notes --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
