@@ -2,7 +2,7 @@
 
 A local-first SSH workspace written in [Blood](https://github.com/anomalyco/blood) (compiler
 0.0.26): a single app, the **CppTerm-style replica** with a live backend. It is a pure `.blood`
-project: **191 `.blood` files / 62,928 lines** (including tests), **0 `.c`/`.h` files**, no
+project: **192 `.blood` files / 63,263 lines** (including tests), **0 `.c`/`.h` files**, no
 `vendor/` folder. The official Blood packages (`ui`, `ui.app`, `color`, `motion`, `vt`, `bsqlite`)
 are fetched from the package registry through `.Blood` dependencies in `package.blood` and pinned
 in `package.lock` (**13 verified deps** in total, including transitive ones). The full source lives
@@ -21,6 +21,12 @@ folder was renamed from `rustyterm` to `bloodterm`.
 >   the blocking work runs), and a GitHub Actions release pipeline (pushing tag `v0.2.2` builds,
 >   tests, signs and publishes the release). Details: [Shell layout](#shell-layout-resizable-sidebar-files-dock-and-terminal-split),
 >   [Updater](#updater), [Build, release and signing](#build-release-and-signing).
+> - **Post-v0.2.2 on `main` (not in the published v0.2.2 binary):** hover pointer cursor — an
+>   I-beam over enabled text fields and text areas, resize EW/NS arrows over the shell layout
+>   dividers (sidebar edge, Left/Right dock and side-by-side split show EW; Top/Bottom dock and
+>   stacked split show NS), and the arrow elsewhere. Applied through `ui.Window.set_cursor`
+>   after each frame; `cursor:*` commands take a state-only fast path in `rep_update`. Only the
+>   hand/pointer cursor over buttons and clickable rows is still not wired.
 > - **Normal launch (no arguments) boots LIVE** against the real vault under
 >   `%LOCALAPPDATA%\BloodTerm` (or `BLOODTERM_DATA_DIR`). A headless no-arg run shows the replica
 >   "Vault is locked" screen. **Demo mode** is only via `--scene NAME`, `--demo` or `--replica`
@@ -38,7 +44,7 @@ folder was renamed from `rustyterm` to `bloodterm`.
 > - **Remaining gaps are specific and listed honestly** in
 >   [Known gaps and limitations](#known-gaps-and-limitations) (terminal scrollback/copy/paste and
 >   mouse reporting, `-R`/`-D` forwarding, key import/passphrase-protected generation, live
->   export import, palette scroll-into-view, the resize cursor not being wired, compact panes in
+>   export import, palette scroll-into-view, no hand cursor over buttons/rows, compact panes in
 >   short Top/Bottom docks, and the updater's GUI path not being exercised end-to-end by
 >   automation).
 > - The earlier RustyTerm-port app and its `--legacy` path have been **deleted**; the replica is
@@ -69,7 +75,7 @@ icon/resource group 1 via the `package.blood` manifest.
 
 ```powershell
 # Build (release = target\bloodterm.exe, Windows GUI subsystem: no console window opens)
-# Release defaults: --opt z --lto full -> 7,330,304 B (~6.99 MiB); ~74 s warm / ~107 s cold.
+# Release defaults: --opt z --lto full -> 7,332,864 B (~6.99 MiB); ~74 s warm / ~107 s cold.
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Release
 
 # Run against a throwaway data dir (never point this at your real %LOCALAPPDATA%\BloodTerm vault).
@@ -80,7 +86,7 @@ $env:BLOODTERM_DATA_DIR = 'C:\Temp\bloodterm-dev'
 .\target\bloodterm.exe --demo                # demo backend, default demo workspace
 .\target\bloodterm.exe --replica             # same as --demo (kept for compatibility)
 
-# Check + tests (209/209; tests read the synthetic dev server banner, see below)
+# Check + tests (212/212; tests read the synthetic dev server banner, see below)
 . .\scripts\env.ps1
 & $env:BLOOD_BIN check --offline
 & .\scripts\dev-server.ps1 -Port 2222 | Out-Null
@@ -131,17 +137,20 @@ OFL glyph subsets as the Rust app (`assets\fonts`, Montserrat + JetBrains Mono) 
 
 ## Testing and the synthetic dev server
 
-`blood check --offline` is clean. `blood test --offline` reports **209/209** when the synthetic
+`blood check --offline` is clean. `blood test --offline` reports **212/212** when the synthetic
 dev server is running; start it in the **same shell command** as the test run:
 
 ```powershell
 . .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline
 ```
 
-- There are **44 test files / 209 tests** (sibling `*_tests.blood` files plus `src/ssh/tests.blood`,
-  `src/ssh/sftp_tests.blood`, `src/ssh/tunnel_tests.blood` and the updater core tests). The v0.2.2
-  additions are `src/app/actions/layout_tests.blood` (13 layout/geometry/drag/render tests) and a
-  regression test in `src/app/live/rlive_updater_tests.blood` for the updater `op_ready` latch.
+- There are **45 test files / 212 tests** (sibling `*_tests.blood` files plus
+  `src/ssh/tests.blood`, `src/ssh/sftp_tests.blood`, `src/ssh/tunnel_tests.blood` and the updater
+  core tests). The v0.2.2 additions are `src/app/actions/layout_tests.blood` (13
+  layout/geometry/drag/render tests) and a regression test in
+  `src/app/live/rlive_updater_tests.blood` for the updater `op_ready` latch; the post-v0.2.2
+  hover-cursor work on `main` adds `src/app/actions/cursor_tests.blood` (3 tests: cursor command
+  mapping + fast path, I-beam over enabled fields/text areas, EW/NS over layout handles).
 - The Release workflow runs the same check + tests on a runner without the dev server; the
   dev-server-gated tests then no-op because the banner file is absent.
 - `scripts\dev-server.ps1` needs `C:\Users\edom_\RustProjects\rustyterm\target\debug\examples\dev_server.exe`
@@ -162,11 +171,13 @@ src/
   app/                       application layer (namespace bloodterm)
     state.blood              RepState, RepMsg, RepMode/RepOverlay/RepView, RepSettings, live runtime state
     args.blood               CLI flags, live/demo setup, rep_shell WindowSpec
-    window.blood             run_rep, rep_update loop, housekeeping, titlebar apply, tick/snap handling
+    window.blood             run_rep, rep_update loop, cursor fast path (rep_cursor_cmd) + cursor
+                             apply (ui.Window.set_cursor), housekeeping, titlebar apply, tick/snap
     app_tests.blood          CLI, fixture and 33-scene state-invariant tests
     actions/                 auth.blood, tabs.blood, commands.blood (rep_cmd/rep_edit/shortcuts,
                              layout:* commands + resize drag state machine), layout_tests.blood,
-                             action_cmd_tests.blood, shortcut_tests.blood, polish_tests.blood
+                             cursor_tests.blood, action_cmd_tests.blood, shortcut_tests.blood,
+                             polish_tests.blood
     demo/                    data.blood, scenes.blood (33 scenes), terminal_model.blood
     live/                    live.blood (vault boot/auth/lock), ssh.blood, sftp.blood, forward.blood,
                              updater.blood, settings.blood, workspace.blood + r*_tests.blood
@@ -205,8 +216,8 @@ src/
 
 | Folder | `.blood` files | Lines |
 |---|---:|---:|
-| `src/app/` | 57 | 26,102 |
-| `src/ui/` | 74 | 21,471 |
+| `src/app/` | 58 | 26,393 |
+| `src/ui/` | 74 | 21,515 |
 | `src/vault/` | 22 | 4,839 |
 | `src/updater/` | 15 | 5,078 |
 | `src/ssh/` | 12 | 3,554 |
@@ -214,9 +225,9 @@ src/
 | `src/model/` | 4 | 512 |
 | `src/platform/` | 2 | 785 |
 | `src/main.blood` | 1 | 35 |
-| **Total** | **191** | **62,928** |
+| **Total** | **192** | **63,263** |
 
-Line counts include tests; 44 test files hold **209 tests**. Namespaces: flat `bloodterm` for app,
+Line counts include tests; 45 test files hold **212 tests**. Namespaces: flat `bloodterm` for app,
 UI and platform code; `bloodterm.theme`, `bloodterm.model`, `bloodterm.crypto`,
 `bloodterm.vault`, `bloodterm.ssh`, `bloodterm.updater` for the libraries.
 
@@ -344,13 +355,30 @@ drag commands, so paint and pointer drags can never disagree.
 - **SFTP header buttons** (`src/ui/sftp/header_toolbar.blood`): the full SFTP header has "Split"
   (`layout:split`, Active while docked) and "Maximize terminal" (`layout:terminal`); the dock
   header has maximize Files (`layout:sftp`, ArrowRight) and close (`layout:terminal`, X).
-- **Limits:** the resize cursor (EW/NS) is not wired — `ui`'s window `set_cursor` is not
-  reachable from draw/update callbacks; `ui` has no gradient surface, so the resting handle seam
-  is a stepped 3-piece accent line and hover brightens it rather than switching to a full-height
-  line (dragging shows the full-height line); Top/Bottom docks at the 276 px auto height leave
-  ~78 px per SFTP pane (header + breadcrumbs only until enlarged); double-click resets use the
-  engine's 400 ms / 4 pt double-click window; there is no single "reset whole layout" command
-  (double-click each handle).
+- **Pointer cursor (post-v0.2.2, on `main`; not in the published v0.2.2 binary):** hovering an
+  enabled single-line field (`rep_field`) or text area (`rep_text_area`) shows the I-beam
+  (`cursor:text`); disabled fields attach no hover handler. The sidebar edge, Left/Right Files
+  dock divider and side-by-side split divider show ResizeEW (`cursor:ew`); the Top/Bottom dock
+  divider and stacked split divider show ResizeNS (`cursor:ns`); everywhere else is the default
+  arrow (`cursor:default`). Hover is reported by `on_input` Move/Leave on `rf-<key>` field
+  containers, the text area and `rep_resize_handle`. `cursor:*` commands are handled by
+  `rep_cursor_cmd` in `src/app/window.blood` through a state-only fast path in `rep_update` (no
+  `rep_cmd`, live pumps, timers or persistence), and `run_rep` applies `s.cursor_kind` after each
+  turn via `Runner.with_window(ui.app.MAIN, ...)` →
+  `ui.Window.set_cursor(ui.PointerCursor.from_raw(...))` (unchanged shapes are deduped, so no FFI
+  on most turns). The resize shape persists while dragging even if the pointer leaves the handle;
+  releasing outside resets to the arrow. Covered by `src/app/actions/cursor_tests.blood` (3
+  tests) and a manual live-window `GetCursorInfo` check (`--scene host-editor`: IBEAM over
+  Label/Hostname/Port, ARROW on helper text; `--scene workspace`: SIZEWE at sidebar x = 284..291,
+  ARROW at x ≥ 292). Buttons and clickable rows keep the arrow.
+- **Limits:** no hand/pointer cursor over buttons or clickable rows (only the I-beam over text
+  inputs and EW/NS over resize handles are wired; `ui` has no declarative per-node cursor
+  attribute, so app hover handlers drive it); `ui` has no gradient surface, so the resting handle
+  seam is a stepped 3-piece accent line and hover brightens it rather than switching to a
+  full-height line (dragging shows the full-height line); Top/Bottom docks at the 276 px auto
+  height leave ~78 px per SFTP pane (header + breadcrumbs only until enlarged); double-click
+  resets use the engine's 400 ms / 4 pt double-click window; there is no single "reset whole
+  layout" command (double-click each handle).
 
 ### Live CRUD
 
@@ -622,13 +650,13 @@ main.blood ──► win_prepare_env(); run_rep(args)
 | Key generation | **Done (live)**: Ed25519 OpenSSH keygen wired into the keychain overlay; import/passphrase-protected generation not available |
 | Export v1 | **Done (live)**: `.bloodterm` envelope build + native Win32 Save dialog + UTF-8 write; live import not available (`"Importing export files isn't available in this build yet."`) |
 | Port forwarding | **Done (live, local `-L`)**: start/stop, auto-start rules, listener + `direct-tcpip` relay; `-R`/`-D` not available |
-| Shell layout (v0.2.2) | **Done**: drag-resize sidebar / Files dock / terminal split, 4-side Files dock (Right/Left/Bottom/Top), stacked or side-by-side split, 324 px Split menu, SFTP header Split / Maximize terminal and dock maximize / close buttons, double-click reset + Esc cancel, drag size badges; limits: resize cursor not wired, stepped resting seam (no gradient surface), compact panes in short Top/Bottom docks, no single reset-all command |
+| Shell layout (v0.2.2) | **Done**: drag-resize sidebar / Files dock / terminal split, 4-side Files dock (Right/Left/Bottom/Top), stacked or side-by-side split, 324 px Split menu, SFTP header Split / Maximize terminal and dock maximize / close buttons, double-click reset + Esc cancel, drag size badges; **hover pointer cursor** (post-v0.2.2 on `main`): I-beam over enabled fields/text areas, ResizeEW over sidebar edge / Left-Right dock / side-by-side split, ResizeNS over Top-Bottom dock / stacked split, arrow elsewhere, kept while dragging; limits: no hand cursor over buttons/rows, stepped resting seam (no gradient surface), compact panes in short Top/Bottom docks, no single reset-all command |
 | Updater | **Done**: signed updater against `systemEDOM/bloodterm`; current version 0.2.2 (v0.2.2 published by the Release workflow on tag push; v0.2.1 is the previous release); `op_ready` latch so Checking/Downloading paints before the blocking work; 41 core tests; Settings card, strip, restart confirm; GUI path not E2E-tested by automation |
 | Release pipeline | **Done**: GitHub Actions Release workflow (`.github/workflows/release.yml`, `windows-latest`): `workflow_dispatch` dry run (build/test/package/sign + workflow artifacts, no publish) and tag `v*` push (also publishes the GitHub release); `UPDATE_SIGNING_KEY` secret holds the offline Ed25519 seed |
 | Global shortcuts / Escape | **Done**: 7 global chords, Esc cancels/closes (and cancels resize drags), Enter submits focused form fields |
 | Overlay fade-out / toast TTL polish | **Done**: `fade_exit` ghosts, 500 ms housekeep toast sweep, SFTP drag ghost; palette scroll-into-view not done |
-| Tests | **209/209**: 44 test files; dev-server-gated tests need the running synthetic server (stale banner fails them); `layout_tests.blood` + updater `op_ready` regression included |
-| Binary size | **7,330,304 B** (~6.99 MiB) release (`--opt z --lto full`); optional `-Upx`, not kept by default |
+| Tests | **212/212**: 45 test files; dev-server-gated tests need the running synthetic server (stale banner fails them); `layout_tests.blood`, `cursor_tests.blood` + updater `op_ready` regression included |
+| Binary size | **7,332,864 B** (~6.99 MiB) release (`--opt z --lto full`); optional `-Upx`, not kept by default |
 
 Security notes: secrets live in `RepState` (`str`/`[u8; 32]`) without zeroizing drops; SQLite
 `secure_delete` is not set (bsqlite rejects it); sealed data is still encrypted at rest. Do not
@@ -662,7 +690,7 @@ holds only `bloodterm.exe` after a release build, and `verify_scenes.py` writes 
 ## Build, release and signing
 
 ```powershell
-# Release build -> target\bloodterm.exe (7,330,304 B, ~74 s warm / ~107 s cold)
+# Release build -> target\bloodterm.exe (7,332,864 B, ~74 s warm / ~107 s cold)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Release
 
 # Package release assets into dist\ (builds unless -SkipBuild) and write SHA256SUMS.txt
@@ -728,14 +756,14 @@ apples-to-apples.
 
 | Metric | Rust + Rune (2026-12-27) | BloodTerm (current, 2026-12-29) |
 |---|---:|---:|
-| Source | 105 `.rs` files, **67,236** lines (incl. tests) | **191** `.blood` files, **62,928** lines (incl. tests). No C/H sources, no `vendor/`. |
-| Release binary | 23,526,912 B (22.4 MiB), fat LTO `opt-level="z"` | **7,330,304 B (~6.99 MiB)**, `--opt z --lto full` (single replica app; manifest icon/VERSIONINFO included). Optional UPX not kept. |
+| Source | 105 `.rs` files, **67,236** lines (incl. tests) | **192** `.blood` files, **63,263** lines (incl. tests). No C/H sources, no `vendor/`. |
+| Release binary | 23,526,912 B (22.4 MiB), fat LTO `opt-level="z"` | **7,332,864 B (~6.99 MiB)**, `--opt z --lto full` (single replica app; manifest icon/VERSIONINFO included). Optional UPX not kept. |
 | Build output folder | 77+ GB before cleanup (`target`) | **target holds only `bloodterm.exe`** (toolchain outside project). |
 | Resident memory (windowed, 6 s) | 43.1 MB WS / 17.4 MB private bytes (demo; not re-measured) | `--scene workspace` default: **91.6 MB WS / 102.6 MB private / 64.1 MB private WS**; ClearType on: 123.7 / 151.0 / 96.2 MB; `BLOODTERM_LOW_MEMORY=1` (WARP): 73.7 / 88.4 / **42.0 MB** |
-| Tests | 200+ (vault, ssh, terminal, app, ui) | **209/209** (44 test files; dev-server-gated tests need the synthetic server running) |
+| Tests | 200+ (vault, ssh, terminal, app, ui) | **212/212** (45 test files; dev-server-gated tests need the synthetic server running) |
 
 Interpretation: the binary is **~3.2x smaller** than Rust's 22.4 MiB and the Blood source is
-~1.07x smaller (67,236 → 62,928 lines) while covering live SSH/SFTP/forwarding/updater and the
+~1.06x smaller (67,236 → 63,263 lines) while covering live SSH/SFTP/forwarding/updater and the
 resizable layout. Resident memory is higher in the default configuration because upstream
 v0.0.26 engine caps/atlas/caches are larger (and the 64.1 MB figure is private WS, a different
 metric from Rust's WS/private bytes); the WARP low-memory option lands at ~42.0 MB Task Manager
@@ -762,13 +790,14 @@ build with vendor-patched UI and 13 tests) are superseded.
   passphrase-protected generated keys are not supported; snippet run/paste in live are info
   toasts; quick connect does not save hosts; live export import shows `"Importing export files
   isn't available in this build yet."`.
-- **Shell layout:** the pointer resize cursor (EW/NS) is not wired (`ui`'s window `set_cursor` is
-  not reachable from draw/update callbacks); no gradient surface in `ui`, so the resting handle
-  seam is a stepped 3-piece accent line and hover brightens rather than becoming a full-height
-  line (dragging shows the full-height line); Top/Bottom docks at the 276 px auto height leave
-  ~78 px per SFTP pane (header + breadcrumbs only until enlarged); double-click resets use the
-  engine's 400 ms / 4 pt window; there is no single "reset whole layout" command (double-click
-  each handle: sidebar 292, dock auto, split 0.5).
+- **Shell layout:** no hand/pointer cursor over buttons or clickable rows (hover cursors are wired
+  only for the I-beam over enabled text inputs/text areas and EW/NS resize arrows over the layout
+  handles; `ui` has no declarative per-node cursor attribute); no gradient surface in `ui`, so the
+  resting handle seam is a stepped 3-piece accent line and hover brightens rather than becoming a
+  full-height line (dragging shows the full-height line); Top/Bottom docks at the 276 px auto
+  height leave ~78 px per SFTP pane (header + breadcrumbs only until enlarged); double-click
+  resets use the engine's 400 ms / 4 pt window; there is no single "reset whole layout" command
+  (double-click each handle: sidebar 292, dock auto, split 0.5).
 - **Palette:** scroll-into-view is not implemented (`ui` v0.0.26 has no public scroll-offset API
   for `v.scroll`; engine `Ephemera` setters are unreachable from app code; `VList.scroll_to` only
   applies to `v.list`).
@@ -804,15 +833,15 @@ build with vendor-patched UI and 13 tests) are superseded.
   masked CppTerm diff baseline were retired after the Blood Charcoal theme; the current scene
   diff is diagnostic only.
 - **Earlier build/test figures** (two-app/P0.5 sizes, dev builds, UPX packing, old test counts)
-  are superseded by the current 7,330,304 B single-app release and 209 tests.
+  are superseded by the current 7,332,864 B single-app release and 212 tests.
 
 ## Reproduce the measurements
 
 ```powershell
-(Get-Item target\bloodterm.exe).Length          # 7330304 (-Oz --lto full)
+(Get-Item target\bloodterm.exe).Length          # 7332864 (-Oz --lto full)
 (Get-ChildItem target -Recurse -File | Measure-Object Length -Sum).Sum      # target: exe (+ captures if verify_scenes ran)
-(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 62928
-(Get-ChildItem src -Recurse -Filter *.blood).Count                          # 191
+(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 63263
+(Get-ChildItem src -Recurse -Filter *.blood).Count                          # 192
 . .\scripts\env.ps1; & $env:BLOOD_BIN check --offline
 . .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline
 python scripts\verify_scenes.py --frames 4

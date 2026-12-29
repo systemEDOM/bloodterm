@@ -3,7 +3,7 @@
 `target\bloodterm.exe` is a single self-contained PE32+ x86-64 Windows executable (PE optional-header
 magic `0x020B`, machine `0x8664`) built by the Blood **0.0.26** compiler from entry
 `bloodterm.main` (`src/main.blood`, package `bloodterm`, `package.blood`). The project is **pure
-`.blood`**: **191 `.blood` files / 62,928 lines** (including tests), no `.c`/`.h` sources, no
+`.blood`**: **192 `.blood` files / 63,263 lines** (including tests), no `.c`/`.h` sources, no
 `vendor/` folder and no C compiler step. The direct official Blood packages (6: `ui`, `ui.app`,
 `color`, `motion`, `vt`, `bsqlite`) are fetched from the registry through `.Blood` dependencies in
 `package.blood` and pinned in `package.lock` (**13 verified deps** in total, including transitive
@@ -71,14 +71,14 @@ GUI (2), so no console window opens.
 | Property | Value |
 |---|---|
 | Path | `target\bloodterm.exe` (only file in `target\`) |
-| Size | **7,330,304 B** (~6.99 MiB) |
+| Size | **7,332,864 B** (~6.99 MiB) |
 | Format | PE32+ x86-64, subsystem **2** (Windows GUI), `VERSIONINFO` 0.2.2 (BloodTerm), icon group 1 from `assets/icon.ico` |
 | Produced by | `scripts\build.ps1 -Release` (`blood build bloodterm.main --release --opt z --lto full`, then PE subsystem patch 3 -> 2) |
 | Build time | ~74 s warm, ~107 s cold |
 | Dependencies | 6 direct `.Blood` deps (`ui`, `ui.app`, `color`, `motion`, `vt`, `bsqlite`); `package.lock` resolves 13 verified deps |
 | Headless scene capture | `--scene NAME --headless-render <png> --frames 4` -> exit 0, 2560x1600 RGBA PNG (silent by default) |
 | Scene verification | `python scripts\verify_scenes.py --frames 4` -> 33/33 captured OK, 33/33 compare OK, pooled >tol8 99.9818% (134,060,385 / 134,084,784), pooled >tol48 43.6130% (expected colour diffs) |
-| Tests | **209/209** (`blood test --offline`, `BLOOD_NO_VERDICT_CACHE=1`, with the synthetic dev server running): 44 test files |
+| Tests | **212/212** (`blood test --offline`, `BLOOD_NO_VERDICT_CACHE=1`, with the synthetic dev server running): 45 test files |
 
 Older figures (the earlier two-app builds, P0.5 sizes, dev-build sizes, `--legacy`, the removed
 `--snap`/`--headless-still` capture flags) are historical; the README's historical notes keep them
@@ -96,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Release
 Runs `blood build bloodterm.main -o target\bloodterm.exe --release --opt z --lto full`, then
 rewrites `OptionalHeader.Subsystem` from 3 (console, what Blood emits) to 2 (Windows GUI) in place
 and prints `patched PE subsystem -> Windows GUI (2): ...`. Double-clicking the result opens only the
-BloodTerm window. Measured: **7,330,304 B** (~6.99 MiB), ~74 s warm build / ~107 s cold build.
+BloodTerm window. Measured: **7,332,864 B** (~6.99 MiB), ~74 s warm build / ~107 s cold build.
 Rebuilds are not byte-reproducible (hashes differ), but the size matches.
 
 ### 2. Custom output, entry, opt/LTO
@@ -183,7 +183,7 @@ app. Prefer the script. If you must patch by hand, flip the `u16` at `pe + 24 + 
 & $env:BLOOD_BIN check --offline          # clean
 & $env:BLOOD_BIN build -h                 # compiler help / flags
 
-# Full test suite (209/209) needs the synthetic dev server running in the same shell command
+# Full test suite (212/212) needs the synthetic dev server running in the same shell command
 & .\scripts\dev-server.ps1 -Port 2222 | Out-Null
 $env:BLOOD_NO_VERDICT_CACHE = '1'         # uncached verdicts (`blood test -h`)
 & $env:BLOOD_BIN test --offline
@@ -197,15 +197,17 @@ powershell -ExecutionPolicy Bypass -File scripts\blood.ps1 test --offline
   `& $env:BLOOD_BIN @args` and returns its exit code. Drop `--offline` on the first run after a
   dependency change so the registry can be reached; `package.lock` pins every `.Blood` dep (13
   verified deps, cache at `%LOCALAPPDATA%\blood\cache\v1\pkgs`).
-- **Tests:** 44 test files, **209 tests**. Sibling `*_tests.blood` files cover state/scene
+- **Tests:** 45 test files, **212 tests**. Sibling `*_tests.blood` files cover state/scene
   invariants, commands/edits, shortcuts, polish, overlays, SFTP, shell layout
   (`src/app/actions/layout_tests.blood`, 13 tests: clamp formulas, geometry, drag state machine,
-  render/handle nodes, Split menu), live settings/workspace/SSH/SFTP/forward/updater/export, vault,
-  crypto and the updater core (version, text, meta, verify, state, stage — 41 tests in
-  `src/updater/`); `src/ssh/tests.blood`, `src/ssh/sftp_tests.blood` and
-  `src/ssh/tunnel_tests.blood` add the SSH/SFTP/tunnel module tests. Use
-  `BLOOD_NO_VERDICT_CACHE=1` to bypass cached verdicts.
-- **Synthetic dev server (required for 209/209):** start it in the same shell command:
+  render/handle nodes, Split menu), the hover pointer cursor
+  (`src/app/actions/cursor_tests.blood`, 3 tests: `cursor:*` mapping + state-only fast path,
+  I-beam over enabled fields/text areas, EW/NS over sidebar/dock/split handles), live
+  settings/workspace/SSH/SFTP/forward/updater/export, vault, crypto and the updater core (version,
+  text, meta, verify, state, stage — 41 tests in `src/updater/`); `src/ssh/tests.blood`,
+  `src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` add the SSH/SFTP/tunnel module tests.
+  Use `BLOOD_NO_VERDICT_CACHE=1` to bypass cached verdicts.
+- **Synthetic dev server (required for 212/212):** start it in the same shell command:
 
   ```powershell
   . .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline
@@ -555,13 +557,13 @@ powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version 0.
 
 ## Pros and cons per mode
 
-Current size and memory are from the 2026-12-29 measurements (7,330,304 B release; `--scene
+Current size and memory are from the 2026-12-29 measurements (7,332,864 B release; `--scene
 workspace` 6 s settle); build time is ~74 s warm / ~107 s cold. P0.5 measurements that were not
 repeated for the current target are marked historical.
 
 | Mode | Exe size | Build time | Runtime | Memory | Debuggability | AV / UPX risk | Use for |
 |---|---|---|---|---|---|---|---|
-| **Release native** (`-Release`) | **7,330,304 B** (~6.99 MiB) | ~74 s warm, ~107 s cold | Fast; headless capture exits 0 (see verify) | `--scene workspace`, 6 s: 91.6 MB WS / 102.6 MB private bytes / **64.1 MB private WS**; WARP opt-in: 73.7 / 88.4 / **42.0 MB** | Optimized, no debug checks | None (no packer); lowest false-positive risk | **Recommended**: the `target\bloodterm.exe` to ship and run daily |
+| **Release native** (`-Release`) | **7,332,864 B** (~6.99 MiB) | ~74 s warm, ~107 s cold | Fast; headless capture exits 0 (see verify) | `--scene workspace`, 6 s: 91.6 MB WS / 102.6 MB private bytes / **64.1 MB private WS**; WARP opt-in: 73.7 / 88.4 / **42.0 MB** | Optimized, no debug checks | None (no packer); lowest false-positive risk | **Recommended**: the `target\bloodterm.exe` to ship and run daily |
 | **Release + UPX** (`-Release -Upx`) | Not re-measured on the 7.3 MB target (P0.5 packing was historical) | Compile + `--best --lzma` pass | Same code after unpack; extra launch overhead observed on P0.5 | Not measured (image unpacked at load; runtime dominated by engine caches) | Harder: packed image, needs the unpacked twin to debug | Packed exe can trip AV heuristics (script comment); off by default, not kept | Only when the smaller download matters and AV/SmartScreen flags are acceptable |
 | **Dev** (`-Dev`) | Not re-measured on the current tree (P0.5 dev size was historical) | Not re-measured (P0.5 was faster) | Slower than release (P0.5 observed ~50% slower captures) | Not measured | **Best**: unoptimized `--dev` profile keeps debug checks/assertions | None, but a large debug binary | Development and bug hunting; never for distribution |
 | **Manual `blood build`** (no script) | Same as release with `--opt z --lto full` | Slightly shorter (no patch step) | Same as release with the same flags | Same as release | Same as release | None, but **console subsystem 3**: an extra console window opens and closing it kills the app | Compiler experiments and custom flags only; patch the subsystem or use the script for real targets |
@@ -583,13 +585,13 @@ $b = [IO.File]::ReadAllBytes('target\bloodterm.exe'); $pe = [BitConverter]::ToIn
 .\target\bloodterm.exe --list-scenes | Out-Host                         # 33 scene names
 .\target\bloodterm.exe --scene workspace --headless-render "$env:TEMP\opencode\check.png" --frames 4 | Out-Host
 # exit 0; check.png is a 2560x1600 RGBA PNG
-(Get-ChildItem src -Recurse -Filter *.blood).Count                      # 191
-(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 62928
+(Get-ChildItem src -Recurse -Filter *.blood).Count                      # 192
+(Get-ChildItem src -Recurse -Filter *.blood | ForEach-Object { (Get-Content $_ | Measure-Object -Line).Lines } | Measure-Object -Sum).Sum  # 63263
 ```
 
 ## Troubleshooting
 
-- **Tests fail or hang with dev-server errors (`209/209` expected):** the synthetic dev server
+- **Tests fail or hang with dev-server errors (`212/212` expected):** the synthetic dev server
   must be running when `blood test` runs. Start it in the same shell command:
   `. .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 | Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline`.
   If `dev_server.exe` is missing, build it from `C:\Users\edom_\RustProjects\rustyterm` with
@@ -643,7 +645,7 @@ $b = [IO.File]::ReadAllBytes('target\bloodterm.exe'); $pe = [BitConverter]::ToIn
 ## Historical figures (superseded)
 
 - Pre-`src/legacy` removal and P0.5 two-app builds, their exe sizes, build times, UPX results and
-  old test counts are superseded by the current 7,330,304 B single app and 209 tests.
+  old test counts are superseded by the current 7,332,864 B single app and 212 tests.
 - The old vendor-patched `ui` fork's memory numbers, the P0.5 masked `empty-hosts` snapshot
   baseline, and the pre-replica RustyTerm parity percentages belong to earlier code; see the
   README historical notes.

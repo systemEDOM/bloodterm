@@ -18,11 +18,12 @@ src/main.blood  win_prepare_env(); register_fonts(); run_rep(args)
 
 src/app/  (application, namespace bloodterm)
   args.blood     CLI flags, live/demo selection, rep_shell WindowSpec
-  window.blood   run_rep + rep_update (dispatch, live pumps, housekeeping, titlebar, persist)
+  window.blood   run_rep + rep_update (dispatch, cursor fast path rep_cursor_cmd + cursor apply
+                 via ui.Window.set_cursor, live pumps, housekeeping, titlebar, persist)
   state.blood    RepState, RepMsg, RepMode/RepOverlay/RepView, settings, forms, live runtime types
   actions/       auth, tabs, commands (rep_cmd / rep_edit / rep_cmd_shortcut, layout:* commands
                  and resize drag state machine), layout_tests (13 layout/geometry/render tests),
-                 shortcut tests
+                 cursor_tests (3 hover-cursor tests), shortcut tests
   demo/          data, scenes (33), terminal_model
   live/          live (vault boot/auth/lock), ssh, sftp, forward, updater, settings, workspace
   overlays/      host_editor, keychain, known_hosts, host_key, snippets, forwarding,
@@ -40,10 +41,12 @@ src/ui/  (presentation, namespace bloodterm; theme.blood = bloodterm.theme)
   gfx.blood       sRGB flattening, styles, spacers, text measure/wrap
   icons.blood     44 CppTerm icons + brand mark (SVG path interpreter)
   toasts.blood    bottom-right toast stack
-  widgets/        buttons, chips, dialog, fields, form, kbd, labels, note, progress,
-                  segmented, switches, textarea, toast
+  widgets/        buttons, chips, dialog, fields (RepMsg-typed, hover cursor:text on enabled
+                  fields), form, kbd, labels, note, progress, segmented, switches, textarea
+                  (hover cursor:text), toast
   shell/          view (global shortcuts, rep_shell_view handles), layout (limits/formulas,
-                  RepLayoutGeom, handles + drag badges), sidebar, tab_strip, content (4-side
+                  RepLayoutGeom, handles + drag badges + EW/NS resize hover cursors), sidebar,
+                  tab_strip, content (4-side
                   rep_content, terminal area, split panes), launcher, host_list, status_bar,
                   helpers, update_strip, update_confirm
   auth/           screens, blocks, brand, helpers
@@ -67,8 +70,8 @@ libraries + platform (no UI imports)
 
 | Folder | `.blood` files | Lines | Role |
 |---|---:|---:|---|
-| `src/app/` | 57 | 26,102 | state, commands (incl. `layout:*` + drag state machine), demo/live/overlay/SFTP/live SSH/SFTP/forward/updater logic, `layout_tests` |
-| `src/ui/` | 74 | 21,471 | widgets, shell (incl. `layout.blood`), auth, SFTP, terminal (demo + live), overlays, theme, motion |
+| `src/app/` | 58 | 26,393 | state, commands (incl. `layout:*` + drag state machine, `rep_cursor_cmd`), demo/live/overlay/SFTP/live SSH/SFTP/forward/updater logic, `layout_tests`, `cursor_tests` |
+| `src/ui/` | 74 | 21,515 | widgets (fields/textarea hover cursors), shell (incl. `layout.blood` + resize hover cursors), auth, SFTP, terminal (demo + live), overlays, theme, motion |
 | `src/updater/` | 15 | 5,078 | self-updater core (version, text, meta, verify, transport, state, stage, errors) + 6 test files |
 | `src/vault/` | 22 | 4,839 | encrypted vault, keychain, keygen, export |
 | `src/ssh/` | 12 | 3,554 | SSH-2/SFTP client, `direct-tcpip` tunnel, module tests |
@@ -76,7 +79,7 @@ libraries + platform (no UI imports)
 | `src/model/` | 4 | 512 | domain types/validation |
 | `src/platform/` | 2 | 785 | pure-Blood Win32 FFI + clipboard helpers |
 | `src/main.blood` | 1 | 35 | entry, fonts, `run_rep` |
-| **Total** | **191** | **62,928** | line counts include tests |
+| **Total** | **192** | **63,263** | line counts include tests |
 
 Namespaces:
 
@@ -88,8 +91,9 @@ Namespaces:
   and auth, ssh for live SSH/SFTP/tunnels, updater for the release contract and staged updates.
 
 Tests are sibling `*_tests.blood` files inside the owning folder plus `src/ssh/tests.blood`,
-`src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` — **44 test files, 209 tests**
-(41 of them in `src/updater/`; 13 layout tests in `src/app/actions/layout_tests.blood`).
+`src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` — **45 test files, 212 tests**
+(41 of them in `src/updater/`; 13 layout tests in `src/app/actions/layout_tests.blood`; 3 cursor
+tests in `src/app/actions/cursor_tests.blood`).
 
 ## How the app renders and updates
 
@@ -115,7 +119,10 @@ fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) // src/
    - `.WinSize(w, h)`, `.Quit` — runtime messages handled in `src/app/window.blood`.
 2. **The app layer owns all mutation and I/O.** `rep_update` (`src/app/window.blood`) runs:
    titlebar apply on first frame, live wall-clock update (`s.now_ms = rep_now_ms()` for live runs),
-   then the message dispatch; after `.Cmd` / `.Tick` / `.WinSize` on live non-snap runs it calls
+   then the message dispatch; inside the `.Cmd(id)` arm `rep_cursor_cmd(mut s, id)` runs first and
+   returns immediately when it handles a `cursor:*` id (state-only fast path: no `rep_cmd`, live
+   pumps, timers or persistence). After `.Cmd` / `.Tick` / `.WinSize` on live non-snap runs it
+   calls
    the non-blocking pumps in order — `rep_live_prepare`, `rep_live_reap`, `rep_live_sync_sizes`,
    `rep_live_sftp_pump(s, do_io)`, `rep_live_forward_pump(s, do_io)` — then arms the tick timers
    (`rep_live_arm_tick`, `rep_live_sftp_arm_tick`, `rep_live_forward_arm_tick`) and the
@@ -139,7 +146,8 @@ fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) // src/
    `layout:terminal`, `layout:split`, `layout:sftp`, `layout:dock:<right|left|bottom|top|0..3>`,
    `layout:reset:<sidebar|dock|split>`, `layout:drag-start:<kind>:<x>:<y>`,
    `layout:drag-move:<x>:<y>`, `layout:drag-end`, `layout:drag-cancel`, `split:terminal`,
-   `split:stack`, ...) are shared between `src/ui/` and `src/app/`. `*_tests.blood` command tests
+   `split:stack`, `cursor:text`, `cursor:ew`, `cursor:ns`, `cursor:pointer`, `cursor:default`,
+   ...) are shared between `src/ui/` and `src/app/`. `*_tests.blood` command tests
    call `rep_cmd`/`rep_edit` on those ids, so a renamed id breaks a test instead of silently doing
    nothing. Unhandled ids are ignored (e.g. the removed `settings-theme:*` / `toggle-theme`).
 5. **Overlay draw order** is fixed in `src/ui/root.blood`: auth screen or shell (sidebar, tab strip,
@@ -199,9 +207,14 @@ Added to `RepState`:
   `REP_DRAG_SPLIT = 3`), `layout_drag_start_x/y`, `layout_drag_base` (effective width/height/ratio
   at press), `layout_drag_stored` (raw stored value at press, for Esc restore), `layout_drag_px/py`
   (current pointer, drives the badge).
+- Hover cursor (post-v0.2.2 on `main`): `cursor_kind: u8 = 0u8` — runtime-only, not persisted —
+  with `REP_CURSOR_DEFAULT = 0`, `REP_CURSOR_POINTER = 1`, `REP_CURSOR_TEXT = 2`,
+  `REP_CURSOR_EW = 3`, `REP_CURSOR_NS = 4`, matching the `ui.PointerCursor.raw()` wire
+  discriminants (`Default` / `Pointer` / `Text` / `ResizeEW` / `ResizeNS`).
 
 The defaults reproduce the original geometry. All fields reset on live boot
-(`rep_live_boot_at`) and demo init (`rep_init_demo`).
+(`rep_live_boot_at`) and demo init (`rep_init_demo`), including `cursor_kind` ->
+`REP_CURSOR_DEFAULT`.
 
 ### Limits, clamps and formulas (`src/ui/shell/layout.blood`)
 
@@ -280,6 +293,51 @@ div_x, div_y, show_sftp_full, split: RepSplitGeom }`:
   `layout:drag-cancel` restores the stored raw value; `layout:reset:<sidebar|dock|split>` sets
   sidebar 292 / dock width+height 0 (auto) / split 0.5.
 
+### Pointer cursor (hover shapes, post-v0.2.2 on `main`)
+
+Hover pointer shapes are driven by app hover handlers (there is no declarative per-node cursor
+attribute in `ui`):
+
+- **Command + fast path.** `rep_cursor_cmd(mut s, id)` in `src/app/window.blood` maps
+  `cursor:text` -> `REP_CURSOR_TEXT`, `cursor:ew` -> `REP_CURSOR_EW`, `cursor:ns` ->
+  `REP_CURSOR_NS`, `cursor:pointer` -> `REP_CURSOR_POINTER`, `cursor:default` -> default (any
+  other `cursor:*` suffix also maps to default) into `s.cursor_kind` (state only). The `.Cmd(id)`
+  arm of `rep_update` calls it first and returns immediately when handled: no `rep_cmd`, no live
+  pumps, timers or persistence.
+- **Apply.** `run_rep` applies the shape after each `Runner.next` turn through the official API:
+  `Runner.with_window(ui.app.MAIN, { mut w => w.set_cursor(c) })`, where `c` is
+  `ui.PointerCursor.from_raw(s.cursor_kind.to_u32())`. `ui.Window.set_cursor` dedupes unchanged
+  shapes, so there is no FFI on most turns; `ui.PointerCursor` shapes are Default / Pointer /
+  Text / ResizeEW / ResizeNS, and the `REP_CURSOR_*` constants mirror `ui.PointerCursor.raw()`.
+- **Where hover is emitted** (`src/ui/`):
+  - `widgets/fields.blood`: `rep_field` and `rep_field_enter` are now `RepMsg`-typed (were generic
+    `<M>`); when `spec.enabled`, they attach `rep_field_cursor` — `on_input_masked(Move|Leave)` on
+    the just-closed `rf-<key>` container — sending `.Move` -> `.Cmd("cursor:text")` and `.Leave`
+    -> `.Cmd("cursor:default")`. Disabled fields attach nothing. A generic
+    `rep_field_enter_gen<M>` remains for the headless Enter-to-submit test
+    (`src/app/actions/shortcut_tests.blood`).
+  - `widgets/textarea.blood`: `rep_text_area` is `RepMsg`-typed; its existing `on_input` handler
+    gained `.Move` -> `cursor:text` and `.Leave` -> `cursor:default` arms (enabled text areas
+    only).
+  - `shell/layout.blood`: `rep_resize_handle`'s existing `on_input` handler (double-click reset
+    via `layout:reset:<kind>`, single press `.Pass`, drag through `on_drag`) gained `.Move` ->
+    `cursor:ew` for vertical dividers (sidebar edge, Left/Right dock, side-by-side split) or
+    `cursor:ns` for horizontal dividers (Top/Bottom dock, stacked split), and `.Leave` ->
+    `cursor:default`. While a drag is active the resize shape persists even if the pointer leaves
+    the handle; releasing outside resets to the arrow.
+- **Resulting shapes:** I-beam over enabled single-line fields and text areas; ResizeEW over the
+  sidebar edge, Left/Right Files dock divider and side-by-side split divider; ResizeNS over the
+  Top/Bottom dock divider and stacked split divider; the default arrow elsewhere (including
+  disabled fields). No hand/pointer cursor over buttons or clickable rows is wired
+  (`cursor:pointer` exists in the command map, but buttons/rows do not emit hover cursors).
+- **Verification:** `src/app/actions/cursor_tests.blood` (3 tests: command mapping + state-only
+  fast path via `rep_update`; a headless `ui.Scene` mini view with an enabled field, disabled
+  field and textarea; a real `draw_rep_main` scene with sidebar edge + pill child + drag, Right
+  dock EW, Bottom/Top dock NS, split EW -> stacked NS, leave resets). Manual (not automated):
+  `GetCursorInfo` on the live exe gave IBEAM over the Label/Hostname/Port fields of
+  `--scene host-editor` (ARROW on helper text) and SIZEWE over the sidebar edge x = 284..291 of
+  `--scene workspace` (ARROW at x >= 292 / the terminal).
+
 ### Commands, Split menu and SFTP headers
 
 - `rep_cmd_layout` handles `layout:terminal` (view `.Terminal`, `files_dock = false`),
@@ -316,17 +374,20 @@ div_x, div_y, show_sftp_full, split: RepSplitGeom }`:
   nothing, shorter panes drop the file list first (header/breadcrumbs only).
 - **Live PTY grid:** `rep_live_grid_dims` derives pane dimensions from the same layout so the
   remote PTY resize tracks sidebar resizes, dock side/width/height and split ratio/orientation.
-- **Known limits:** the resize cursor (EW/NS) is not wired (`ui` window `set_cursor` is
-  unreachable from draw/update callbacks); no gradient surface in `ui`, so the resting handle seam
-  is a stepped 3-piece accent line and hover only brightens (full-height line only while
-  dragging); Top/Bottom docks at the 276 px auto height leave ~78 px per SFTP pane (header +
-  breadcrumbs only until enlarged); double-click reset uses the engine's 400 ms / 4 pt window; no
-  single "reset whole layout" command (double-click each handle).
+- **Known limits:** no hand/pointer cursor over buttons or clickable rows (hover cursors are wired
+  for the I-beam over enabled text inputs/text areas and EW/NS resize arrows over the layout
+  handles; see "Pointer cursor" above); no gradient surface in `ui`, so the resting handle seam is
+  a stepped 3-piece accent line and hover only brightens (full-height line only while dragging);
+  Top/Bottom docks at the 276 px auto height leave ~78 px per SFTP pane (header + breadcrumbs only
+  until enlarged); double-click reset uses the engine's 400 ms / 4 pt window; no single "reset
+  whole layout" command (double-click each handle).
 - Tests: `src/app/actions/layout_tests.blood` (13 tests: clamp formulas, vertical bounds,
   eligibility, badge text, geometry for the default + all four sides, split geometry, explicit
   layouts and resets, drag state machine, boot/demo reset, render checks for handles, dock sides,
   split rects, pointer drag/cancel/double-click, Split menu rows/dock rail/1280×800 fit, SFTP
-  header layout buttons).
+  header layout buttons) and `src/app/actions/cursor_tests.blood` (3 tests: cursor command
+  mapping + fast path, I-beam over enabled fields/text areas, EW/NS over sidebar/dock/split
+  handles, leaving resets).
 
 ## Live runtime modules (`src/app/live/`)
 
@@ -590,13 +651,15 @@ the exact import list in `package.blood` `ffi.symbols` (**35 entries**) and link
 ## Testing, fixtures and captures
 
 - **Unit/integration tests:** `. .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 |
-  Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline` → **209/209**
-  (44 test files). Tests read the synthetic dev server's banner at `%TEMP%\opencode\devserver.out`
+  Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline` → **212/212**
+  (45 test files). Tests read the synthetic dev server's banner at `%TEMP%\opencode\devserver.out`
   and no-op when it is absent; a stale banner with the port closed makes them fail (re-run
   `scripts\dev-server.ps1` or delete the banner). Coverage includes: replica state/scene invariants
   for all 33 scenes (`app_tests.blood`), command/edit handlers (`action_cmd_tests.blood`, shortcut
   and polish tests, overlay `*_tests.blood`, `sftp/*_tests.blood`), shell layout/geometry/drag/
-  render/Split-menu tests (`actions/layout_tests.blood`, 13 tests), live settings/workspace
+  render/Split-menu tests (`actions/layout_tests.blood`, 13 tests), hover pointer cursor tests
+  (`actions/cursor_tests.blood`, 3 tests: command map + fast path, I-beam over enabled
+  fields/text areas, EW/NS over sidebar/dock/split handles), live settings/workspace
   encode/parse/boot/round-trip, live SSH/SFTP/forward/export/updater runtime tests
   (`live/rlive_*_tests.blood`, including the updater `op_ready` regression), vault
   store/keychain/keygen/export, crypto seal, SSH/SFTP/tunnel against the dev server, and the
@@ -634,9 +697,10 @@ keygen, live SSH tabs with the `vt` terminal surface, live SFTP browsing/transfe
 host/group/key/known-host/snippet/forward CRUD, `.bloodterm` export with native Save dialog, local
 `-L` forwarding with auto-start rules, global shortcuts/Esc/Enter handling, overlay exit ghosts,
 toast TTL sweep, SFTP drag ghost, the shell layout (resizable sidebar / Files dock / terminal
-split, four dock sides, stacked split, Split menu, SFTP header layout buttons), the signed updater
-(Settings card, 32 px strip, restart confirm, startup apply/rollback, `op_ready` latch), and the
-GitHub Actions Release workflow (publish on tag push).
+split, four dock sides, stacked split, Split menu, SFTP header layout buttons), the hover pointer
+cursor (post-v0.2.2 on `main`: I-beam over enabled fields/text areas, ResizeEW/ResizeNS over the
+layout dividers), the signed updater (Settings card, 32 px strip, restart confirm, startup
+apply/rollback, `op_ready` latch), and the GitHub Actions Release workflow (publish on tag push).
 
 Remaining, specific gaps:
 
@@ -648,12 +712,14 @@ Remaining, specific gaps:
   closes both directions.
 - **SFTP:** folder transfer unsupported; ephemeral quick-connect tabs require an open host session;
   one transfer per tick.
-- **Shell layout:** the resize cursor (EW/NS) is not wired (`ui` window `set_cursor` is unreachable
-  from draw/update callbacks); no gradient surface in `ui`, so the resting handle seam is a stepped
-  3-piece accent line and hover only brightens (full-height accent line only while dragging);
-  Top/Bottom docks at the auto 276 px height leave ~78 px per SFTP pane (header + breadcrumbs only
-  until enlarged); double-click reset uses the engine's 400 ms / 4 pt window; no single "reset
-  whole layout" command (double-click each handle: sidebar 292, dock auto, split 0.5).
+- **Shell layout:** no hand/pointer cursor over buttons or clickable rows (hover cursors are wired
+  only for the I-beam over enabled text inputs/text areas and EW/NS resize arrows over the layout
+  handles; `ui` has no declarative per-node cursor attribute, so app hover handlers drive them);
+  no gradient surface in `ui`, so the resting handle seam is a stepped 3-piece accent line and
+  hover only brightens (full-height accent line only while dragging); Top/Bottom docks at the
+  auto 276 px height leave ~78 px per SFTP pane (header + breadcrumbs only until enlarged);
+  double-click reset uses the engine's 400 ms / 4 pt window; no single "reset whole layout"
+  command (double-click each handle: sidebar 292, dock auto, split 0.5).
 - **Auth / CRUD / export:** SSH agent auth, key import, passphrase-protected generated keys,
   snippet run/paste in live, saved hosts from quick connect, and live export import are not
   available and show their documented messages. Key delete works (`vault.delete_key`).
