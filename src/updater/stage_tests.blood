@@ -1,0 +1,785 @@
+/// Staging, apply, rollback, pending-health and restart-flow tests. File operations only in
+/// temporary directories; relaunch and rename hooks are injected so no process is spawned.
+namespace bloodterm.updater
+
+priv fn sg_exe(dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir.clone(), "BloodTerm.exe")
+}
+
+priv fn sg_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn sg_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path.clone(), sg_vec(bytes))?
+}
+
+priv fn sg_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path.clone())?
+}
+
+priv fn sg_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) ?? false
+}
+
+priv fn sg_old_bytes() -> Vec<u8> {
+    let v: Vec<u8> = b"old-0.2.1-exe"
+    v
+}
+
+priv fn sg_new_bytes() -> Vec<u8> {
+    let v: Vec<u8> = b"new-0.2.2-exe"
+    v
+}
+
+priv fn sg_state_with_pending(pending: str, launches: i64) -> UpdateState {
+    let st = default_state()
+    st.pending_version = Option.Some(pending.clone())
+    st.pending_launches = launches.clone()
+    st
+}
+
+priv fn sg_opt_str(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+test "updater stage: paths, writable probe and staging layout" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-layout")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        assert staging_path(exe.clone()) == "${exe}.new"
+        assert meta_path(exe.clone()) == "${exe}.new.meta"
+        assert old_path(exe.clone()) == "${exe}.old"
+        assert broken_path(exe.clone()) == "${exe}.broken"
+        assert partial_path(exe.clone()) == "${exe}.new.part"
+        assert meta_partial_path(exe.clone()) == "${exe}.new.meta.part"
+
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        sg_write(exe.clone(), old_bytes.view_of())?
+        let v22 = parse_version("0.2.2")?
+
+        ensure_writable(exe.clone())?
+        assert !sg_exists(partial_path(exe.clone()))
+        assert is_regular_file(exe.clone())
+        assert !is_regular_file("${exe}.missing")
+        let empty_kind = try {
+            ensure_writable("".clone())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert empty_kind == "io"
+        let trailing_kind = try {
+            ensure_writable("${dir}\\")?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert trailing_kind == "io"
+
+        // Invalid expected hex -> InvalidChecksumFormat, nothing staged.
+        let bad_hex = try {
+            stage_update(exe.clone(), v22.clone(), "nothex".clone(), new_bytes.view_of())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert bad_hex == "invalid_checksum_format"
+        assert !sg_exists(staging_path(exe.clone()))
+
+        // Wrong digest -> ChecksumMismatch, nothing staged.
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let wrong_sha = try {
+            stage_update(exe.clone(), v22.clone(), zeros.clone(), new_bytes.view_of())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert wrong_sha == "checksum_mismatch"
+        assert !sg_exists(staging_path(exe.clone()))
+        assert !sg_exists(meta_path(exe.clone()))
+
+        // Successful staging writes both files through `.part` + rename.
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        assert is_regular_file(staging_path(exe.clone()))
+        assert is_regular_file(meta_path(exe.clone()))
+        assert !sg_exists(partial_path(exe.clone()))
+        assert !sg_exists(meta_partial_path(exe.clone()))
+        assert sg_read(staging_path(exe.clone()))? == new_bytes
+        assert std.sys.Fs.read_text(meta_path(exe.clone()))? == "{\"sha256\":\"${new_sha}\",\"version\":\"0.2.2\"}"
+        let meta = read_staged_meta(exe.clone())
+        match meta {
+            .Some(m) => {
+                assert m.version.to_string() == "0.2.2"
+                assert m.sha256 == new_sha
+            }
+            .None => assert false
+        }
+        let on_disk = staged_version_on_disk(exe.clone())
+        match on_disk {
+            .Some(v) => assert v == "0.2.2"
+            .None => assert false
+        }
+
+        // Uppercase expected hex is accepted and normalized to lowercase in the metadata.
+        let abc: Vec<u8> = b"abc"
+        let abc_upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        stage_update(exe.clone(), v22.clone(), abc_upper.clone(), abc.view_of())?
+        assert std.sys.Fs.read_text(meta_path(exe.clone()))? == "{\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"version\":\"0.2.2\"}"
+
+        // Re-staging replaces the previous staged files.
+        stage_update(exe.clone(), v22, new_sha.clone(), new_bytes.view_of())?
+        assert sg_read(staging_path(exe.clone()))? == new_bytes
+    }
+}
+
+test "updater stage: tampered or incomplete staging is rejected and removed" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-reject")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        // 1. Tampered payload byte -> Rejected, staged files removed, exe untouched.
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        let tampered = sg_read(staging_path(exe.clone()))?
+        tampered[0u64] = tampered[0u64] ^ 0x01u8
+        sg_write(staging_path(exe.clone()), tampered.view_of())?
+        let rej = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert rej.kind is .Rejected
+        assert rej.reason == "staged update checksum mismatch"
+        assert rej.version == ""
+        assert !sg_exists(staging_path(exe.clone()))
+        assert !sg_exists(meta_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+        assert !sg_exists(old_path(exe.clone()))
+
+        // 2. Missing metadata -> Rejected "missing or corrupt staged metadata".
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        remove_quiet(meta_path(exe.clone()))
+        let rej2 = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert rej2.kind is .Rejected
+        assert rej2.reason == "missing or corrupt staged metadata"
+        assert !sg_exists(staging_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+
+        // 3. Corrupt metadata JSON / bad sha in metadata -> same rejection.
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        sg_write(meta_path(exe.clone()), b"not json")?
+        let rej3 = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert rej3.kind is .Rejected
+        assert rej3.reason == "missing or corrupt staged metadata"
+        assert !sg_exists(staging_path(exe.clone()))
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        sg_write(meta_path(exe.clone()), b"{\"sha256\":\"zz\",\"version\":\"0.2.2\"}")?
+        let rej4 = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert rej4.kind is .Rejected
+        assert rej4.reason == "missing or corrupt staged metadata"
+        assert sg_read(exe.clone())? == old_bytes
+
+        // 4. Staged version not newer -> Rejected "staged version is not newer".
+        stage_update(exe.clone(), parse_version("0.2.1")?, new_sha.clone(), new_bytes.view_of())?
+        let older = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert older.kind is .Rejected
+        assert older.reason == "staged version is not newer"
+        assert !sg_exists(staging_path(exe.clone()))
+        assert !sg_exists(meta_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+        // Even a newer running version rejects an older staged version.
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        let older2 = apply_staged(exe.clone(), "0.3.0".clone())?
+        assert older2.kind is .Rejected
+        assert older2.reason == "staged version is not newer"
+        assert sg_read(exe.clone())? == old_bytes
+
+        // 5. No staged payload -> NoPending, with orphan `.meta`/`.part` cleaned up.
+        let orphan_meta = std.bytes.of_str("{\"sha256\":\"${new_sha}\",\"version\":\"0.2.2\"}")
+        sg_write(meta_path(exe.clone()), orphan_meta.view_of())?
+        sg_write(partial_path(exe.clone()), b"partial")?
+        sg_write(meta_partial_path(exe.clone()), b"mpartial")?
+        let np = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert np.kind is .NoPending
+        assert !sg_exists(meta_path(exe.clone()))
+        assert !sg_exists(partial_path(exe.clone()))
+        assert !sg_exists(meta_partial_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+
+        // 6. Invalid current version -> InvalidRelease (staging left untouched for a retry).
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        let bad_current = try {
+            let _ = apply_staged(exe.clone(), "garbage".clone())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert bad_current == "invalid_release"
+        assert is_regular_file(staging_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+        // Apply with a valid current version then succeeds.
+        let good = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert good.kind is .Applied
+        assert good.version == "0.2.2"
+
+        // 7. A directory at `<exe>.new` is not a regular file -> Rejected.
+        std.sys.Fs.make_dir_all(staging_path(exe.clone()))?
+        let not_file = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert not_file.kind is .Rejected
+        assert not_file.reason == "staged update is not a regular file"
+    }
+}
+
+test "updater stage: apply swaps executable, confirm_healthy and cleanup" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        record_staged(state_p.clone(), "0.2.2")?
+
+        let out = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert out.kind is .Applied
+        assert out.version == "0.2.2"
+        assert out.reason == ""
+        assert sg_read(exe.clone())? == new_bytes
+        assert sg_read(old_path(exe.clone()))? == old_bytes
+        assert !sg_exists(staging_path(exe.clone()))
+        assert !sg_exists(meta_path(exe.clone()))
+        assert is_regular_file(old_path(exe.clone()))
+
+        // record_applied + confirm_healthy with the matching version removes .old and clears pending/failed.
+        record_applied(state_p.clone(), "0.2.2")?
+        let st = load_state(state_p.clone())
+        assert sg_opt_str(st.applied_version.clone(), "0.2.2")
+        assert sg_opt_str(st.pending_version.clone(), "0.2.2")
+        assert st.staged_version.is_none()
+        assert st.failed_version.is_none()
+        assert st.pending_launches == 0i64
+        confirm_healthy(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert !sg_exists(old_path(exe.clone()))
+        let st2 = load_state(state_p.clone())
+        assert st2.pending_version.is_none()
+        assert st2.failed_version.is_none()
+        assert st2.pending_launches == 0i64
+        assert sg_opt_str(st2.applied_version.clone(), "0.2.2")
+
+        // Mismatched running version: .old and pending are kept; only stale files are cleaned.
+        sg_write(old_path(exe.clone()), old_bytes.view_of())?
+        sg_write(broken_path(exe.clone()), b"stale-broken")?
+        let st3 = sg_state_with_pending("0.2.2", 1i64)
+        save_state(state_p.clone(), st3)?
+        confirm_healthy(exe.clone(), "0.2.1".clone(), state_p.clone())
+        assert is_regular_file(old_path(exe.clone()))
+        assert !sg_exists(broken_path(exe.clone()))
+        let st4 = load_state(state_p.clone())
+        assert sg_opt_str(st4.pending_version.clone(), "0.2.2")
+        assert st4.pending_launches == 1i64
+
+        // confirm_healthy is a no-op when the executable path is not a regular file.
+        confirm_healthy("${dir}\\missing.exe".clone(), "0.2.2".clone(), state_p.clone())
+        let st5 = load_state(state_p.clone())
+        assert sg_opt_str(st5.pending_version.clone(), "0.2.2")
+    }
+}
+
+test "updater stage: apply_on_startup applies staged updates and cleans stale files" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-startup")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        let st0 = default_state()
+        record_checked(mut st0, 1234i64)
+        st0.staged_version = Option.Some("0.2.2".clone())
+        save_state(state_p.clone(), st0)?
+        // Stale partial and broken files are removed before applying.
+        sg_write(partial_path(exe.clone()), b"stale-part")?
+        sg_write(broken_path(exe.clone()), b"stale-broken")?
+
+        let out = apply_on_startup(exe.clone(), "0.2.1".clone(), state_p.clone())
+        assert out.kind is .Applied
+        assert out.version == "0.2.2"
+        assert out.reason == ""
+        assert sg_read(exe.clone())? == new_bytes
+        assert sg_read(old_path(exe.clone()))? == old_bytes
+        assert !sg_exists(partial_path(exe.clone()))
+        assert !sg_exists(broken_path(exe.clone()))
+        let st = load_state(state_p.clone())
+        assert st.staged_version.is_none()
+        assert st.failed_version.is_none()
+        assert sg_opt_str(st.applied_version.clone(), "0.2.2")
+        assert sg_opt_str(st.pending_version.clone(), "0.2.2")
+        assert st.pending_launches == 0i64
+        assert st.last_checked_unix == Option.Some(1234i64)
+
+        // Startup with nothing staged: NoPending.
+        let none = apply_on_startup(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert none.kind is .NoPending
+    }
+}
+
+test "updater stage: startup rejection clears staged/failed markers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-startup-rej")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), parse_version("0.2.1")?, new_sha.clone(), new_bytes.view_of())?
+        let st0 = default_state()
+        st0.staged_version = Option.Some("0.2.1".clone())
+        st0.failed_version = Option.Some("0.2.0".clone())
+        save_state(state_p.clone(), st0)?
+
+        let out = apply_on_startup(exe.clone(), "0.2.1".clone(), state_p.clone())
+        assert out.kind is .Rejected
+        assert out.reason == "staged version is not newer"
+        assert sg_read(exe.clone())? == old_bytes
+        let st = load_state(state_p.clone())
+        assert st.staged_version.is_none()
+        assert st.failed_version.is_none()
+    }
+}
+
+test "updater stage: pending health counts launches and rolls back on the third start" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-pending")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        sg_write(exe.clone(), new_bytes.view_of())?
+        sg_write(old_path(exe.clone()), old_bytes.view_of())?
+        save_state(state_p.clone(), sg_state_with_pending("0.2.2", 0i64))?
+
+        // First and second further starts increment pending_launches.
+        let r0 = apply_on_startup(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert r0.kind is .NoPending
+        assert load_state(state_p.clone()).pending_launches == 1i64
+        let r1 = apply_on_startup(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert r1.kind is .NoPending
+        assert load_state(state_p.clone()).pending_launches == 2i64
+
+        // Third start without a healthy confirm: rolled back to the previous executable.
+        let rb = apply_on_startup(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert rb.kind is .RolledBack
+        assert rb.version == "0.2.2"
+        assert sg_read(exe.clone())? == old_bytes
+        assert !sg_exists(old_path(exe.clone()))
+        assert !sg_exists(broken_path(exe.clone()))
+        let st_after = load_state(state_p.clone())
+        assert sg_opt_str(st_after.failed_version.clone(), "0.2.2")
+        assert st_after.pending_version.is_none()
+        assert st_after.applied_version.is_none()
+        assert st_after.staged_version.is_none()
+        assert st_after.pending_launches == 0i64
+
+        // Failed-version loop guard: a staged copy of the failed version is kept but automatic
+        // startup apply refuses it.
+        stage_update(exe.clone(), parse_version("0.2.2")?, sha256_hex(new_bytes.view_of()), new_bytes.view_of())?
+        let guarded = apply_on_startup(exe.clone(), "0.2.1".clone(), state_p.clone())
+        assert guarded.kind is .Rejected
+        assert guarded.reason == "a previous attempt failed; choose Restart now to retry"
+        assert is_regular_file(staging_path(exe.clone()))
+        assert is_regular_file(meta_path(exe.clone()))
+        assert sg_read(exe.clone())? == old_bytes
+
+        // Explicit Restart now ignores failed_version and applies the staged update.
+        let explicit = apply_staged(exe.clone(), "0.2.1".clone())?
+        assert explicit.kind is .Applied
+        assert explicit.version == "0.2.2"
+        assert sg_read(exe.clone())? == new_bytes
+    }
+}
+
+test "updater stage: pending markers clear when running version or .old differs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-clear")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+
+        // Running version matches pending but `.old` is missing -> pending cleared.
+        sg_write(exe.clone(), new_bytes.view_of())?
+        save_state(state_p.clone(), sg_state_with_pending("0.2.2", 1i64))?
+        let out = apply_on_startup(exe.clone(), "0.2.2".clone(), state_p.clone())
+        assert out.kind is .NoPending
+        let st = load_state(state_p.clone())
+        assert st.pending_version.is_none()
+        assert st.pending_launches == 0i64
+        assert sg_read(exe.clone())? == new_bytes
+
+        // Running version differs from pending (interrupted update) -> pending cleared, `.old` kept.
+        sg_write(old_path(exe.clone()), old_bytes.view_of())?
+        save_state(state_p.clone(), sg_state_with_pending("0.2.2", 1i64))?
+        let out2 = apply_on_startup(exe.clone(), "0.2.1".clone(), state_p.clone())
+        assert out2.kind is .NoPending
+        let st2 = load_state(state_p.clone())
+        assert st2.pending_version.is_none()
+        assert st2.pending_launches == 0i64
+        assert is_regular_file(old_path(exe.clone()))
+        assert sg_read(exe.clone())? == new_bytes
+    }
+}
+
+test "updater stage: rename retries and rollback seams" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-seams")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        let exe_arg = exe.clone()
+        let staged_arg = staging_path(exe.clone())
+        let old_arg = old_path(exe.clone())
+
+        // Failing rename of `.new` -> exe: 4 attempts with 50/150/400 ms backoff, then the old
+        // executable is restored and the staged files stay for a retry.
+        let slept: Vec<i64> = []
+        let failed_res: Result<ApplyOutcome, UpdateError> = try {
+            Result.Ok(apply_staged_with(
+                exe_arg.clone(),
+                "0.2.1".clone(),
+                { from, to => if from == staged_arg.clone() && to == exe_arg.clone() {
+                    RenameOutcome.Failed
+                } else {
+                    default_rename(from, to)
+                } },
+                { ms => slept.push(ms.clone()) },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match failed_res {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.kind is .Io
+                assert e.message.contains("previous executable restored")
+            }
+        }
+        assert slept.len() == 3u64
+        assert slept[0u64] == 50i64 && slept[1u64] == 150i64 && slept[2u64] == 400i64
+        assert sg_read(exe.clone())? == old_bytes
+        assert is_regular_file(staging_path(exe.clone()))
+        assert is_regular_file(meta_path(exe.clone()))
+
+        // Retry succeeds on the second attempt for exe -> .old: one 50 ms sleep.
+        let slept2: Vec<i64> = []
+        let move_attempts = 0u64
+        let old_arg2 = old_arg.clone()
+        let retried_res: Result<ApplyOutcome, UpdateError> = try {
+            Result.Ok(apply_staged_with(
+                exe_arg.clone(),
+                "0.2.1".clone(),
+                { from, to =>
+                    if from == exe_arg.clone() && to == old_arg2.clone() {
+                        move_attempts += 1u64
+                        if move_attempts == 1u64 {
+                            RenameOutcome.Failed
+                        } else {
+                            default_rename(from, to)
+                        }
+                    } else {
+                        default_rename(from, to)
+                    }
+                },
+                { ms => slept2.push(ms.clone()) },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match retried_res {
+            .Ok(out) => {
+                assert out.kind is .Applied
+                assert out.version == "0.2.2"
+            }
+            .Err(_) => assert false
+        }
+        assert move_attempts == 2u64
+        assert slept2.len() == 1u64
+        assert slept2[0u64] == 50i64
+        assert sg_read(exe.clone())? == new_bytes
+        assert sg_read(old_path(exe.clone()))? == old_bytes
+    }
+}
+
+test "updater stage: restart_into_staged_with relaunch failure rolls back" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-restart-fail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        record_staged(state_p.clone(), "0.2.2")?
+        let no_args: Vec<str> = []
+        let out = restart_into_staged_with(exe.clone(), "0.2.1".clone(), state_p.clone(), no_args, { _e, _a => false })
+        assert out.kind is .RolledBack
+        assert out.version == "0.2.2"
+        assert out.message.contains("couldn't restart BloodTerm")
+        assert out.message.contains("rolled back")
+        assert sg_read(exe.clone())? == old_bytes
+        assert !sg_exists(old_path(exe.clone()))
+        assert !sg_exists(broken_path(exe.clone()))
+        let st = load_state(state_p.clone())
+        assert sg_opt_str(st.failed_version.clone(), "0.2.2")
+        assert st.pending_version.is_none()
+        assert st.applied_version.is_none()
+        assert st.staged_version.is_none()
+        assert st.pending_launches == 0i64
+    }
+}
+
+test "updater stage: restart_into_staged_with applies and relaunches with original args" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-restart-ok")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        sg_write(exe.clone(), old_bytes.view_of())?
+        stage_update(exe.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        record_staged(state_p.clone(), "0.2.2")?
+        let seen: Vec<str> = []
+        let args: Vec<str> = ["--flag".clone(), "value".clone()]
+        let exe_arg = exe.clone()
+        let out = restart_into_staged_with(
+            exe_arg.clone(),
+            "0.2.1".clone(),
+            state_p.clone(),
+            args,
+            { e2, a2 =>
+                seen.push(e2.clone())
+                seen.push(a2[0u64].clone())
+                seen.push(a2[1u64].clone())
+                true
+            },
+        )
+        assert out.kind is .Restarted
+        assert out.version == "0.2.2"
+        assert out.message == ""
+        assert seen.len() == 3u64
+        assert seen[0u64] == exe_arg
+        assert seen[1u64] == "--flag"
+        assert seen[2u64] == "value"
+        assert sg_read(exe.clone())? == new_bytes
+        assert sg_read(old_path(exe.clone()))? == old_bytes
+        let st = load_state(state_p.clone())
+        assert st.staged_version.is_none()
+        assert st.failed_version.is_none()
+        assert sg_opt_str(st.applied_version.clone(), "0.2.2")
+        assert sg_opt_str(st.pending_version.clone(), "0.2.2")
+        assert st.pending_launches == 0i64
+    }
+}
+
+test "updater stage: restart without a usable staged update records failure" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-stage-restart-rej")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let exe = sg_exe(dir.clone())
+        let state_p = state_path(dir.clone())
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        // No staged payload: NoPending with the "no staged update was found" message.
+        sg_write(exe.clone(), old_bytes.view_of())?
+        let st0 = default_state()
+        st0.staged_version = Option.Some("0.2.2".clone())
+        save_state(state_p.clone(), st0)?
+        let seen: Vec<str> = []
+        let no_args: Vec<str> = []
+        let out = restart_into_staged_with(exe.clone(), "0.2.1".clone(), state_p.clone(), no_args, { e2, _a =>
+            seen.push(e2.clone())
+            true
+        })
+        assert out.kind is .NoPending
+        assert out.version == ""
+        assert out.message == "The update couldn't be installed: no staged update was found"
+        assert seen.len() == 0u64
+        let st = load_state(state_p.clone())
+        assert sg_opt_str(st.failed_version.clone(), "0.2.2")
+        assert sg_read(exe.clone())? == old_bytes
+
+        // Tampered staged payload: Rejected with the checksum reason; exe unchanged.
+        let st1 = default_state()
+        st1.staged_version = Option.Some("0.2.2".clone())
+        save_state(state_p.clone(), st1)?
+        stage_update(exe.clone(), v22, new_sha, new_bytes.view_of())?
+        let tampered = sg_read(staging_path(exe.clone()))?
+        tampered[0u64] = tampered[0u64] ^ 0x01u8
+        sg_write(staging_path(exe.clone()), tampered.view_of())?
+        let no_args2: Vec<str> = []
+        let out2 = restart_into_staged_with(exe.clone(), "0.2.1".clone(), state_p.clone(), no_args2, { _e, _a => true })
+        assert out2.kind is .Rejected
+        assert out2.message == "The update couldn't be installed: staged update checksum mismatch"
+        assert sg_read(exe.clone())? == old_bytes
+        let st_after = load_state(state_p.clone())
+        assert sg_opt_str(st_after.failed_version.clone(), "0.2.2")
+    }
+}
+
+test "updater stage: apply_startup_and_restart_with relaunches or rolls back" {
+    provide { std.sys.Host } {
+        let old_bytes = sg_old_bytes()
+        let new_bytes = sg_new_bytes()
+        let new_sha = sha256_hex(new_bytes.view_of())
+        let v22 = parse_version("0.2.2")?
+
+        // 1. Staged newer version, relaunch succeeds: Applied + restarted.
+        let t1 = std.test.TempDir.with_prefix("bt-updater-stage-sr1")?
+        defer std.test.TempDir.close_quiet(move t1)
+        let dir1 = t1.path()
+        let exe1 = sg_exe(dir1.clone())
+        let state1 = state_path(dir1.clone())
+        sg_write(exe1.clone(), old_bytes.view_of())?
+        stage_update(exe1.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        record_staged(state1.clone(), "0.2.2")?
+        let seen1: Vec<str> = []
+        let exe1_arg = exe1.clone()
+        let args1: Vec<str> = ["--x".clone()]
+        let out1 = apply_startup_and_restart_with(exe1_arg.clone(), "0.2.1".clone(), state1.clone(), args1, { e2, _a =>
+            seen1.push(e2.clone())
+            true
+        })
+        assert out1.restarted
+        assert out1.apply_outcome.kind is .Applied
+        assert out1.apply_outcome.version == "0.2.2"
+        assert seen1.len() == 1u64
+        assert seen1[0u64] == exe1_arg
+        assert sg_read(exe1.clone())? == new_bytes
+        assert sg_read(old_path(exe1.clone()))? == old_bytes
+        let st1 = load_state(state1.clone())
+        assert sg_opt_str(st1.pending_version.clone(), "0.2.2")
+        assert st1.pending_launches == 0i64
+
+        // 2. Staged newer version, relaunch fails: installed, then rolled back; not restarted.
+        let t2 = std.test.TempDir.with_prefix("bt-updater-stage-sr2")?
+        defer std.test.TempDir.close_quiet(move t2)
+        let dir2 = t2.path()
+        let exe2 = sg_exe(dir2.clone())
+        let state2 = state_path(dir2.clone())
+        sg_write(exe2.clone(), old_bytes.view_of())?
+        stage_update(exe2.clone(), v22.clone(), new_sha.clone(), new_bytes.view_of())?
+        record_staged(state2.clone(), "0.2.2")?
+        let no_args: Vec<str> = []
+        let out2 = apply_startup_and_restart_with(exe2.clone(), "0.2.1".clone(), state2.clone(), no_args, { _e, _a => false })
+        assert !out2.restarted
+        assert out2.apply_outcome.kind is .Applied
+        assert out2.apply_outcome.version == "0.2.2"
+        assert sg_read(exe2.clone())? == old_bytes
+        assert !sg_exists(old_path(exe2.clone()))
+        assert !sg_exists(staging_path(exe2.clone()))
+        let st2 = load_state(state2.clone())
+        assert sg_opt_str(st2.failed_version.clone(), "0.2.2")
+        assert st2.pending_version.is_none()
+        assert st2.applied_version.is_none()
+        assert st2.staged_version.is_none()
+        assert st2.pending_launches == 0i64
+
+        // 3. Third unconfirmed start rolls back, then relaunches the restored executable.
+        let t3 = std.test.TempDir.with_prefix("bt-updater-stage-sr3")?
+        defer std.test.TempDir.close_quiet(move t3)
+        let dir3 = t3.path()
+        let exe3 = sg_exe(dir3.clone())
+        let state3 = state_path(dir3.clone())
+        sg_write(exe3.clone(), new_bytes.view_of())?
+        sg_write(old_path(exe3.clone()), old_bytes.view_of())?
+        save_state(state3.clone(), sg_state_with_pending("0.2.2", 2i64))?
+        let seen3: Vec<str> = []
+        let exe3_arg = exe3.clone()
+        let no_args3: Vec<str> = []
+        let out3 = apply_startup_and_restart_with(exe3_arg.clone(), "0.2.2".clone(), state3.clone(), no_args3, { e2, _a =>
+            seen3.push(e2.clone())
+            true
+        })
+        assert out3.restarted
+        assert out3.apply_outcome.kind is .RolledBack
+        assert out3.apply_outcome.version == "0.2.2"
+        assert seen3.len() == 1u64
+        assert seen3[0u64] == exe3_arg
+        assert sg_read(exe3.clone())? == old_bytes
+        let st3 = load_state(state3.clone())
+        assert sg_opt_str(st3.failed_version.clone(), "0.2.2")
+        assert st3.pending_version.is_none()
+
+        // 4. Nothing staged and nothing pending: NoPending, no relaunch.
+        let t4 = std.test.TempDir.with_prefix("bt-updater-stage-sr4")?
+        defer std.test.TempDir.close_quiet(move t4)
+        let dir4 = t4.path()
+        let exe4 = sg_exe(dir4.clone())
+        let state4 = state_path(dir4.clone())
+        sg_write(exe4.clone(), old_bytes.view_of())?
+        let seen4: Vec<str> = []
+        let no_args4: Vec<str> = []
+        let out4 = apply_startup_and_restart_with(exe4.clone(), "0.2.1".clone(), state4.clone(), no_args4, { e2, _a =>
+            seen4.push(e2.clone())
+            true
+        })
+        assert !out4.restarted
+        assert out4.apply_outcome.kind is .NoPending
+        assert seen4.len() == 0u64
+        assert sg_read(exe4.clone())? == old_bytes
+    }
+}

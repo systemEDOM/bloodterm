@@ -1,0 +1,251 @@
+/// Replica Keychain overlay - generate / import form card (split from keychain.blood) plus
+/// the helpers it shares with the right column: keychain metrics, `RepKcFormLayout`,
+/// wrapped paragraph and public-key mono font, then form layout and card.
+namespace bloodterm
+
+const REP_KC_LEFT_W: f32 = 266.0
+const REP_KC_PUB_FONT_PX: f32 = 11.5
+const REP_KC_PUB_LINE_H: f32 = 17.5
+
+struct RepKcFormLayout {
+    w: f32,
+    inner_w: f32,
+    generating: bool,
+    hint: str,
+    help: str,
+    caption_h: f32,
+    seg_h: f32,
+    name_err_h: f32,
+    name_block_h: f32,
+    pass_hint_h: f32,
+    pass_block_h: f32,
+    help_h: f32,
+    h: f32,
+}
+
+/// Wrapped paragraph emitted line by line (theme line pitch, explicit alignment).
+fn rep_kc_para<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, color: ui.Color, align: ui.TextAlign, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, align, w)
+}
+
+/// `PUB_KEY_STYLE` (`keys.cpp:12`): JetBrains Mono Regular 11.5 / 17.5.
+fn rep_kc_pub_font() -> ui.Font {
+    theme.font(REP_KC_PUB_FONT_PX, theme.F_MONO, REP_KC_PUB_LINE_H)
+}
+
+// ---------------------------------------------------------------------------
+// Generate / Import form card (`layoutKeyForm` 113-139, `drawKeyForm` 141-200)
+// ---------------------------------------------------------------------------
+
+fn rep_kc_form_layout(mut v: ui.View<RepMsg>, s: RepState, w: f32) -> RepKcFormLayout {
+    let kc = s.keychain
+    let inner_w = w - 28.0
+    let generating = kc.form == 1u8
+    let hint = if generating {
+        "Optional. Leave blank for a key without a passphrase."
+    } else {
+        "Required only if the imported key is protected."
+    }
+    let help = if generating {
+        "The private half is sealed in the vault immediately. Only the public key and fingerprint are shown here."
+    } else {
+        "In the wired app this reads a key file from disk and seals it into the vault. The demo creates a synthetic key record and never touches your filesystem."
+    }
+    let caption_h = 17.0
+    let seg_h = if generating {
+        0.0
+    } else {
+        30.0
+    }
+    let name_err_h = if kc.name_error.is_empty() {
+        0.0
+    } else {
+        rep_wrap_h(mut v, kc.name_error.clone(), theme.small(), inner_w)
+    }
+    let name_block_h = 16.0 + 5.0 + 34.0
+        + (if name_err_h > 0.0 {
+            5.0 + name_err_h
+        } else {
+            0.0
+        })
+    let pass_hint_h = rep_wrap_h(mut v, hint, theme.small(), inner_w)
+    let pass_block_h = 16.0 + 5.0 + 34.0 + 5.0 + pass_hint_h
+    let help_h = rep_wrap_h(mut v, help, theme.small(), inner_w)
+    let total = 14.0 + caption_h
+        + (if seg_h > 0.0 {
+            11.0 + seg_h
+        } else {
+            0.0
+        })
+        + 11.0 + name_block_h + 11.0 + pass_block_h + 11.0 + help_h + 11.0 + 28.0 + 14.0
+    RepKcFormLayout {
+        w: w,
+        inner_w: inner_w,
+        generating: generating,
+        hint: hint,
+        help: help,
+        caption_h: caption_h,
+        seg_h: seg_h,
+        name_err_h: name_err_h,
+        name_block_h: name_block_h,
+        pass_hint_h: pass_hint_h,
+        pass_block_h: pass_block_h,
+        help_h: help_h,
+        h: total,
+    }
+}
+
+fn rep_kc_form_card(mut v: ui.View<RepMsg>, s: RepState, t: theme.Palette, w: f32, m: RepKcFormLayout) {
+    let kc = s.keychain
+    let name_err = !kc.name_error.is_empty()
+    let inner_w = m.inner_w
+    v.col("kc-form", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(m.h),
+        gap: 0.0,
+        pad: ui.Insets.all(14.0),
+        style: v.style(ui.Style {
+            bg: .Some(t.raised),
+            radius: theme.R_MD,
+            border_w: 1.0,
+            border: .Some(rep_flat(t.hairline, t.raised)),
+        }),
+    }) { mut v =>
+        rep_label_w(
+            mut v,
+            "cap",
+            if m.generating {
+                "Generate a new Ed25519 key"
+            } else {
+                "Import an existing key"
+            },
+            theme.small_medium(),
+            t.text_soft,
+            .Left,
+            inner_w,
+        )
+        rep_gap_h(mut v, "g1", 11.0)
+        if !m.generating {
+            let opts: Vec<str> = ["Ed25519", "RSA 4096"]
+            let sel = if kc.import_type == 1u8 {
+                1u64
+            } else {
+                0u64
+            }
+            rep_segmented(mut v, "key-import-type", 260.0, opts, sel, t)
+            rep_gap_h(mut v, "g2", 11.0)
+        }
+        // Key name
+        rep_label_w(
+            mut v,
+            "nl",
+            "Key name",
+            theme.label(),
+            if name_err {
+                t.danger_text
+            } else {
+                t.text_soft
+            },
+            .Left,
+            inner_w,
+        )
+        rep_gap_h(mut v, "g-nl", 5.0)
+        rep_field_enter(
+            mut v,
+            "keychain:name",
+            "Key name",
+            kc.name.clone(),
+            "e.g. release-signing",
+            RepFieldSpec {
+                w: inner_w,
+                h: 34.0,
+                invalid: name_err,
+            },
+            t,
+            { move next: str => .Edit("keychain:name", next) },
+            .Cmd("submit:keychain:name"),
+        )
+        if name_err {
+            rep_gap_h(mut v, "g-ne", 5.0)
+            rep_kc_para(mut v, "nerr", kc.name_error.clone(), theme.small(), t.danger_text, .Left, inner_w)
+        }
+        rep_gap_h(mut v, "g-nf", 11.0)
+        // Passphrase
+        rep_label_w(mut v, "pl", "Passphrase", theme.label(), t.text_soft, .Left, inner_w)
+        rep_gap_h(mut v, "g-pl", 5.0)
+        rep_field_enter(
+            mut v,
+            "keychain:passphrase",
+            "Passphrase",
+            kc.passphrase.clone(),
+            "Optional",
+            RepFieldSpec {
+                w: inner_w,
+                h: 34.0,
+                secure: true,
+                revealed: false,
+            },
+            t,
+            { move next: str => .Edit("keychain:passphrase", next) },
+            .Cmd("submit:keychain:passphrase"),
+        )
+        rep_gap_h(mut v, "g-ph", 5.0)
+        rep_kc_para(mut v, "phint", m.hint.clone(), theme.small(), t.muted, .Left, inner_w)
+        rep_gap_h(mut v, "g-pf", 11.0)
+        // Help paragraph
+        rep_kc_para(mut v, "help", m.help.clone(), theme.small(), t.muted, .Left, inner_w)
+        rep_gap_h(mut v, "g-hf", 11.0)
+        // Actions (right aligned)
+        let submit_label = if m.generating {
+            "Generate key"
+        } else {
+            "Import key"
+        }
+        let submit_w = rep_btn_w(mut v, submit_label, true, true)
+        let cancel_w = rep_btn_w(mut v, "Cancel", true, false)
+        v.row("acts", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(28.0),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            v.space()
+            rep_btn(
+                mut v,
+                "key-form:cancel",
+                "Cancel",
+                .Ghost,
+                t,
+                true,
+                true,
+                .None,
+                14.0,
+                .Center,
+                t.raised,
+                cancel_w,
+                .Some(.Cmd("key-form:cancel")),
+            )
+            rep_gap_w(mut v, "g", 8.0)
+            rep_btn(
+                mut v,
+                "keychain:submit-form",
+                submit_label,
+                .Primary,
+                t,
+                true,
+                true,
+                .Some(if m.generating {
+                    .Plus
+                } else {
+                    .Key
+                }),
+                14.0,
+                .Center,
+                t.raised,
+                submit_w,
+                .Some(.Cmd("keychain:submit-form")),
+            )
+        }
+    }
+}

@@ -1,0 +1,344 @@
+/// Phase 2 SFTP tests: pane navigation/selection, inline folder/rename, inline edit ids and
+/// swallowed unknown sftp commands (plus shared test helpers).
+namespace bloodterm
+
+fn rep_s_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rep_s_approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 {
+        -d
+    } else {
+        d
+    }
+    let ab = if b < 0.0 {
+        -b
+    } else {
+        b
+    }
+    ad <= 1e-6 + 1e-9 * ab
+}
+
+fn rep_s_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation & selection
+// ---------------------------------------------------------------------------
+test "rep sftp navigation and selection" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        assert s.view is .Sftp
+        assert s.files_dock == false
+        assert rep_sftp_local_key(s.sftp) == "/Users/you/Downloads"
+        assert rep_sftp_remote_key(s.sftp) == "/home/deploy"
+        assert rep_sftp_local_entries(s.sftp).len() == 5u64
+        assert rep_sftp_remote_entries(s.sftp).len() == 9u64
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        // Row click selects a file and aims its pane.
+        rep_s_cmd(mut s, "sftp:row-local:1")
+        assert s.sftp.active_side == REP_SIDE_LOCAL
+        assert s.sftp.local_sel == "hosts-inventory.csv"
+        assert s.sftp.remote_sel == "deploy.sh"
+        // Clicking the same file again keeps it selected (not a dir).
+        rep_s_cmd(mut s, "sftp:row-local:1")
+        assert s.sftp.local_sel == "hosts-inventory.csv"
+        assert s.sftp.local_path.len() == 3u64
+        // Aiming panes directly.
+        rep_s_cmd(mut s, "sftp:aim-remote")
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        rep_s_cmd(mut s, "sftp:aim-local")
+        assert s.sftp.active_side == REP_SIDE_LOCAL
+        // Breadcrumb: truncate to depth 1 ("/Users"), clear selection, close inline.
+        rep_s_cmd(mut s, "sftp:new-folder")
+        assert s.sftp.folder_open
+        rep_s_cmd(mut s, "sftp:crumb-local:1")
+        assert s.sftp.local_path.len() == 1u64
+        assert s.sftp.local_path[0u64] == "Users"
+        assert s.sftp.local_sel == ""
+        assert s.sftp.active_side == REP_SIDE_LOCAL
+        assert s.sftp.folder_open == false
+        assert rep_sftp_local_entries(s.sftp).len() == 1u64
+        assert rep_sftp_local_entries(s.sftp)[0u64].name == "you"
+        assert rep_sftp_local_entries(s.sftp)[0u64].kind == REP_FILE_DIR
+        // Click a dir once -> select; click again -> enter it (push segment, clear selection).
+        rep_s_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_sel == "you"
+        assert s.sftp.local_path.len() == 1u64
+        rep_s_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_path.len() == 2u64
+        assert s.sftp.local_path[1u64] == "you"
+        assert s.sftp.local_sel == ""
+        assert rep_sftp_local_entries(s.sftp).len() == 3u64
+        // Enter Downloads from /Users/you.
+        rep_s_cmd(mut s, "sftp:row-local:2")
+        assert s.sftp.local_sel == "Downloads"
+        rep_s_cmd(mut s, "sftp:row-local:2")
+        assert s.sftp.local_path.len() == 3u64
+        assert s.sftp.local_path[2u64] == "Downloads"
+        assert s.sftp.local_sel == ""
+        // Breadcrumb beyond the path length leaves the path unchanged but clears selection.
+        rep_s_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_sel == "prod-backup-2026-12-20.tar.gz"
+        rep_s_cmd(mut s, "sftp:crumb-local:9")
+        assert s.sftp.local_path.len() == 3u64
+        assert s.sftp.local_sel == ""
+        // Remote: enter logs, back via crumb, then root crumb.
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert s.sftp.remote_sel == "logs"
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.remote_path.len() == 3u64
+        assert s.sftp.remote_path[2u64] == "logs"
+        assert s.sftp.remote_sel == ""
+        assert rep_sftp_remote_entries(s.sftp).len() == 3u64
+        rep_s_cmd(mut s, "sftp:crumb-remote:2")
+        assert s.sftp.remote_path.len() == 2u64
+        assert s.sftp.remote_sel == ""
+        assert rep_sftp_remote_entries(s.sftp).len() == 9u64
+        rep_s_cmd(mut s, "sftp:crumb-remote:0")
+        assert s.sftp.remote_path.len() == 0u64
+        assert rep_sftp_remote_key(s.sftp) == "/"
+        let root = rep_sftp_remote_entries(s.sftp)
+        assert root.len() == 1u64
+        assert root[0u64].name == "home"
+        assert root[0u64].kind == REP_FILE_DIR
+        // Enter "home" so the path has one segment, then a too-deep crumb leaves it unchanged.
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.remote_sel == "home"
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.remote_path.len() == 1u64
+        assert s.sftp.remote_path[0u64] == "home"
+        rep_s_cmd(mut s, "sftp:crumb-remote:5")
+        assert s.sftp.remote_path.len() == 1u64
+        assert s.sftp.remote_sel == ""
+        // Out-of-range row: active side changes, selection and path stay.
+        rep_s_cmd(mut s, "sftp:row-remote:2")
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert s.sftp.remote_sel == ""
+        // Bad index suffix is ignored (swallowed, no change).
+        rep_s_cmd(mut s, "sftp:aim-local")
+        rep_s_cmd(mut s, "sftp:row-local:abc")
+        assert s.sftp.active_side == REP_SIDE_LOCAL
+        // Entering a dir closes an open inline bar.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:new-folder")
+        assert s.sftp.folder_open
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.folder_open // mere selection does not close it
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.folder_open == false
+        assert s.sftp.remote_path.len() == 3u64
+        // Leaving the view.
+        rep_s_cmd(mut s, "sftp:dock-close")
+        assert s.files_dock == false
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:back")
+        assert s.view is .Terminal
+        assert s.files_dock == false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline new-folder / rename
+// ---------------------------------------------------------------------------
+test "rep sftp folder create and rename" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        // New folder: open state + edit id.
+        rep_s_cmd(mut s, "sftp:new-folder")
+        assert s.sftp.folder_open
+        assert s.sftp.folder_edit == ""
+        assert s.sftp.folder_error == ""
+        assert s.sftp.rename_open == false
+        // Focus hit without submit is a harmless no-op.
+        rep_s_cmd(mut s, "sftp:folder-input")
+        assert s.sftp.folder_open
+        // Validation.
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.folder_error == "Enter a folder name."
+        assert s.sftp.folder_open
+        rep_edit(mut s, "sftp:folder-input", "bad/name")
+        rep_s_cmd(mut s, "submit:sftp:folder-input")
+        assert s.sftp.folder_error == "Folder names can't contain slashes."
+        rep_edit(mut s, "sftp:folder-input", "..")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.folder_error == "Folder names can't contain slashes."
+        rep_edit(mut s, "sftp:folder-input", "DEPLOY.SH")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.folder_error == "A folder or file with this name already exists."
+        assert rep_sftp_remote_entries(s.sftp).len() == 9u64
+        // Success (name trimmed; "today" modified; appended as Dir).
+        rep_edit(mut s, "sftp:folder-input", "  newdir  ")
+        rep_s_cmd(mut s, "submit:sftp:folder-input")
+        assert s.sftp.folder_open == false
+        assert s.sftp.folder_error == ""
+        let re = rep_sftp_remote_entries(s.sftp)
+        assert re.len() == 10u64
+        let nd = re[9u64].clone()
+        assert nd.name == "newdir"
+        assert nd.kind == REP_FILE_DIR
+        assert nd.size == 0u64
+        assert nd.modified == "today"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_s_last_toast(s) == "Folder created"
+        // Create inside the empty tmp folder (sftp-empty scene).
+        apply_scene(mut s, "sftp-empty")
+        assert rep_sftp_remote_entries(s.sftp).len() == 0u64
+        rep_s_cmd(mut s, "sftp:new-folder")
+        rep_edit(mut s, "sftp:folder-input", "fresh")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        let te = rep_sftp_remote_entries(s.sftp)
+        assert te.len() == 1u64
+        assert te[0u64].name == "fresh"
+        assert te[0u64].kind == REP_FILE_DIR
+        assert te[0u64].modified == "today"
+        assert rep_s_last_toast(s) == "Folder created"
+        // Create on the local pane (active side drives the target).
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:aim-local")
+        rep_s_cmd(mut s, "sftp:new-folder")
+        rep_edit(mut s, "sftp:folder-input", "LocalDir")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        let le = rep_sftp_local_entries(s.sftp)
+        assert le.len() == 6u64
+        assert le[5u64].name == "LocalDir"
+        assert le[5u64].kind == REP_FILE_DIR
+        assert rep_sftp_remote_entries(s.sftp).len() == 9u64
+        // Inline cancel clears both inline states/errors.
+        rep_s_cmd(mut s, "sftp:new-folder")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.folder_error == "Enter a folder name."
+        rep_s_cmd(mut s, "sftp:inline-cancel")
+        assert s.sftp.folder_open == false
+        assert s.sftp.folder_error == ""
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+
+        // Rename: open on the active pane's selection.
+        apply_scene(mut s, "sftp")
+        assert s.sftp.remote_sel == "deploy.sh"
+        rep_s_cmd(mut s, "sftp:rename")
+        assert s.sftp.rename_open
+        assert s.sftp.rename_side == REP_SIDE_REMOTE
+        assert s.sftp.rename_from == "deploy.sh"
+        assert s.sftp.rename_edit == "deploy.sh"
+        assert s.sftp.rename_error == ""
+        assert s.sftp.folder_open == false
+        // Validation.
+        rep_edit(mut s, "sftp:rename-input", "  ")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.rename_error == "Enter a name."
+        rep_edit(mut s, "sftp:rename-input", "a/b")
+        rep_s_cmd(mut s, "submit:sftp:rename-input")
+        assert s.sftp.rename_error == "Names can't contain slashes."
+        rep_edit(mut s, "sftp:rename-input", "..")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.rename_error == "Names can't contain slashes."
+        rep_edit(mut s, "sftp:rename-input", "notes.md")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.rename_error == "An item with this name already exists."
+        // Unchanged name closes silently (no toast, no error).
+        rep_edit(mut s, "sftp:rename-input", "deploy.sh")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+        assert s.toasts.len() == 0u64
+        // Successful rename trims, keeps selection, retypes kind from the extension.
+        rep_s_cmd(mut s, "sftp:row-remote:7")
+        assert s.sftp.remote_sel == "nginx.conf"
+        rep_s_cmd(mut s, "sftp:rename")
+        assert s.sftp.rename_from == "nginx.conf"
+        rep_edit(mut s, "sftp:rename-input", "  nginx.txt  ")
+        rep_s_cmd(mut s, "submit:sftp:rename-input")
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+        let r1 = rep_sftp_remote_entries(s.sftp)
+        assert r1.len() == 9u64
+        assert r1[7u64].name == "nginx.txt"
+        assert r1[7u64].kind == REP_FILE_MARKDOWN
+        assert s.sftp.remote_sel == "nginx.txt"
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert rep_s_last_toast(s) == "Renamed to “nginx.txt”"
+        // Renaming a directory keeps it a directory.
+        rep_s_cmd(mut s, "sftp:row-remote:2")
+        assert s.sftp.remote_sel == "scripts"
+        rep_s_cmd(mut s, "sftp:rename")
+        rep_edit(mut s, "sftp:rename-input", "tools")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        let r2 = rep_sftp_remote_entries(s.sftp)
+        assert r2[2u64].name == "tools"
+        assert r2[2u64].kind == REP_FILE_DIR
+        assert s.sftp.remote_sel == "tools"
+        // Rename applies to rename_side even if the active pane changed after opening the bar.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:rename")
+        rep_s_cmd(mut s, "sftp:aim-local")
+        assert s.sftp.active_side == REP_SIDE_LOCAL
+        assert s.sftp.rename_side == REP_SIDE_REMOTE
+        rep_edit(mut s, "sftp:rename-input", "deploy2.sh")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        let r3 = rep_sftp_remote_entries(s.sftp)
+        assert r3[5u64].name == "deploy2.sh"
+        assert r3[5u64].kind == REP_FILE_SCRIPT
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert s.sftp.remote_sel == "deploy2.sh"
+        // No selection -> info toast, bar stays closed.
+        rep_s_cmd(mut s, "sftp:crumb-remote:2")
+        assert s.sftp.remote_sel == ""
+        rep_s_cmd(mut s, "sftp:rename")
+        assert s.sftp.rename_open == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Select a file or folder to rename"
+        // Rename-specific inline cancel clears the error.
+        rep_s_cmd(mut s, "sftp:row-remote:5")
+        rep_s_cmd(mut s, "sftp:rename")
+        rep_edit(mut s, "sftp:rename-input", "")
+        rep_s_cmd(mut s, "sftp:inline-apply")
+        assert s.sftp.rename_error == "Enter a name."
+        rep_s_cmd(mut s, "sftp:inline-cancel")
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline edit ids + swallowed unknown sftp commands
+// ---------------------------------------------------------------------------
+test "rep sftp edit ids and unknown commands" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        rep_edit(mut s, "sftp:folder-input", "new folder")
+        assert s.sftp.folder_edit == "new folder"
+        rep_edit(mut s, "sftp:rename-input", "renamed.txt")
+        assert s.sftp.rename_edit == "renamed.txt"
+        // Input focus hits (no submit:) are swallowed no-ops.
+        let cmds = ui.Cmds.new<RepMsg>()
+        rep_cmd(mut s, "sftp:folder-input", mut cmds)
+        rep_cmd(mut s, "sftp:rename-input", mut cmds)
+        assert s.sftp.folder_edit == "new folder"
+        assert s.sftp.rename_edit == "renamed.txt"
+        // Unknown sftp ids are swallowed (handled) and change nothing.
+        let c2 = ui.Cmds.new<RepMsg>()
+        assert rep_cmd_sftp(mut s, "sftp:no-such-command") == true
+        assert rep_cmd_sftp(mut s, "submit:sftp:nope") == true
+        assert rep_cmd_sftp(mut s, "fwd:name") == false
+        assert s.sftp.folder_open == false
+        let _ = c2
+    }
+}

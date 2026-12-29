@@ -1,0 +1,366 @@
+/// Replica UI foundation: colour math that mirrors CppTerm's 8-bit sRGB blending, style
+/// builders, fixed-size spacer helpers and text measurement (wrap / ellipsis) on top of
+/// `v.measure_text`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Colour helpers
+// ---------------------------------------------------------------------------
+
+pub fn rep_clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// Quantizes an alpha fraction the way CppTerm's `Color::withA` does (`round(f * 255) / 255`),
+/// so pre-composited fills match the 8-bit ARGB math of the Qt snapshots.
+pub fn rep_q8(frac: f32) -> f32 {
+    let f = rep_clamp01(frac)
+    let a8 = (f * 255.0 + 0.5).to_u32()
+    a8.to_f32() / 255.0
+}
+
+/// `c` with its alpha replaced by `frac` (quantized to 8 bits, like `Color::withA`).
+pub fn rep_with_a(c: ui.Color, frac: f32) -> ui.Color {
+    ui.Color {
+        a: rep_q8(frac),
+        ..c
+    }
+}
+
+/// CppTerm `brighten`: each sRGB channel is multiplied by `f`, rounded (+0.5) and clamped to
+/// 255; alpha is kept.
+pub fn rep_brighten(c: ui.Color, f: f32) -> ui.Color {
+    let r = rep_clamp_u8(ui.linear_to_srgb_u8(c.r).to_f32() * f + 0.5)
+    let g = rep_clamp_u8(ui.linear_to_srgb_u8(c.g).to_f32() * f + 0.5)
+    let b = rep_clamp_u8(ui.linear_to_srgb_u8(c.b).to_f32() * f + 0.5)
+    ui.Color {
+        r: color.from_srgb_u8(r),
+        g: color.from_srgb_u8(g),
+        b: color.from_srgb_u8(b),
+        a: c.a,
+    }
+}
+
+fn rep_clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+/// Pre-composites `fg` over the opaque `bg` at alpha `a` in encoded sRGB with 8-bit alpha
+/// (matching Qt's ARGB32 raster blending in the CppTerm snapshots). The engine blends fills in
+/// linear light, so translucent design tokens are composited here once and then drawn opaque.
+pub fn rep_over_srgb(fg: ui.Color, bg: ui.Color, a: f32) -> ui.Color {
+    ui.Color.over_srgb(bg, fg, rep_q8(a))
+}
+
+/// Alias of `rep_over_srgb(fg, bg, a)`.
+pub fn rep_over(fg: ui.Color, bg: ui.Color, a: f32) -> ui.Color {
+    rep_over_srgb(fg, bg, a)
+}
+
+/// Pre-composites a translucent `fg` (using its own alpha) over the opaque `bg`.
+pub fn rep_flat(fg: ui.Color, bg: ui.Color) -> ui.Color {
+    ui.Color.over_srgb(bg, fg, rep_q8(fg.a))
+}
+
+// ---------------------------------------------------------------------------
+// Style builders
+// ---------------------------------------------------------------------------
+
+/// Plain filled rounded box.
+pub fn rep_fill_style(bg: ui.Color, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg),
+        radius,
+    }
+}
+
+/// Filled rounded box with an optional 1px border (border drawn over the fill).
+pub fn rep_box_style(bg: Option<ui.Color>, radius: f32, border: Option<ui.Color>) -> ui.Style {
+    let bw = if border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    ui.Style {
+        bg,
+        radius,
+        border_w: bw,
+        border,
+    }
+}
+
+/// Fill plus engine-driven hover/press fills and optional border (opaque, pre-composited).
+pub fn rep_stateful_style(
+    bg: Option<ui.Color>,
+    hover: Option<ui.Color>,
+    press: Option<ui.Color>,
+    border: Option<ui.Color>,
+    radius: f32,
+) -> ui.Style {
+    let bw = if border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    ui.Style {
+        bg,
+        hover_bg: hover,
+        pressed_bg: press,
+        border_w: bw,
+        border,
+        radius,
+    }
+}
+
+/// Text style: font, ink colour, horizontal alignment.
+pub fn rep_text_style(font: ui.Font, color: ui.Color, align: ui.TextAlign) -> ui.Style {
+    ui.Style {
+        font,
+        color: .Some(color),
+        text_align: .Some(align),
+    }
+}
+
+/// Elevated surface: fill, optional 1px border and the engine's single drop shadow.
+pub fn rep_shadow_style(
+    bg: ui.Color,
+    radius: f32,
+    border: Option<ui.Color>,
+    shadow: ui.Color,
+    blur: f32,
+    dy: f32,
+) -> ui.Style {
+    let bw = if border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    ui.Style {
+        bg: .Some(bg),
+        radius,
+        border_w: bw,
+        border,
+        shadow_blur: blur,
+        shadow_dy: dy,
+        shadow_alpha: rep_clamp01(shadow.a),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spacer helpers (fixed-size gaps; every box in the replica is explicitly sized)
+// ---------------------------------------------------------------------------
+
+pub fn rep_sp<M>(mut v: ui.View<M>, key: str, w: f32, h: f32) {
+    v.spacer(key, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: h })
+}
+
+pub fn rep_gap_w<M>(mut v: ui.View<M>, key: str, w: f32) {
+    rep_sp(mut v, key, w, 0.0)
+}
+
+pub fn rep_gap_h<M>(mut v: ui.View<M>, key: str, h: f32) {
+    rep_sp(mut v, key, 0.0, h)
+}
+
+/// Four-sided insets with `specified = true` (used as style/box padding).
+pub fn rep_insets(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
+    ui.Insets {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text measurement
+// ---------------------------------------------------------------------------
+
+/// Single-line advance width of `text` in `font` (logical px).
+pub fn rep_text_w<M>(mut v: ui.View<M>, text: str, font: ui.Font) -> f32 {
+    v.measure_text(text, font)
+}
+
+/// Line pitch used for wrapped text: the font's explicit line height, else 1.5x its size.
+pub fn rep_line_pitch(font: ui.Font) -> f32 {
+    if font.line_height > 0.0 {
+        font.line_height
+    } else {
+        font.effective_pt() * 1.5
+    }
+}
+
+/// Emits the full-width pieces of one over-long word into `out` and returns the trailing
+/// remainder `(text, width)` that continues on the current line.
+fn rep_break_word<M>(
+    mut v: ui.View<M>,
+    word: str,
+    font: ui.Font,
+    width: f32,
+    mut out: Vec<str>,
+) -> (str, f32) {
+    let off = 0u64
+    let n = word.len
+    if n == 0u64 {
+        return ("", 0.0)
+    }
+    if !(width > 0.0) {
+        let ww = v.measure_text(word, font)
+        return (word.clone(), ww)
+    }
+    while off < n {
+        let end = off
+        let best = off
+        let best_w = 0.0
+        while end < n {
+            end += 1u64
+            if word.is_char_boundary(end) {
+                let pw = v.measure_text(word[off..end], font)
+                if pw <= width + 0.25 {
+                    best = end
+                    best_w = pw
+                } else if best > off {
+                    break
+                }
+            }
+        }
+        if best <= off {
+            // A single character is wider than the line: take it anyway to make progress.
+            let stop = off + 1u64
+            while stop < n && !word.is_char_boundary(stop) {
+                stop += 1u64
+            }
+            best = stop
+            best_w = v.measure_text(word[off..best], font)
+        }
+        if best < n {
+            out.push(word[off..best].clone())
+            off = best
+        } else {
+            return (word[off..best].clone(), best_w)
+        }
+    }
+    ("", 0.0)
+}
+
+/// Greedy word wrap matching CppTerm's `TextFlags::Wrap` rules: words break at spaces with a
+/// 0.25 px tolerance, `\n` starts a new paragraph (an empty paragraph yields one empty line),
+/// and over-long words break per character. Returns the wrapped lines in order. Empty text
+/// yields no lines (CppTerm's `measureText("")` reports zero height).
+pub fn rep_wrap_split<M>(mut v: ui.View<M>, text: str, font: ui.Font, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len == 0u64 {
+        return out
+    }
+    let paras = text.split("\n")
+    for para in paras {
+        if para.is_empty() {
+            out.push("")
+            continue
+        }
+        let before = out.len()
+        let cur = ""
+        let words = para.split(" ")
+        for word in words {
+            if word.is_empty() {
+                continue
+            }
+            if !cur.is_empty() {
+                let cand = "${cur} ${word}"
+                let cw = v.measure_text(cand, font)
+                if cw <= width + 0.25 {
+                    cur = cand
+                    continue
+                }
+                out.push(cur)
+                cur = ""
+            }
+            let ww = v.measure_text(word, font)
+            if ww <= width + 0.25 {
+                cur = word.clone()
+            } else {
+                let (rest, _) = rep_break_word(mut v, word, font, width, mut out)
+                cur = rest
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur)
+        } else if out.len() == before {
+            // A paragraph of spaces only still occupies one (blank) line.
+            out.push("")
+        }
+    }
+    out
+}
+
+/// Wrapped line count and widest wrapped-line width of `text` wrapped to `width` in `font`.
+pub fn rep_wrap_lines<M>(mut v: ui.View<M>, text: str, font: ui.Font, width: f32) -> (u64, f32) {
+    let lines = rep_wrap_split(mut v, text, font, width)
+    let widest = 0.0
+    for ln in lines {
+        let lw = v.measure_text(ln, font)
+        if lw > widest {
+            widest = lw
+        }
+    }
+    (lines.len(), widest)
+}
+
+/// Height of `text` wrapped to `width` in `font` (lines x pitch; pitch is the theme line height).
+pub fn rep_wrap_h<M>(mut v: ui.View<M>, text: str, font: ui.Font, width: f32) -> f32 {
+    let lines = rep_wrap_split(mut v, text, font, width)
+    lines.len().to_f32() * rep_line_pitch(font)
+}
+
+/// Width of the widest wrapped line of `text` wrapped to `width` in `font`.
+pub fn rep_wrap_w<M>(mut v: ui.View<M>, text: str, font: ui.Font, width: f32) -> f32 {
+    let (_, widest) = rep_wrap_lines(mut v, text, font, width)
+    if widest > width {
+        width
+    } else {
+        widest
+    }
+}
+
+/// Single-line ellipsis truncation (`…` U+2026), like CppTerm's `TextFlags::Ellipsis`: returns
+/// `text` unchanged when it fits `max_w`, otherwise the longest character prefix whose width
+/// plus the ellipsis fits.
+pub fn rep_elide<M>(mut v: ui.View<M>, text: str, font: ui.Font, max_w: f32) -> str {
+    let full = v.measure_text(text, font)
+    if full <= max_w + 0.25 {
+        return text.clone()
+    }
+    let ew = v.measure_text("…", font)
+    if max_w <= ew {
+        return "…"
+    }
+    let cut = 0u64
+    let i = text.len
+    loop {
+        if text.is_char_boundary(i) {
+            let w = v.measure_text(text[0..i], font)
+            if w + ew <= max_w + 0.25 {
+                cut = i
+                break
+            }
+        }
+        if i == 0u64 {
+            break
+        }
+        i -= 1u64
+    }
+    let head = text[0..cut]
+    "${head}…"
+}

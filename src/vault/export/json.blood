@@ -1,0 +1,225 @@
+/// Export v1 JSON serialization: compact `data` JSON (`rep_export_data_json`) with every object's
+/// keys in sorted order and QJsonDocument-compatible escaping (`ex_json_quote`,
+/// `ex_opt_str_json`, `ex_opt_u16_json`). Works on the `ExportData` records from `data.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// JSON serialization (compact, sorted keys, QJsonDocument-compatible escaping)
+// ---------------------------------------------------------------------------
+fn ex_json_quote(text: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\"")
+    let hex = "0123456789abcdef"
+    for c in text.chars() {
+        if c == 34u32 {
+            b.push_str("\\\"")
+        } else if c == 92u32 {
+            b.push_str("\\\\")
+        } else if c == 8u32 {
+            b.push_str("\\b")
+        } else if c == 12u32 {
+            b.push_str("\\f")
+        } else if c == 10u32 {
+            b.push_str("\\n")
+        } else if c == 13u32 {
+            b.push_str("\\r")
+        } else if c == 9u32 {
+            b.push_str("\\t")
+        } else if c < 32u32 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte(((c >> 4u32) & 15u32).to_u64()))
+            b.push_byte(hex.byte((c & 15u32).to_u64()))
+        } else {
+            b.push_scalar(c)
+        }
+    }
+    b.push_str("\"")
+    b.finish()
+}
+
+fn ex_opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => ex_json_quote(s)
+        .None => "null".clone()
+    }
+}
+
+fn ex_opt_u16_json(v: Option<u16>) -> str {
+    match v {
+        .Some(n) => "${n}"
+        .None => "null".clone()
+    }
+}
+
+/// Compact `data` JSON for an export (`buildExportData` result), keys sorted per object:
+/// `{"groups":[...],"hosts":[...],"known_hosts":[...],"port_forwards":[...],"snippets":[...],"ssh_keys":[...]}`.
+pub fn rep_export_data_json(data: ExportData) -> str {
+    let b = std.text.Builder.new()
+
+    // groups: name, sort_order
+    b.push_str("{\"groups\":[")
+    let gi: u64 = 0u64
+    while gi < data.groups.len() {
+        if gi > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("{\"name\":")
+        b.push_str(ex_json_quote(data.groups[gi].name.clone()))
+        b.push_str(",\"sort_order\":")
+        b.push_i64(data.groups[gi].sort_order)
+        b.push_str("}")
+        gi += 1u64
+    }
+
+    // hosts: auth_method, favorite, group, hostname, key_fingerprint, label, notes,
+    // [password], port, tags, username
+    b.push_str("],\"hosts\":[")
+    let hi: u64 = 0u64
+    while hi < data.hosts.len() {
+        if hi > 0u64 {
+            b.push_str(",")
+        }
+        let h = data.hosts[hi].clone()
+        b.push_str("{\"auth_method\":")
+        b.push_str(ex_json_quote(h.auth_method))
+        b.push_str(",\"favorite\":")
+        b.push_bool(h.favorite)
+        b.push_str(",\"group\":")
+        b.push_str(ex_opt_str_json(h.group))
+        b.push_str(",\"hostname\":")
+        b.push_str(ex_json_quote(h.hostname))
+        b.push_str(",\"key_fingerprint\":")
+        b.push_str(ex_opt_str_json(h.key_fingerprint))
+        b.push_str(",\"label\":")
+        b.push_str(ex_json_quote(h.label))
+        b.push_str(",\"notes\":")
+        b.push_str(ex_json_quote(h.notes))
+        match h.password {
+            .Some(pw) => {
+                b.push_str(",\"password\":")
+                b.push_str(ex_json_quote(pw))
+            }
+            .None => ()
+        }
+        b.push_str(",\"port\":")
+        b.push_u64(h.port.to_u64())
+        b.push_str(",\"tags\":[")
+        let ti: u64 = 0u64
+        while ti < h.tags.len() {
+            if ti > 0u64 {
+                b.push_str(",")
+            }
+            b.push_str(ex_json_quote(h.tags[ti].clone()))
+            ti += 1u64
+        }
+        b.push_str("],\"username\":")
+        b.push_str(ex_json_quote(h.username))
+        b.push_str("}")
+        hi += 1u64
+    }
+
+    // known_hosts: fingerprint_sha256, hostname, key_type, port, public_key
+    b.push_str("],\"known_hosts\":[")
+    let ki: u64 = 0u64
+    while ki < data.known_hosts.len() {
+        if ki > 0u64 {
+            b.push_str(",")
+        }
+        let k = data.known_hosts[ki].clone()
+        b.push_str("{\"fingerprint_sha256\":")
+        b.push_str(ex_json_quote(k.fingerprint_sha256))
+        b.push_str(",\"hostname\":")
+        b.push_str(ex_json_quote(k.hostname))
+        b.push_str(",\"key_type\":")
+        b.push_str(ex_json_quote(k.key_type))
+        b.push_str(",\"port\":")
+        b.push_u64(k.port.to_u64())
+        b.push_str(",\"public_key\":")
+        b.push_str(ex_json_quote(k.public_key))
+        b.push_str("}")
+        ki += 1u64
+    }
+
+    // port_forwards: auto_start, bind_host, bind_port, host{hostname,port,username}, kind, name,
+    // target_host, target_port
+    b.push_str("],\"port_forwards\":[")
+    let fi: u64 = 0u64
+    while fi < data.port_forwards.len() {
+        if fi > 0u64 {
+            b.push_str(",")
+        }
+        let f = data.port_forwards[fi].clone()
+        b.push_str("{\"auto_start\":")
+        b.push_bool(f.auto_start)
+        b.push_str(",\"bind_host\":")
+        b.push_str(ex_json_quote(f.bind_host))
+        b.push_str(",\"bind_port\":")
+        b.push_u64(f.bind_port.to_u64())
+        b.push_str(",\"host\":{\"hostname\":")
+        b.push_str(ex_json_quote(f.host.hostname))
+        b.push_str(",\"port\":")
+        b.push_u64(f.host.port.to_u64())
+        b.push_str(",\"username\":")
+        b.push_str(ex_json_quote(f.host.username))
+        b.push_str("},\"kind\":")
+        b.push_str(ex_json_quote(f.kind))
+        b.push_str(",\"name\":")
+        b.push_str(ex_json_quote(f.name))
+        b.push_str(",\"target_host\":")
+        b.push_str(ex_opt_str_json(f.target_host))
+        b.push_str(",\"target_port\":")
+        b.push_str(ex_opt_u16_json(f.target_port))
+        b.push_str("}")
+        fi += 1u64
+    }
+
+    // snippets: command, description, name
+    b.push_str("],\"snippets\":[")
+    let si: u64 = 0u64
+    while si < data.snippets.len() {
+        if si > 0u64 {
+            b.push_str(",")
+        }
+        let s = data.snippets[si].clone()
+        b.push_str("{\"command\":")
+        b.push_str(ex_json_quote(s.command))
+        b.push_str(",\"description\":")
+        b.push_str(ex_json_quote(s.description))
+        b.push_str(",\"name\":")
+        b.push_str(ex_json_quote(s.name))
+        b.push_str("}")
+        si += 1u64
+    }
+
+    // ssh_keys: fingerprint_sha256, key_type, name, [passphrase], private_key_openssh, public_key
+    b.push_str("],\"ssh_keys\":[")
+    let sk: u64 = 0u64
+    while sk < data.ssh_keys.len() {
+        if sk > 0u64 {
+            b.push_str(",")
+        }
+        let k = data.ssh_keys[sk].clone()
+        b.push_str("{\"fingerprint_sha256\":")
+        b.push_str(ex_json_quote(k.fingerprint_sha256))
+        b.push_str(",\"key_type\":")
+        b.push_str(ex_json_quote(k.key_type))
+        b.push_str(",\"name\":")
+        b.push_str(ex_json_quote(k.name))
+        match k.passphrase {
+            .Some(pp) => {
+                b.push_str(",\"passphrase\":")
+                b.push_str(ex_json_quote(pp))
+            }
+            .None => ()
+        }
+        b.push_str(",\"private_key_openssh\":")
+        b.push_str(ex_json_quote(k.private_key_openssh))
+        b.push_str(",\"public_key\":")
+        b.push_str(ex_json_quote(k.public_key))
+        b.push_str("}")
+        sk += 1u64
+    }
+
+    b.push_str("]}")
+    b.finish()
+}

@@ -1,0 +1,338 @@
+/// Replica live-mode tests (Phase 1.2): CLI live flags, live boot without a vault, live vault
+/// create → lock → unlock through `rep_cmd`. Uses `remember = false` so `enable_keychain` (Windows
+/// Credential Manager) is never called; the lock path only calls `disable_keychain` when
+/// `keychain_available` is set, so no credential API is touched by these tests.
+namespace bloodterm
+
+fn rep_l_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+test "rep cli live flags" {
+    // No arguments = normal app launch: live backend (the new UI is the only app).
+    let a0: Vec<str> = []
+    let s0 = new_rep_state()
+    assert rep_parse_arg_list(mut s0, a0) == false
+    assert s0.demo == false
+    assert s0.scene == ""
+
+    let a1: Vec<str> = ["--replica-live"]
+    let s1 = new_rep_state()
+    let ls1 = rep_parse_arg_list(mut s1, a1)
+    assert ls1 == false
+    assert s1.demo == false
+    assert s1.scene == ""
+
+    let a2: Vec<str> = ["--live"]
+    let s2 = new_rep_state()
+    assert rep_parse_arg_list(mut s2, a2) == false
+    assert s2.demo == false
+    assert s2.scene == ""
+
+    // `--live` still parses size/snap flags.
+    let a3: Vec<str> = ["--live", "--size", "1000x700", "--snap", "x.png"]
+    let s3 = new_rep_state()
+    assert rep_parse_arg_list(mut s3, a3) == false
+    assert s3.demo == false
+    assert s3.width == 1000.0
+    assert s3.height == 700.0
+    assert s3.snap
+
+    // `--demo` or `--scene` win over `--live` (demo backend).
+    let a4: Vec<str> = ["--live", "--demo"]
+    let s4 = new_rep_state()
+    assert rep_parse_arg_list(mut s4, a4) == false
+    assert s4.demo == true
+
+    let a5: Vec<str> = ["--live", "--scene", "workspace"]
+    let s5 = new_rep_state()
+    assert rep_parse_arg_list(mut s5, a5) == false
+    assert s5.demo == true
+    assert s5.scene == "workspace"
+
+    // Plain `--replica` keeps the demo workspace default (scene-less demo/capture).
+    let a6: Vec<str> = ["--replica"]
+    let s6 = new_rep_state()
+    assert rep_parse_arg_list(mut s6, a6) == false
+    assert s6.demo == true
+
+    // `--snap` without a scene boots LIVE (headless capture of the real app entry screen).
+    let a7: Vec<str> = ["--snap", "x.png"]
+    let s7 = new_rep_state()
+    assert rep_parse_arg_list(mut s7, a7) == false
+    assert s7.demo == false
+    assert s7.snap
+
+    // `--list-scenes` is reported to the caller (live default until a scene is requested).
+    let a8: Vec<str> = ["--list-scenes"]
+    let s8 = new_rep_state()
+    assert rep_parse_arg_list(mut s8, a8) == true
+    assert s8.demo == false
+}
+
+test "rep live boot without vault is onboarding" {
+    provide { std.sys.Host } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rlive-missing-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        assert s.demo == false
+        assert s.mode is .Onboarding
+        assert s.keychain_available == false
+        assert s.vault_id == ""
+        assert s.data_dir == dir
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        assert s.tabs.len() == 0u64
+        assert s.hosts.len() == 0u64
+        assert s.groups.len() == 0u64
+        assert s.keys.len() == 0u64
+        assert s.known.len() == 0u64
+        assert s.snippets.len() == 0u64
+        assert s.forwards.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert s.sidebar_collapsed == false
+        assert s.sidebar_filter == 0u8
+        assert s.files_dock == false
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.onb_pw == ""
+        assert s.onb_remember
+        assert s.locked_pw == ""
+        assert s.locked_err == ""
+        // Live settings defaults: theme "dark" (dark-only), term 13.5, rest unchanged.
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.5
+        assert s.settings.scrollback_lines == 10000u64
+        assert s.settings.auto_lock_min == 15u64
+        assert s.settings.lock_disconnects
+        assert s.settings.reduce_motion == false
+        assert s.settings.confirm_snippet_run
+        assert s.settings.start_sftp_at_home
+        assert s.settings.restore_workspace
+        assert s.settings.check_updates_on_startup
+        assert s.settings.auto_download_updates
+    }
+}
+
+test "rep live create lock unlock flow" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rlive-flow-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        assert s.demo == false
+        assert s.mode is .Onboarding
+        assert s.keychain_available == false
+        assert !bloodterm.vault.vault_exists(dir.clone())
+
+        // Validation: short + mismatch (same copy as demo/C++).
+        rep_edit(mut s, "onboarding-pw", "short")
+        rep_edit(mut s, "onboarding-pw2", "shorter")
+        rep_l_cmd(mut s, "onboarding-submit")
+        assert s.mode is .Onboarding
+        assert s.onb_pw_err == "Use at least 10 characters for your master password."
+        assert s.onb_confirm_err == "Passwords don't match."
+        assert s.vault_id == ""
+        assert !bloodterm.vault.vault_exists(dir.clone())
+
+        // Matching but short password: only the length error.
+        rep_edit(mut s, "onboarding-pw", "short")
+        rep_edit(mut s, "onboarding-pw2", "short")
+        rep_l_cmd(mut s, "submit:onboarding-password")
+        assert s.mode is .Onboarding
+        assert s.onb_pw_err == "Use at least 10 characters for your master password."
+        assert s.onb_confirm_err == ""
+        assert !bloodterm.vault.vault_exists(dir.clone())
+
+        // Live onboarding-remember toggles; keep it off so enable_keychain is not called.
+        assert s.onb_remember
+        rep_l_cmd(mut s, "onboarding-remember")
+        assert s.onb_remember == false
+        rep_l_cmd(mut s, "onboarding-remember")
+        assert s.onb_remember
+        rep_l_cmd(mut s, "onboarding-remember")
+        assert s.onb_remember == false
+
+        // Valid create (remember off).
+        rep_edit(mut s, "onboarding-pw", "correct-horse-12345")
+        rep_edit(mut s, "onboarding-pw2", "correct-horse-12345")
+        rep_l_cmd(mut s, "onboarding-submit")
+        assert s.mode is .Unlocked
+        assert s.demo == false
+        assert s.vault_id.len() > 0u64
+        assert s.data_dir == dir
+        assert bloodterm.vault.vault_exists(dir.clone())
+        assert s.keychain_available == false
+        assert s.onb_pw == ""
+        assert s.onb_pw2 == ""
+        assert s.onb_remember
+        assert s.onb_show == false
+        assert s.onb_pw_err == ""
+        assert s.onb_confirm_err == ""
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        assert s.sidebar_collapsed == false
+        assert s.files_dock == false
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.focus_pane == 0u8
+        assert s.hosts.len() == 0u64
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_SUCCESS
+        assert s.toasts[0u64].text == "Local vault created — welcome to BloodTerm"
+        let vid = s.vault_id.clone()
+
+        // Boot again on the vault dir -> Locked, keychain_available from meta (false).
+        let s2 = new_rep_state()
+        rep_live_boot_at(mut s2, dir.clone())
+        assert s2.demo == false
+        assert s2.mode is .Locked
+        assert s2.keychain_available == false
+        assert s2.locked_pw == ""
+        assert s2.locked_err == ""
+        assert s2.vault_id == ""
+        assert s2.hosts.len() == 0u64
+
+        // Reload helper: insert fixtures into the vault, then reload into state.
+        let vs = rep_vault_session(s)
+        let g = bloodterm.vault.save_group(vs, "", "Local dev", 0i64)?
+        let h = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "local-dev",
+                hostname: "127.0.0.1",
+                port: 2222u16,
+                username: "dev",
+                auth_method: .Password,
+                group_id: g.id.clone(),
+                tags: ["Local"],
+                favorite: true,
+            },
+            "devpass",
+            false,
+        )?
+        assert h.label == "local-dev"
+        rep_live_reload(mut s)
+        assert s.hosts.len() == 1u64
+        assert s.hosts[0u64].label == "local-dev"
+        assert s.hosts[0u64].port == 2222u16
+        assert s.groups.len() == 1u64
+        assert s.groups[0u64].name == "Local dev"
+
+        // Live settings:reset is a no-op with the C++ live info toast.
+        rep_l_cmd(mut s, "tool-settings")
+        assert s.overlay is .Settings
+        rep_l_cmd(mut s, "settings:reset")
+        assert s.overlay is .Settings
+        assert s.demo == false
+        assert s.hosts.len() == 1u64
+        assert s.tabs.len() == 0u64
+        let ntoast = s.toasts.len()
+        assert s.toasts[ntoast - 1u64].kind == REP_TOAST_INFO
+        assert s.toasts[ntoast - 1u64].text == "Reset demo data is only available in demo mode"
+        rep_l_cmd(mut s, "overlay:close")
+        assert s.overlay is .None
+
+        // Live host-row opens a real live tab at once (Connecting) and queues the deferred SSH
+        // connect for the next non-snap .Tick (auth is resolved against the vault by
+        // rep_live_prepare inside rep_update; this directed call only runs rep_cmd).
+        let hid = s.hosts[0u64].id.clone()
+        rep_l_cmd(mut s, "host-row:${hid}")
+        assert s.tabs.len() == 1u64
+        assert s.tabs[0u64].live
+        assert s.tabs[0u64].status is .Connecting
+        assert s.tabs[0u64].host_id == hid
+        assert s.tabs[0u64].label == "local-dev"
+        assert s.tabs[0u64].hostname == "127.0.0.1"
+        assert s.tabs[0u64].port == 2222u16
+        assert s.tabs[0u64].username == "dev"
+        assert s.tabs[0u64].cols == 120u16
+        assert s.tabs[0u64].rows == 34u16
+        assert s.tabs[0u64].lines.len() == 0u64
+        assert s.active_tab == s.tabs[0u64].id.to_i64()
+        assert s.focused_terminal == s.tabs[0u64].id
+        assert s.live_opens.len() == 1u64
+        assert s.live_pending.len() == 0u64
+        assert s.live_sessions.len() == 0u64
+        // Closing the tab cancels the queued connect (and keeps the persisted workspace empty
+        // so the unlock below restores no tabs).
+        let live_tid = s.tabs[0u64].id
+        rep_l_cmd(mut s, "tab-close:${live_tid}")
+        assert s.tabs.len() == 0u64
+        assert s.live_opens.len() == 0u64
+        assert s.active_tab == -1i64
+
+        // Explicit lock: Locked, session cleared, no credential touched (keychain not enabled).
+        rep_l_cmd(mut s, "lock-vault")
+        assert s.mode is .Locked
+        assert s.locked_pw == ""
+        assert s.locked_err == ""
+        assert s.keychain_available == false
+        assert s.vault_id == ""
+        assert s.dek == [0u8; 32]
+        assert s.data_dir == dir
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 0u64
+        assert s.focus_pane == 0u8
+        assert s.fwd_running.len() == 0u64
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        assert s.files_dock == false
+
+        // Empty password.
+        rep_l_cmd(mut s, "locked-unlock")
+        assert s.mode is .Locked
+        assert s.locked_err == "Enter your master password."
+        assert s.locked_pw == ""
+
+        // Wrong password: error copy + password cleared.
+        rep_edit(mut s, "locked-pw", "wrong-password-123")
+        rep_l_cmd(mut s, "submit:locked-password")
+        assert s.mode is .Locked
+        assert s.locked_err == "That password doesn't match this vault. Check it and try again."
+        assert s.locked_pw == ""
+        assert s.vault_id == ""
+        assert s.hosts.len() == 1u64
+
+        // Right password: Unlocked, session restored, data reloaded, toast "Vault unlocked".
+        rep_edit(mut s, "locked-pw", "correct-horse-12345")
+        rep_l_cmd(mut s, "locked-unlock")
+        assert s.mode is .Unlocked
+        assert s.demo == false
+        assert s.locked_pw == ""
+        assert s.locked_err == ""
+        assert s.vault_id == vid
+        assert s.keychain_available == false
+        assert s.hosts.len() == 1u64
+        assert s.hosts[0u64].label == "local-dev"
+        assert s.groups.len() == 1u64
+        assert s.tabs.len() == 0u64
+        let nt = s.toasts.len()
+        assert s.toasts[nt - 1u64].kind == REP_TOAST_SUCCESS
+        assert s.toasts[nt - 1u64].text == "Vault unlocked"
+
+        // Device unlock without a stored key: error copy, stays Locked.
+        rep_l_cmd(mut s, "lock-vault")
+        assert s.mode is .Locked
+        rep_l_cmd(mut s, "locked-unlock-device")
+        assert s.mode is .Locked
+        assert s.locked_err == "Windows couldn't unlock the vault. Enter your master password."
+
+        // Cleanup the temp vault directory.
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}

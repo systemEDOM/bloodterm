@@ -1,0 +1,391 @@
+/// Replica SFTP / Files lane — transfer queue and drop overlay (split from `sftp.blood`):
+/// `drawTransferRow` + `paintTransferQueue` (`sftp.cpp:601-807`) and `paintSftpDropMarks`
+/// (`sftp.cpp:577-599`), the translucent drop-target pane highlight.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Transfer queue (`paintTransferQueue` + `drawTransferRow`, `sftp.cpp:601-807`)
+// ---------------------------------------------------------------------------
+
+fn rep_sftp_xfer_row(tr: RepTransfer, rw: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let known_total = tr.total > 0u64
+    let frac_f = if known_total {
+        tr.done / tr.total.to_f64()
+    } else if tr.status == REP_XFER_DONE {
+        1.0
+    } else {
+        0.0
+    }
+    let frac = if frac_f < 0.0 {
+        0.0
+    } else if frac_f > 1.0 {
+        1.0
+    } else {
+        frac_f
+    }
+    let active = tr.status == REP_XFER_ACTIVE
+    let state_word = if active {
+        if known_total {
+            let pct = (frac * 100.0 + 0.5).to_i64()
+            "${pct}%"
+        } else {
+            "Active".clone()
+        }
+    } else if tr.status == REP_XFER_DONE {
+        "Done".clone()
+    } else if tr.status == REP_XFER_CANCELLED {
+        "Cancelled".clone()
+    } else {
+        "Failed".clone()
+    }
+    let state_col = if active {
+        t.accent_text
+    } else if tr.status == REP_XFER_DONE {
+        t.success_text
+    } else {
+        t.danger_text
+    }
+    let bar_col = if active {
+        t.accent
+    } else if tr.status == REP_XFER_DONE {
+        t.success
+    } else {
+        t.danger
+    }
+    let icon_col = if active {
+        t.accent_text
+    } else if tr.status == REP_XFER_DONE {
+        t.success_text
+    } else {
+        t.danger_text
+    }
+    let is_upload = tr.dir == REP_XFER_UPLOAD
+    let dir_icon: RepIcon = if is_upload { .Upload } else { .Download }
+    let dir_word = if is_upload { "Upload" } else { "Download" }
+    let speed = if tr.speed > 0.0 { tr.speed } else { 0.0 }
+    let done = if tr.done > 0.0 { tr.done } else { 0.0 }
+    let done_u = if done > tr.total.to_f64() && known_total {
+        tr.total
+    } else {
+        done.to_u64()
+    }
+    let speed_u = speed.to_u64()
+    let bytes_text = if active {
+        if known_total {
+            "${rep_sf_size(done_u)} / ${rep_sf_size(tr.total)}${REP_SF_SEP}${rep_sf_size(speed_u)}/s"
+        } else {
+            "${rep_sf_size(done_u)} transferred"
+        }
+    } else if tr.status == REP_XFER_DONE {
+        let suffix = if tr.speed > 0.5 {
+            "${REP_SF_SEP}${rep_sf_size(speed_u)}/s"
+        } else {
+            ""
+        }
+        let sz = if known_total { tr.total } else { done_u }
+        "${rep_sf_size(sz)}${suffix}"
+    } else {
+        if known_total {
+            "${rep_sf_size(done_u)} of ${rep_sf_size(tr.total)}"
+        } else {
+            "${rep_sf_size(done_u)} transferred"
+        }
+    }
+    let dest_text = if tr.error.is_empty() {
+        "${dir_word} ${REP_SF_ARROW} ${tr.dest_label}"
+    } else {
+        "${dir_word} ${REP_SF_ARROW} ${tr.dest_label}${REP_SF_SEP}${tr.error}"
+    }
+    let bx = 33.0
+    let br = rw - 8.0
+    let bw = br - bx
+    let state_w = v.measure_text(state_word.clone(), theme.small_medium())
+    let state_right = if active { br - 24.0 } else { br }
+    let state_x = state_right - state_w - 1.0
+    let name_w = std.num.max<f32>(0.0, state_right - 8.0 - state_w - bx)
+    let bytes_w = v.measure_text(bytes_text.clone(), theme.mono_micro())
+    let dest_w = std.num.max<f32>(0.0, bw - 6.0 - bytes_w)
+    v.stack("xr-${tr.id}", ui.Box {
+        w: .Fill,
+        h: .Fixed(54.0),
+        gap: 0.0,
+        style: v.style(ui.Style {
+            hover_bg: .Some(rep_flat(t.hover, t.panel)),
+            radius: theme.R_SM,
+        }),
+    }) { mut v =>
+        v.on_click(.Cmd("sftp:transfer-row:${tr.id}"))
+        if bw > 24.0 {
+            rep_sf_at(mut v, "ic", 8.0, 19.5, |mut v| {
+                rep_icon(mut v, "i", dir_icon, 15.0, icon_col)
+            })
+            if name_w > 4.0 {
+                rep_sf_at(mut v, "nm", bx, 5.0, |mut v| {
+                    rep_sf_text(mut v, "n", tr.name.clone(), theme.small_medium(), t.text, .Left, name_w)
+                })
+            }
+            rep_sf_at(mut v, "st", state_x, 5.0, |mut v| {
+                rep_sf_text(mut v, "s", state_word.clone(), theme.small_medium(), state_col, .Right, state_w + 2.0)
+            })
+            rep_sf_at(mut v, "bar", bx, 25.0, |mut v| {
+                rep_progress_bar(mut v, "pb", bw, 5.0, frac.to_f32(), bar_col, t)
+            })
+            if dest_w > 8.0 {
+                rep_sf_at(mut v, "dst", bx, 33.5, |mut v| {
+                    rep_sf_text(mut v, "d", dest_text.clone(), theme.micro(), t.muted, .Left, dest_w)
+                })
+            }
+            rep_sf_at(mut v, "byt", br - bytes_w - 1.0, 33.0, |mut v| {
+                rep_sf_text(mut v, "b", bytes_text.clone(), theme.mono_micro(), t.muted, .Right, bytes_w + 2.0)
+            })
+            if active {
+                rep_sf_at(mut v, "cx", br - 22.0, 2.5, |mut v| {
+                    rep_icon_btn(
+                        mut v,
+                        "cancel",
+                        .X,
+                        22.0,
+                        22.0,
+                        .Ghost,
+                        t,
+                        12.0,
+                        t.panel,
+                        .Some(.Cmd("sftp:cancel:${tr.id}")),
+                    )
+                })
+            }
+        }
+    }
+}
+
+fn rep_sftp_queue(s: RepState, t: theme.Palette, qw: f32, qh: f32, dock: bool, mut v: ui.View<RepMsg>) {
+    if qh <= 2.0 {
+        return
+    }
+    let pad_x = if dock { 10.0 } else { 16.0 }
+    let trs = s.sftp.transfers
+    let n = trs.len()
+    let active_count = 0u64
+    let finished_count = 0u64
+    for i in 0..n {
+        if trs[i].status == REP_XFER_ACTIVE {
+            active_count += 1u64
+        } else {
+            finished_count += 1u64
+        }
+    }
+    let clear_w = rep_btn_w(mut v, "Clear finished", true, true)
+    let clear_x = qw - pad_x - clear_w
+    let title_w = v.measure_text("Transfers", theme.label())
+    let badge_label = "${active_count} active"
+    let badge_w = rep_badge_w(mut v, badge_label.clone())
+    let badge_x = pad_x + 23.0 + title_w + 8.0
+    let show_badge = active_count > 0u64 && badge_x + badge_w <= clear_x - 8.0
+    let queue_x = if show_badge { badge_x + badge_w + 8.0 } else { pad_x + 23.0 + title_w + 8.0 }
+    let queue_label = "${n} in queue"
+    let queue_w = clear_x - 12.0 - queue_x
+    let show_queue = queue_x < clear_x - 12.0
+    let body_h = qh - 36.0
+    v.col("xfer", ui.Box {
+        w: .Fixed(qw),
+        h: .Fixed(qh),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.panel) }),
+    }) { mut v =>
+        v.rect("xfer-line", ui.Box {
+            w: .Fixed(qw),
+            h: .Fixed(1.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.panel)) }),
+        })
+        v.stack("xfer-head", ui.Box {
+            w: .Fixed(qw),
+            h: .Fixed(34.0),
+            gap: 0.0,
+        }) { mut v =>
+            rep_sf_at(mut v, "ic", pad_x, 9.5, |mut v| {
+                rep_icon(mut v, "i", .Transfer, 15.0, t.accent_text)
+            })
+            rep_sf_at(mut v, "ttl", pad_x + 23.0, 9.0, |mut v| {
+                rep_sf_text(mut v, "t", "Transfers", theme.label(), t.text_soft, .Left, title_w + 2.0)
+            })
+            if show_badge {
+                rep_sf_at(mut v, "badge", badge_x, 7.0, |mut v| {
+                    rep_badge(mut v, "b", badge_label.clone(), .Accent, t, t.panel, badge_w)
+                })
+            }
+            if show_queue {
+                rep_sf_at(mut v, "q", queue_x, 8.5, |mut v| {
+                    rep_sf_text(mut v, "l", queue_label.clone(), theme.small(), t.muted, .Left, queue_w)
+                })
+            }
+            rep_sf_at(mut v, "clr", clear_x, 3.0, |mut v| {
+                rep_btn(
+                    mut v,
+                    "clear-btn",
+                    "Clear finished",
+                    .Ghost,
+                    t,
+                    true,
+                    finished_count > 0u64,
+                    .Some(.X),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    clear_w,
+                    .Some(.Cmd("sftp:clear-done")),
+                )
+            })
+        }
+        v.rect("xfer-head-line", ui.Box {
+            w: .Fixed(qw),
+            h: .Fixed(1.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+        })
+        if body_h > 0.0 {
+            if trs.is_empty() {
+                v.stack("xfer-empty", ui.Box {
+                    w: .Fixed(qw),
+                    h: .Fixed(body_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_sf_at(mut v, "msg", 20.0, (body_h - 17.0) * 0.5, |mut v| {
+                        rep_sf_text(
+                            mut v,
+                            "m",
+                            "No transfers yet — upload or download a file to see progress here.",
+                            theme.small(),
+                            t.muted,
+                            .Center,
+                            qw - 40.0,
+                        )
+                    })
+                }
+            } else {
+                v.scroll("sftp-transfer-list", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 2.0,
+                    pad: ui.Insets {
+                        left: 6.0,
+                        top: 6.0,
+                        right: 6.0,
+                        bottom: 6.0,
+                    },
+                }) { mut v =>
+                    for i in 0..n {
+                        rep_sftp_xfer_row(trs[i].clone(), qw - 12.0, t, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drop-target highlight (`paintSftpDropMarks`, `sftp.cpp:577-599`)
+// ---------------------------------------------------------------------------
+
+/// Highlights the opposite pane while a row drag hovers it (accent 6% tint + 1.5 px accent
+/// border, radius R_MD inset 2 px). The tint is drawn translucent so the pane stays readable
+/// underneath. Declared unconditionally so the node tree is stable. Also paints the floating drag
+/// chip (file icon + name) 12 px down-right of the pointer while a drag is active: it is marked
+/// `decorative` (no hit target, out of a11y), so drop targets underneath stay reachable.
+fn rep_sftp_drop_overlay(
+    s: RepState,
+    t: theme.Palette,
+    ox: f32,
+    oy: f32,
+    sw: f32,
+    sh: f32,
+    local_rect: RepSfRect,
+    remote_rect: RepSfRect,
+    mut v: ui.View<RepMsg>,
+) {
+    let hl_local = s.sftp_drag_active && s.sftp_drag_target == 1u8 && s.sftp_drag_side != REP_SIDE_LOCAL
+    let hl_remote = s.sftp_drag_active && s.sftp_drag_target == 2u8 && s.sftp_drag_side != REP_SIDE_REMOTE
+    let tint = rep_with_a(t.accent, 0.06)
+    let edge = rep_with_a(t.accent, 0.90)
+    v.stack("drop-layer", ui.Box {
+        w: .Fixed(sw),
+        h: .Fixed(sh),
+        gap: 0.0,
+    }) { mut v =>
+        if hl_local && local_rect.w > 4.0 && local_rect.h > 4.0 {
+            rep_sf_at(mut v, "drop-local", local_rect.x - ox + 2.0, local_rect.y - oy + 2.0, |mut v| {
+                v.rect("hl", ui.Box {
+                    w: .Fixed(local_rect.w - 4.0),
+                    h: .Fixed(local_rect.h - 4.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(tint),
+                        radius: theme.R_MD,
+                        border_w: 1.5,
+                        border: .Some(edge),
+                    }),
+                })
+            })
+        }
+        if hl_remote && remote_rect.w > 4.0 && remote_rect.h > 4.0 {
+            rep_sf_at(mut v, "drop-remote", remote_rect.x - ox + 2.0, remote_rect.y - oy + 2.0, |mut v| {
+                v.rect("hl", ui.Box {
+                    w: .Fixed(remote_rect.w - 4.0),
+                    h: .Fixed(remote_rect.h - 4.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(tint),
+                        radius: theme.R_MD,
+                        border_w: 1.5,
+                        border: .Some(edge),
+                    }),
+                })
+            })
+        }
+        // Floating drag chip: follows `sftp_drag_x/y` (window logical points -> this layer's
+        // origin, +12 px down-right of the pointer, clamped so the chip stays inside the layer).
+        // Bounds-checked source entry; absent whenever no drag is active.
+        if s.sftp_drag_active && s.sftp_drag_index >= 0i64 && s.sftp_drag_side <= REP_SIDE_REMOTE {
+            let entries = rep_sftp_entries_for(s.sftp, s.sftp_drag_side)
+            let gi = s.sftp_drag_index.to_u64()
+            if gi < entries.len() {
+                let ge = entries[gi].clone()
+                let (g_ic, g_col) = rep_sf_file_icon(ge.kind, t)
+                let g_font = theme.small_medium()
+                let g_tw = v.measure_text(ge.name.clone(), g_font)
+                let name_w = std.num.min<f32>(180.0, std.num.max<f32>(20.0, g_tw))
+                let chip_w = 10.0 + 16.0 + 8.0 + name_w + 12.0
+                let chip_h = 32.0
+                let gx = std.num.max<f32>(0.0, std.num.min<f32>(std.num.max<f32>(0.0, sw - chip_w), s.sftp_drag_x - ox + 12.0))
+                let gy = std.num.max<f32>(0.0, std.num.min<f32>(std.num.max<f32>(0.0, sh - chip_h), s.sftp_drag_y - oy + 12.0))
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(t.panel),
+                    radius: theme.R_SM,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.accent_line, t.panel)),
+                    shadow_blur: 6.0,
+                    shadow_dy: 4.0,
+                    shadow_alpha: rep_clamp01(t.shadow.a),
+                })
+                rep_sf_at(mut v, "drag-ghost", gx, gy, |mut v| {
+                    // Decorative: the chip (and its positioning row) never take hits or a11y.
+                    v.decorative()
+                    v.row("chip", ui.Box {
+                        w: .Fixed(chip_w),
+                        h: .Fixed(chip_h),
+                        gap: 0.0,
+                        align: .Center,
+                        pad: ui.Insets {
+                            left: 10.0,
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                        },
+                        style: chip_st,
+                    }) { mut v =>
+                        rep_icon(mut v, "ic", g_ic, 16.0, g_col)
+                        rep_gap_w(mut v, "g", 8.0)
+                        rep_label_w(mut v, "nm", ge.name.clone(), g_font, t.text, .Left, name_w)
+                    }
+                    v.decorative()
+                })
+            }
+        }
+    }
+}

@@ -1,0 +1,112 @@
+/// Replica shared widgets — toast box (split from `widgets.blood`; mirrors CppTerm
+/// `src/ui/shell.cpp` `paintToasts`): `RepToastKind`, `rep_toast_size`, `rep_toast`. The root
+/// carries the `MOTION_RISE` enter / reflow / exit-ghost motion (fade + 12 px rise).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Toast (shell.cpp paintToasts): radius 8 panel, 1 px border by kind, shadow (blur 6, dy 4),
+// icon 16 at (+12, +11), text at (+37, +10) SMALL_MEDIUM wrapped to max 300 px.
+// cw = 12 + 16 + 9 + max(min(textW, 300), 20) + 12; ch = max(40, 20 + wrapped text height).
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum RepToastKind {
+    Info
+    Success
+    Danger
+}
+
+/// Fixed `(width, height)` of a toast for `text`.
+pub fn rep_toast_size<M>(mut v: ui.View<M>, text: str) -> (f32, f32) {
+    let tw = v.measure_text(text, theme.small_medium())
+    let capped = if tw < 300.0 {
+        tw
+    } else {
+        300.0
+    }
+    let lines = rep_wrap_split(mut v, text, theme.small_medium(), 300.0)
+    let th = lines.len().to_f32() * 17.0
+    let cw = 12.0 + 16.0 + 9.0 + std.num.max<f32>(capped, 20.0) + 12.0
+    let ch = std.num.max<f32>(40.0, 20.0 + th)
+    (cw, ch)
+}
+
+/// Toast box of the fixed size from `rep_toast_size`. Placement (bottom-right stack) is the
+/// caller's job; the root carries the motion: enter fades 0 -> 1 while rising 12 px, an older
+/// toast morphs up when the column reflows (FLIP Y on the same curve), and an evicted toast
+/// leaves a fading exit ghost in place (`fade_exit`). All three ride `MOTION_RISE`.
+pub fn rep_toast<M>(mut v: ui.View<M>, key: str, text: str, kind: RepToastKind, t: theme.Palette) {
+    let tw = v.measure_text(text, theme.small_medium())
+    let capped = if tw < 300.0 {
+        tw
+    } else {
+        300.0
+    }
+    let text_w = std.num.max<f32>(capped, 20.0)
+    let lines = rep_wrap_split(mut v, text, theme.small_medium(), 300.0)
+    let th = lines.len().to_f32() * 17.0
+    let cw = 12.0 + 16.0 + 9.0 + text_w + 12.0
+    let ch = std.num.max<f32>(40.0, 20.0 + th)
+    let border = match kind {
+        .Success => rep_over(t.success, t.panel, 0.45),
+        .Danger => rep_over(t.danger, t.panel, 0.45),
+        .Info => rep_flat(t.hairline, t.panel),
+    }
+    let icon: RepIcon = match kind {
+        .Success => .Check
+        .Danger => .Warning
+        .Info => .Info
+    }
+    let ic = match kind {
+        .Success => t.success_text,
+        .Danger => t.danger_text,
+        .Info => t.focus
+    }
+    v.row(key, ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(ch),
+        gap: 0.0,
+        align: .Start,
+        style: v.style(ui.Style {
+            bg: .Some(t.panel),
+            radius: theme.R_MD,
+            border_w: 1.0,
+            border: .Some(border),
+            shadow_blur: 6.0,
+            shadow_dy: 4.0,
+            shadow_alpha: rep_clamp01(t.shadow.a),
+            fade_enter: true,
+            fade_exit: true,
+            enter_dy: 12.0,
+            transition: .Curve(MOTION_RISE.enter),
+        }),
+    }) { mut v =>
+        v.col("ico-col", ui.Box {
+            w: .Fixed(28.0),
+            h: .Fixed(ch),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 11.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon(mut v, "ic", icon, 16.0, ic)
+        }
+        rep_gap_w(mut v, "g", 9.0)
+        v.col("txt", ui.Box {
+            w: .Fixed(text_w),
+            h: .Fixed(ch),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 10.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_text_lines(mut v, "lines", lines, theme.small_medium(), t.text, .Left, text_w)
+        }
+    }
+}

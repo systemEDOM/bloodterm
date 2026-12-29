@@ -1,0 +1,312 @@
+/// Replica demo scenes, ported from CppTerm `src/app/app.cpp` (`initDemo`, `applyScene` for all
+/// 33 scenes) and the reference scene list (`qt/app_qt.h` SCENES[]).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Scene list (CppTerm `SCENES[]`, qt/app_qt.h:29-61 — reference order, 33 entries)
+// ---------------------------------------------------------------------------
+fn rep_scene_names() -> Vec<str> {
+    [
+        "onboarding",
+        "onboarding-errors",
+        "locked",
+        "locked-error",
+        "workspace",
+        "empty-session",
+        "empty-hosts",
+        "split",
+        "sftp",
+        "sftp-empty",
+        "host-editor",
+        "host-editor-new",
+        "host-editor-errors",
+        "keychain",
+        "keychain-generate",
+        "known-host",
+        "known-host-confirm",
+        "host-key",
+        "host-key-mismatch",
+        "snippets",
+        "forwarding",
+        "import",
+        "import-file",
+        "import-preview",
+        "import-done",
+        "export-ready",
+        "export-plain",
+        "settings",
+        "forwarding-new",
+        "keychain-import",
+        "palette",
+        "palette-connect",
+        "light",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// initDemo — app.cpp:61-102
+// ---------------------------------------------------------------------------
+fn rep_init_demo(mut s: RepState) {
+    // Runtime fields (started/demo/scene/snap/frames/width/height/quit) stay intact so a
+    // `settings:reset` mid-run keeps the window size and snapshot flags.
+    s.demo = true
+    s.mode = .Unlocked
+    s.overlay = .None
+    s.view = .Terminal
+    s.sidebar_collapsed = false
+    s.sidebar_filter = 0u8
+    s.sidebar_filter_group = ""
+    s.files_dock = false
+    // Dark-only: `RepSettings {}` already carries the fixed "dark" theme.
+    s.settings = RepSettings {}
+    // auth forms
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    // overlay state
+    s.host_form = RepHostForm {}
+    s.keychain = RepKeychainState {}
+    s.known_del_ask = ""
+    s.host_key = RepHostKeyState {}
+    s.snippet = RepSnippetState {}
+    s.fwd = RepForwardState {}
+    s.ie = RepImportExportState {}
+    s.palette = RepPaletteState {}
+    s.sftp = RepSftpState {}
+    // seed data
+    s.hosts = rep_seed_hosts()
+    s.groups = rep_seed_groups()
+    s.keys = rep_seed_keys()
+    s.known = rep_seed_known()
+    s.snippets = rep_seed_snippets()
+    s.forwards = rep_seed_forwards()
+    s.mismatch_hosts = ["ci-runner-03"]
+    // workspace
+    s.tabs = []
+    s.next_tab_id = 1u64
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focus_pane = 0u8
+    s.focused_terminal = 0u64
+    s.toasts = []
+    s.next_toast_id = 1u64
+    s.now_ms = 0i64
+    s.overlay_return = "search-trigger"
+    s.open_menu = ""
+    s.fwd_running = ["f-grafana", "f-staging", "f-socks"]
+    let hi = rep_host_index_by_label(s, "prod-web-01")
+    if hi >= 0i64 {
+        let _ = rep_connect_host_demo(mut s, hi.to_u64(), true, false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// applyScene — app.cpp:104-287 (all 33 scenes)
+// ---------------------------------------------------------------------------
+fn apply_scene(mut s: RepState, name: str) {
+    rep_init_demo(mut s)
+    s.scene = name.clone()
+    if name == "onboarding" {
+        s.mode = .Onboarding
+        s.overlay = .None
+    } else if name == "onboarding-errors" {
+        s.mode = .Onboarding
+        s.overlay = .None
+        s.onb_pw = "short"
+        s.onb_pw2 = "shorter"
+        s.onb_pw_err = "Use at least 10 characters for your master password."
+        s.onb_confirm_err = "Passwords don't match."
+    } else if name == "locked" {
+        s.mode = .Locked
+        s.overlay = .None
+    } else if name == "locked-error" {
+        s.mode = .Locked
+        s.overlay = .None
+        s.locked_pw = "wrong-guess"
+        s.locked_err = "That password doesn't match this vault. Check it and try again."
+    } else if name == "empty-session" {
+        s.tabs = []
+        s.active_tab = -1i64
+        s.split_tab = -1i64
+        s.focus_pane = 0u8
+        s.focused_terminal = 0u64
+        s.view = .Terminal
+    } else if name == "empty-hosts" {
+        s.tabs = []
+        s.active_tab = -1i64
+        s.split_tab = -1i64
+        s.focus_pane = 0u8
+        s.focused_terminal = 0u64
+        s.hosts = []
+        s.forwards = []
+        s.known = []
+        s.fwd_running = []
+        s.sidebar_filter = 0u8
+        s.sidebar_filter_group = ""
+    } else if name == "split" {
+        let hi = rep_host_index_by_label(s, "prod-db-primary")
+        if hi >= 0i64 {
+            let first = s.active_tab
+            let second = rep_connect_host_demo(mut s, hi.to_u64(), true, true)
+            s.active_tab = first
+            s.split_tab = second.to_i64()
+            s.focus_pane = 1u8
+            s.focused_terminal = second
+            s.view = .Terminal
+        }
+    } else if name == "sftp" {
+        s.view = .Sftp
+        s.sftp = rep_sftp_demo_state()
+        s.files_dock = false
+    } else if name == "sftp-empty" {
+        s.view = .Sftp
+        s.sftp = rep_sftp_demo_state()
+        s.files_dock = false
+        s.sftp.active_side = REP_SIDE_REMOTE
+        s.sftp.remote_path = ["home", "deploy", "tmp"]
+        s.sftp.remote_sel = ""
+    } else if name == "host-editor" {
+        let hi = rep_host_index_by_label(s, "prod-web-01")
+        if hi >= 0i64 {
+            rep_open_host_editor(mut s, s.hosts[hi.to_u64()].id.clone(), "new-host")
+        } else {
+            rep_open_host_editor(mut s, "", "new-host")
+        }
+    } else if name == "host-editor-new" {
+        rep_open_host_editor(mut s, "", "new-host")
+    } else if name == "host-editor-errors" {
+        rep_open_host_editor(mut s, "", "new-host")
+        s.host_form.err_label = "Give this host a label."
+        s.host_form.err_hostname = "Enter a hostname or IP address."
+        s.host_form.err_username = "Enter the SSH username."
+    } else if name == "keychain" {
+        rep_open_keychain(mut s, "tool-keys")
+    } else if name == "keychain-generate" {
+        rep_open_keychain(mut s, "tool-keys")
+        s.keychain.form = 1u8
+        s.keychain.name = "release-signing"
+    } else if name == "keychain-import" {
+        rep_open_keychain(mut s, "tool-keys")
+        s.keychain.form = 2u8
+        s.keychain.name = "work-laptop"
+    } else if name == "known-host" {
+        rep_open_known_hosts(mut s, "tool-known-hosts")
+    } else if name == "known-host-confirm" {
+        rep_open_known_hosts(mut s, "tool-known-hosts")
+        if !s.known.is_empty() {
+            s.known_del_ask = s.known[0u64].id.clone()
+        }
+    } else if name == "host-key" {
+        let hi = rep_host_index_by_label(s, "metrics-01")
+        if hi >= 0i64 {
+            let ix = hi.to_u64()
+            let pk = rep_presented_key(s, s.hosts[ix].label.clone(), s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+            s.host_key = RepHostKeyState {}
+            s.host_key.active = true
+            s.host_key.host_id = s.hosts[ix].id.clone()
+            s.host_key.host_label = s.hosts[ix].label.clone()
+            s.host_key.target = rep_host_target_full(s.hosts[ix].hostname.clone(), s.hosts[ix].port, s.hosts[ix].username.clone())
+            s.host_key.key_type = pk.key_type.clone()
+            s.host_key.fingerprint = pk.fingerprint.clone()
+            s.host_key.mismatch = false
+            s.overlay = .HostKey
+        }
+    } else if name == "host-key-mismatch" {
+        let hi = rep_host_index_by_label(s, "ci-runner-03")
+        if hi >= 0i64 {
+            let ix = hi.to_u64()
+            let pk = rep_presented_key(s, s.hosts[ix].label.clone(), s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+            let ki = rep_known_for_index(s, s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+            s.host_key = RepHostKeyState {}
+            s.host_key.active = true
+            s.host_key.host_id = s.hosts[ix].id.clone()
+            s.host_key.host_label = s.hosts[ix].label.clone()
+            s.host_key.target = rep_host_target_full(s.hosts[ix].hostname.clone(), s.hosts[ix].port, s.hosts[ix].username.clone())
+            s.host_key.key_type = pk.key_type.clone()
+            s.host_key.fingerprint = pk.fingerprint.clone()
+            s.host_key.mismatch = true
+            if ki >= 0i64 {
+                let kix = ki.to_u64()
+                s.host_key.trusted_fp = s.known[kix].fingerprint_sha256.clone()
+                s.host_key.trusted_type = s.known[kix].key_type.clone()
+            }
+            s.overlay = .HostKey
+        }
+    } else if name == "snippets" {
+        let sid = if s.snippets.is_empty() {
+            ""
+        } else {
+            s.snippets[0u64].id.clone()
+        }
+        rep_open_snippets(mut s, sid, "tool-snippets")
+    } else if name == "forwarding" {
+        rep_open_forwarding(mut s, "tool-forwards")
+        s.fwd.form_open = false
+    } else if name == "forwarding-new" {
+        rep_open_forwarding(mut s, "tool-forwards")
+        s.fwd.form_open = true
+        s.fwd.editing_id = ""
+        if !s.hosts.is_empty() {
+            s.fwd.host_id = s.hosts[0u64].id.clone()
+        }
+        s.fwd.name = "Prometheus"
+        s.fwd.bind_port = "9090"
+        s.fwd.target_host = "10.24.30.5"
+        s.fwd.target_port = "9090"
+    } else if name == "import" {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+    } else if name == "import-file" {
+        rep_open_import_export(mut s, 1u8, "tool-transfer")
+    } else if name == "import-preview" {
+        rep_open_import_export(mut s, 1u8, "tool-transfer")
+        s.ie.import_pw = "demo"
+        s.ie.import_stage = 1u8
+        s.ie.import_conflict_keep = false
+        s.ie.import_error = ""
+        s.ie.import_has_done = false
+    } else if name == "import-done" {
+        rep_open_import_export(mut s, 1u8, "tool-transfer")
+        s.ie.import_pw = "demo"
+        s.ie.import_stage = 1u8
+        s.ie.import_conflict_keep = true
+        s.ie.import_report = RepImportReport {
+            hosts_added: 3u64,
+            hosts_replaced: 1u64,
+            keys_added: 2u64,
+            known_added: 2u64,
+            known_conflict_skipped: true,
+            snippets_added: 1u64,
+            snippets_replaced: 1u64,
+            forwards_added: 1u64,
+            skipped: 4u64,
+        }
+        s.ie.import_has_done = true
+    } else if name == "export-ready" {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+        s.ie.export_pw = "correct-horse-battery"
+        s.ie.export_pw2 = "correct-horse-battery"
+        s.ie.export_done = true
+    } else if name == "export-plain" {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+        s.ie.export_plain = true
+        s.ie.export_ack = false
+    } else if name == "settings" {
+        // Settings opts are dark-only now; the overlay opens on the default theme.
+        rep_open_settings(mut s, "tool-settings")
+    } else if name == "palette" {
+        rep_open_palette(mut s, "search-trigger")
+    } else if name == "palette-connect" {
+        rep_open_palette(mut s, "search-trigger")
+        s.palette.query = "deploy@10.24.8.11"
+        s.palette.selected = 0i64
+    }
+    // Scene "light" is kept in the 33-scene harness list but renders Blood Charcoal dark
+    // (dark-only app; the CppTerm light snapshot diff is expected).
+    // "workspace" and unknown scene names keep the initDemo workspace defaults.
+}

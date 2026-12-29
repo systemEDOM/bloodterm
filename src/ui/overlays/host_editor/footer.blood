@@ -1,0 +1,275 @@
+/// Replica host editor overlay - footer (split from host_editor.blood): normal footer
+/// (form error, action-error note, Delete / Cancel / Save / Save & connect) and the delete
+/// confirm strip (keeps its `he-foot-conf` motion keys).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Footer (750-788)
+// ---------------------------------------------------------------------------
+
+fn rep_he_footer_normal(
+    s: RepState,
+    t: theme.Palette,
+    body_w: f32,
+    pad_x: f32,
+    has_err: bool,
+    foot_err_h: f32,
+    action_err_h: f32,
+    editing: bool,
+    mut v: ui.View<RepMsg>,
+) {
+    let f = s.host_form
+    let child_count = 1u64
+        + (if has_err {
+            1u64
+        } else {
+            0u64
+        })
+        + (if !f.action_error.is_empty() {
+            1u64
+        } else {
+            0u64
+        })
+    let content_h = 32.0 + foot_err_h + action_err_h + (child_count - 1u64).to_f32() * 8.0
+    let full_w = body_w + pad_x * 2.0
+    v.col("he-foot-pad", ui.Box {
+        w: .Fixed(full_w),
+        h: .Fixed(content_h + 28.0),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: pad_x,
+            top: 14.0,
+            right: pad_x,
+            bottom: 14.0,
+        },
+    }) { mut v =>
+        if has_err {
+            rep_he_para(
+                mut v,
+                "ferr",
+                "Some fields need attention before this host can be saved.",
+                theme.small(),
+                t.danger_text,
+                body_w,
+            )
+            rep_gap_h(mut v, "g-fe", 8.0)
+        }
+        if !f.action_error.is_empty() {
+            let _ = rep_note(
+                mut v,
+                "aerr",
+                .Danger,
+                .Warning,
+                "",
+                f.action_error.clone(),
+                body_w,
+                t,
+                t.panel,
+            )
+            rep_gap_h(mut v, "g-ae", 8.0)
+        }
+        let cancel_w = rep_btn_w(mut v, "Cancel", false, false)
+        let save_w = rep_btn_w(mut v, "Save", false, false)
+        let connect_w = rep_btn_w(mut v, "Save & connect", false, false)
+        v.row("he-btns", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(32.0),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            if editing {
+                let dw = rep_btn_w(mut v, "Delete", true, true)
+                v.col("del-pos", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(32.0),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 2.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_btn(
+                        mut v,
+                        "host-editor:delete-ask",
+                        "Delete",
+                        .SoftDanger,
+                        t,
+                        true,
+                        true,
+                        .Some(.Trash),
+                        14.0,
+                        .Center,
+                        t.panel,
+                        dw,
+                        .Some(.Cmd("host-editor:delete-ask")),
+                    )
+                }
+            }
+            v.space()
+            rep_btn(
+                mut v,
+                "btn-cancel",
+                "Cancel",
+                .Ghost,
+                t,
+                false,
+                true,
+                .None,
+                15.0,
+                .Center,
+                t.panel,
+                cancel_w,
+                .Some(.Cmd("overlay:close")),
+            )
+            rep_gap_w(mut v, "g1", 8.0)
+            rep_btn(
+                mut v,
+                "host-editor:save",
+                "Save",
+                .Secondary,
+                t,
+                false,
+                true,
+                .None,
+                15.0,
+                .Center,
+                t.panel,
+                save_w,
+                .Some(.Cmd("host-editor:save")),
+            )
+            rep_gap_w(mut v, "g2", 8.0)
+            rep_btn(
+                mut v,
+                "host-editor:save-connect",
+                "Save & connect",
+                .Primary,
+                t,
+                false,
+                true,
+                .None,
+                15.0,
+                .Center,
+                t.panel,
+                connect_w,
+                .Some(.Cmd("host-editor:save-connect")),
+            )
+        }
+    }
+}
+
+fn rep_he_footer_confirm(
+    t: theme.Palette,
+    body_w: f32,
+    pad_x: f32,
+    confirm_row_h: f32,
+    confirm_text_h: f32,
+    text_w: f32,
+    cancel_w: f32,
+    delete_w: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let full_w = body_w + pad_x * 2.0
+    let by = (confirm_row_h - 28.0) * 0.5
+    let ty = (confirm_row_h - confirm_text_h) * 0.5
+    // Confirm strip mount: fade + 4 px rise on `MOTION_PRESENCE` (outermost new node under
+    // the surviving `he-foot` column); closing ghosts out over the normal footer.
+    let conf_st = v.style(m_rise_style(4.0))
+    v.col("he-foot-conf", ui.Box {
+        w: .Fixed(full_w),
+        h: .Fixed(confirm_row_h + 28.0),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: pad_x,
+            top: 14.0,
+            right: pad_x,
+            bottom: 14.0,
+        },
+        style: conf_st,
+    }) { mut v =>
+        v.row("he-conf-row", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(confirm_row_h),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            v.col("ctxt-pos", ui.Box {
+                w: .Fixed(text_w),
+                h: .Fixed(confirm_row_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: ty,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_he_para(
+                    mut v,
+                    "ct",
+                    "Delete this host and close its sessions?",
+                    theme.small_medium(),
+                    t.danger_text,
+                    text_w,
+                )
+            }
+            v.space()
+            v.col("ccancel-pos", ui.Box {
+                w: .Fixed(cancel_w),
+                h: .Fixed(confirm_row_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: by,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_btn(
+                    mut v,
+                    "host-editor:delete-cancel",
+                    "Cancel",
+                    .Ghost,
+                    t,
+                    true,
+                    true,
+                    .None,
+                    14.0,
+                    .Center,
+                    t.panel,
+                    cancel_w,
+                    .Some(.Cmd("host-editor:delete-cancel")),
+                )
+            }
+            rep_gap_w(mut v, "g", 8.0)
+            v.col("cdel-pos", ui.Box {
+                w: .Fixed(delete_w),
+                h: .Fixed(confirm_row_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: by,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_btn(
+                    mut v,
+                    "host-editor:delete-confirm",
+                    "Delete",
+                    .Danger,
+                    t,
+                    true,
+                    true,
+                    .Some(.Trash),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    delete_w,
+                    .Some(.Cmd("host-editor:delete-confirm")),
+                )
+            }
+        }
+    }
+}

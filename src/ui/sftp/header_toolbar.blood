@@ -1,0 +1,298 @@
+/// Replica SFTP / Files lane — headers and toolbar (split from `sftp.blood`): full-view header
+/// (`paintSftpHeader`, h 54), docked header (`paintDockHeader`, h 48) and the shared toolbar
+/// (`paintToolbar`, `sftp.cpp:258-313`: one row in the full view, two rows in the dock).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Header — full view (`paintSftpHeader`, h 54) and dock (`paintDockHeader`, h 48)
+// ---------------------------------------------------------------------------
+
+fn rep_sftp_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>) {
+    let ci = rep_sf_conn(s, t)
+    let line = rep_sf_conn_line(ci)
+    let badge_label = "Remote ${rep_sftp_remote_key(s.sftp)}"
+    let badge_w = rep_badge_w(mut v, badge_label.clone())
+    let back_w = rep_btn_w(mut v, "Back to terminal", true, true)
+    let back_x = w - 16.0 - back_w
+    let badge_x = back_x - 8.0 - badge_w
+    let col_x = 58.0
+    let col_w = std.num.max<f32>(0.0, badge_x - 12.0 - col_x)
+    let col_y = 8.0
+    v.stack("sftp-hdr", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(54.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        rep_sf_at(mut v, "tile", 16.0, 11.0, |mut v| {
+            v.col("tile", ui.Box {
+                w: .Fixed(32.0),
+                h: .Fixed(32.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(t.raised),
+                    radius: theme.R_SM,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Folder, 17.0, t.accent_text)
+            }
+        })
+        rep_sf_at(mut v, "title", col_x, col_y, |mut v| {
+            rep_sf_text(mut v, "t", "SFTP", theme.h2(), t.text, .Left, col_w)
+        })
+        if col_w > 18.0 {
+            rep_sf_at(mut v, "conn-dot", col_x, col_y + 21.0 + 5.5, |mut v| {
+                rep_dot(mut v, "d", 3.0, ci.dot)
+            })
+            rep_sf_at(mut v, "conn", col_x + 12.0, col_y + 21.0, |mut v| {
+                rep_sf_text(mut v, "c", line, theme.small(), t.muted, .Left, col_w - 12.0)
+            })
+        }
+        rep_sf_at(mut v, "badge", badge_x, 17.0, |mut v| {
+            rep_badge(mut v, "b", badge_label, .Neutral, t, t.bg, badge_w)
+        })
+        rep_sf_at(mut v, "back", back_x, 13.0, |mut v| {
+            rep_btn(
+                mut v,
+                "back-btn",
+                "Back to terminal",
+                .Subtle,
+                t,
+                true,
+                true,
+                .Some(.Terminal),
+                14.0,
+                .Center,
+                t.bg,
+                back_w,
+                .Some(.Cmd("sftp:back")),
+            )
+        })
+        rep_sf_at(mut v, "line", 0.0, 53.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        })
+    }
+}
+
+fn rep_sftp_dock_header(s: RepState, t: theme.Palette, w: f32, mut v: ui.View<RepMsg>) {
+    let ci = rep_sf_conn(s, t)
+    let line = rep_sf_conn_line(ci)
+    let close_x = w - 36.0
+    let col_x = 46.0
+    let col_w = std.num.max<f32>(0.0, close_x - 6.0 - col_x)
+    let col_y = 5.0
+    v.stack("dock-hdr", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(48.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        rep_sf_at(mut v, "tile", 10.0, 10.0, |mut v| {
+            v.col("tile", ui.Box {
+                w: .Fixed(28.0),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(t.raised),
+                    radius: theme.R_SM,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Folder, 15.0, t.accent_text)
+            }
+        })
+        rep_sf_at(mut v, "title", col_x, col_y, |mut v| {
+            rep_sf_text(mut v, "t", "Files", theme.h2(), t.text, .Left, col_w)
+        })
+        if col_w > 18.0 {
+            rep_sf_at(mut v, "conn-dot", col_x, col_y + 21.0 + 5.5, |mut v| {
+                rep_dot(mut v, "d", 3.0, ci.dot)
+            })
+            rep_sf_at(mut v, "conn", col_x + 12.0, col_y + 21.0, |mut v| {
+                rep_sf_text(mut v, "c", line, theme.small(), t.muted, .Left, col_w - 12.0)
+            })
+        }
+        rep_sf_at(mut v, "close", close_x, 11.0, |mut v| {
+            rep_icon_btn(
+                mut v,
+                "close",
+                .X,
+                26.0,
+                26.0,
+                .Ghost,
+                t,
+                14.0,
+                t.bg,
+                .Some(.Cmd("sftp:dock-close")),
+            )
+        })
+        rep_sf_at(mut v, "line", 0.0, 47.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar (`paintToolbar`, `sftp.cpp:258-313`)
+// ---------------------------------------------------------------------------
+
+fn rep_sf_tool_btn(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    id: str,
+    label: str,
+    icon: RepIcon,
+    enabled: bool,
+    width: f32,
+    t: theme.Palette,
+) {
+    rep_btn(
+        mut v,
+        key,
+        label,
+        .Subtle,
+        t,
+        true,
+        enabled,
+        .Some(icon),
+        14.0,
+        .Center,
+        t.bg,
+        width,
+        .Some(.Cmd(id.clone())),
+    )
+}
+
+fn rep_sf_divider(mut v: ui.View<RepMsg>, key: str, t: theme.Palette) {
+    v.row(key, ui.Box {
+        w: .Fixed(5.0),
+        h: .Fixed(28.0),
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets {
+            left: 2.0,
+            top: 5.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        v.rect("l", ui.Box {
+            w: .Fixed(1.0),
+            h: .Fixed(18.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+        })
+    }
+}
+
+fn rep_sftp_toolbar(s: RepState, t: theme.Palette, w: f32, dock: bool, mut v: ui.View<RepMsg>) {
+    let has_sel = rep_sf_active_has_sel(s)
+    let gap = 6.0
+    let up_w = rep_btn_w(mut v, "Upload", true, true)
+    let dl_w = rep_btn_w(mut v, "Download", true, true)
+    let nf_w = rep_btn_w(mut v, "New folder", true, true)
+    let rf_w = rep_btn_w(mut v, "Refresh", true, true)
+    let rn_w = rep_btn_w(mut v, "Rename", true, true)
+    let de_w = rep_btn_w(mut v, "Delete", true, true)
+    let total_h = if dock { 71.0 } else { 44.0 }
+    let pad_x = if dock { 10.0 } else { 16.0 }
+    let hint = "Click a pane header to aim Rename, Delete, New folder"
+    let hint_w = v.measure_text(hint, theme.small())
+    let hint_x = w - 16.0 - hint_w
+    let last_end = pad_x + up_w + gap + dl_w + gap + 5.0 + gap + nf_w + gap + rf_w + gap + 5.0 + gap + rn_w + gap + de_w
+    let show_hint = !dock && hint_x > last_end + 8.0
+    v.stack("tbar", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(total_h),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        if dock {
+            v.row("tb-r1", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(28.0),
+                gap: gap,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: pad_x,
+                    top: 5.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_sf_tool_btn(mut v, "up1", "sftp:upload", "Upload", .Upload, true, up_w, t)
+                rep_sf_tool_btn(mut v, "dl1", "sftp:download", "Download", .Download, true, dl_w, t)
+            }
+            v.row("tb-r2", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(28.0),
+                gap: gap,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: pad_x,
+                    top: 37.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_sf_tool_btn(mut v, "nf1", "sftp:new-folder", "New folder", .Plus, true, nf_w, t)
+                rep_sf_tool_btn(mut v, "rf1", "sftp:refresh", "Refresh", .Refresh, true, rf_w, t)
+                rep_sf_divider(mut v, "div2", t)
+                rep_sf_tool_btn(mut v, "rn1", "sftp:rename", "Rename", .Pencil, has_sel, rn_w, t)
+                rep_sf_tool_btn(mut v, "de1", "sftp:delete", "Delete", .Trash, has_sel, de_w, t)
+            }
+        } else {
+            v.row("tb-r1", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(28.0),
+                gap: gap,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: pad_x,
+                    top: 8.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_sf_tool_btn(mut v, "up1", "sftp:upload", "Upload", .Upload, true, up_w, t)
+                rep_sf_tool_btn(mut v, "dl1", "sftp:download", "Download", .Download, true, dl_w, t)
+                rep_sf_divider(mut v, "div1", t)
+                rep_sf_tool_btn(mut v, "nf1", "sftp:new-folder", "New folder", .Plus, true, nf_w, t)
+                rep_sf_tool_btn(mut v, "rf1", "sftp:refresh", "Refresh", .Refresh, true, rf_w, t)
+                rep_sf_divider(mut v, "div2", t)
+                rep_sf_tool_btn(mut v, "rn1", "sftp:rename", "Rename", .Pencil, has_sel, rn_w, t)
+                rep_sf_tool_btn(mut v, "de1", "sftp:delete", "Delete", .Trash, has_sel, de_w, t)
+            }
+            if show_hint {
+                rep_sf_at(mut v, "hint", hint_x, 8.0 + 5.5, |mut v| {
+                    rep_sf_text(mut v, "h", hint, theme.small(), t.muted, .Right, hint_w + 2.0)
+                })
+            }
+        }
+        rep_sf_at(mut v, "line", 0.0, total_h - 1.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        })
+    }
+}

@@ -1,0 +1,288 @@
+/// Replica launcher / empty states (split from `shell.blood`; mirrors CppTerm
+/// `src/ui/shell.cpp:455-569`): centred tile, headline, body, primary actions, "Ctrl Shift N"
+/// hint, favourite pills (`rep_fav_pill`) and the launcher block (`rep_launcher`, fade + 6 px
+/// rise on `MOTION_RISE` when it mounts in-session).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Main launcher / empty states (`paintEmptyStates` shell.cpp:455-569)
+// ---------------------------------------------------------------------------
+
+fn rep_fav_pill(host: bloodterm.model.Host, pw: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        hover_bg: .Some(t.raised),
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline, t.panel)),
+        hover_border: .Some(rep_flat(t.hairline, t.raised)),
+        radius: 14.0,
+    })
+    v.row("fav-${host.id}", ui.Box {
+        w: .Fixed(pw),
+        h: .Fixed(28.0),
+        gap: 6.0,
+        align: .Center,
+        justify: .Start,
+        pad: ui.Insets {
+            left: 10.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+        style: st,
+    }) { mut v =>
+        rep_dot(mut v, "dot", 3.0, t.accent)
+        rep_label_w(mut v, "lbl", host.label, theme.small_medium(), t.text, .Left, pw - 26.0)
+    }
+    v.on_click(.Cmd("empty-fav:${host.id}"))
+}
+
+fn rep_launcher(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let area_w = v.width() - if collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let area_h = v.height() - theme.STATUS_H - theme.TAB_STRIP_H - rep_upd_strip_h(s)
+    let no_hosts = s.hosts.is_empty()
+    let body_w = std.num.min<f32>(440.0, area_w - 64.0)
+    let title = if no_hosts {
+        REP_LAUNCH_TITLE
+    } else {
+        REP_LAUNCH_NO_SESSION_TITLE
+    }
+    let body = if no_hosts {
+        REP_LAUNCH_BODY
+    } else {
+        REP_LAUNCH_NO_SESSION_BODY
+    }
+    let body_h = rep_wrap_h(mut v, body, theme.body(), body_w)
+    let favs: Vec<u64> = []
+    if !no_hosts {
+        for i in 0..s.hosts.len() {
+            if s.hosts[i].favorite {
+                favs.push(i)
+            }
+        }
+    }
+    let has_favs = !no_hosts && !favs.is_empty()
+    let mut_total = 64.0 + 10.0 + 27.0 + 6.0 + body_h + 10.0 + 32.0 + 7.0 + 20.0
+    if has_favs {
+        mut_total += 16.0 + 17.0 + 8.0 + 28.0
+    }
+    let top = std.num.max<f32>(16.0, (area_h - mut_total) * 0.5)
+    // Favorite pill wrapping (`shell.cpp:516-567`). Row 0 keeps the C++ quirk: `row.width`
+    // starts at labelW + 8 and the row width adds labelW + 8 again, shifting row 0 left.
+    let label_w = v.measure_text("Favorites", theme.label())
+    let pill_w: Vec<f32> = []
+    if has_favs {
+        for k in 0..favs.len() {
+            pill_w.push(32.0 + v.measure_text(s.hosts[favs[k]].label, theme.small_medium()))
+        }
+    }
+    let row_of: Vec<u64> = []
+    let pill_gap: Vec<f32> = []
+    let row_w: Vec<f32> = []
+    let rows_n = 0u64
+    if has_favs {
+        let max_w = std.num.min<f32>(520.0, area_w - 64.0)
+        let cur_r = 0u64
+        let cur_w = label_w + 8.0
+        let cur_n = 0u64
+        for i in 0..pill_w.len() {
+            let pw = pill_w[i]
+            if cur_w + 6.0 + pw > max_w && cur_n > 0u64 {
+                row_w.push(cur_w)
+                cur_r += 1u64
+                cur_w = 0.0
+                cur_n = 0u64
+            }
+            row_of.push(cur_r)
+            if cur_n == 0u64 {
+                pill_gap.push(0.0)
+            } else {
+                pill_gap.push(6.0)
+            }
+            cur_w += pill_gap[i] + pw
+            cur_n += 1u64
+        }
+        if cur_n > 0u64 {
+            row_w.push(cur_w)
+        }
+        rows_n = cur_r + 1u64
+    }
+    // Launcher reappear (last tab closed): fade + 6 px rise on `MOTION_RISE`. Its bg equals
+    // `rep-main`'s bg, so the rise leaves no edge gap. (First frame of a scene is settled.)
+    let launch_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        fade_enter: true,
+        enter_dy: 6.0,
+        transition: .Curve(MOTION_RISE.enter),
+    })
+    v.col("rep-launcher", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        align: .Center,
+        style: launch_st,
+    }) { mut v =>
+        rep_gap_h(mut v, "l-top", top)
+        v.col("l-tile", ui.Box {
+            w: .Fixed(64.0),
+            h: .Fixed(64.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+            style: v.style(ui.Style {
+                bg: .Some(t.panel),
+                radius: 18.0,
+                border_w: 1.0,
+                border: .Some(rep_flat(t.hairline, t.panel)),
+            }),
+        }) { mut v =>
+            let tile_icon: RepIcon = if no_hosts {
+                .Server
+            } else {
+                .Terminal
+            }
+            rep_icon(mut v, "l-ico", tile_icon, 28.0, t.accent_text)
+        }
+        rep_gap_h(mut v, "l-g1", 10.0)
+        rep_label_hug(mut v, "l-title", title, theme.h1(), t.text, .Center)
+        rep_gap_h(mut v, "l-g2", 6.0)
+        let body_lines = rep_wrap_split(mut v, body, theme.body(), body_w)
+        rep_text_lines(mut v, "l-body", body_lines, theme.body(), t.text_soft, .Center, body_w)
+        rep_gap_h(mut v, "l-g3", 10.0)
+        if no_hosts {
+            let w1 = rep_btn_w(mut v, "Add your first host", false, true)
+            let w2 = rep_btn_w(mut v, "Import an export", false, true)
+            v.row("l-actions", ui.Box {
+                w: .Fixed(w1 + 8.0 + w2),
+                h: .Fixed(32.0),
+                gap: 8.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_btn(
+                    mut v,
+                    "empty-add-host",
+                    "Add your first host",
+                    .Primary,
+                    t,
+                    false,
+                    true,
+                    .Some(.Plus),
+                    15.0,
+                    .Center,
+                    t.bg,
+                    w1,
+                    move .Some(.Cmd("empty-add-host")),
+                )
+                rep_btn(
+                    mut v,
+                    "empty-import",
+                    "Import an export",
+                    .Secondary,
+                    t,
+                    false,
+                    true,
+                    .Some(.Transfer),
+                    15.0,
+                    .Center,
+                    t.bg,
+                    w2,
+                    move .Some(.Cmd("empty-import")),
+                )
+            }
+            rep_gap_h(mut v, "l-g4", 7.0)
+            let kw = rep_kbd_w(mut v, "Ctrl Shift N")
+            let hint = "creates a host from anywhere"
+            let hw = v.measure_text(hint, theme.small())
+            v.row("l-hint", ui.Box {
+                w: .Fixed(kw + 7.0 + hw + 2.0),
+                h: .Fixed(20.0),
+                gap: 7.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_kbd(mut v, "l-kbd", "Ctrl Shift N", t)
+                rep_label_w(mut v, "l-hint-t", hint, theme.small(), t.muted, .Left, hw + 2.0)
+            }
+        } else {
+            let w1 = rep_btn_w(mut v, "Quick connect", false, true)
+            let w2 = rep_btn_w(mut v, "New host", false, true)
+            v.row("l-actions", ui.Box {
+                w: .Fixed(w1 + 8.0 + w2),
+                h: .Fixed(32.0),
+                gap: 8.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_btn(
+                    mut v,
+                    "empty-quick-connect",
+                    "Quick connect",
+                    .Primary,
+                    t,
+                    false,
+                    true,
+                    .Some(.Bolt),
+                    15.0,
+                    .Center,
+                    t.bg,
+                    w1,
+                    move .Some(.Cmd("empty-quick-connect")),
+                )
+                rep_btn(
+                    mut v,
+                    "empty-new-host",
+                    "New host",
+                    .Secondary,
+                    t,
+                    false,
+                    true,
+                    .Some(.Plus),
+                    15.0,
+                    .Center,
+                    t.bg,
+                    w2,
+                    move .Some(.Cmd("empty-new-host")),
+                )
+            }
+            if has_favs {
+                rep_gap_h(mut v, "fav-gap-top", 16.0)
+                for r in 0..rows_n {
+                    let add_lbl = if r == 0u64 {
+                        label_w + 8.0
+                    } else {
+                        0.0
+                    }
+                    let rw = row_w[r] + add_lbl
+                    v.row("fav-row-${r}", ui.Box {
+                        w: .Fixed(rw),
+                        h: .Fixed(28.0),
+                        gap: 0.0,
+                        align: .Center,
+                        justify: .Start,
+                    }) { mut v =>
+                        if r == 0u64 {
+                            rep_label_w(mut v, "fav-lbl", "Favorites", theme.label(), t.muted, .Left, label_w)
+                            rep_gap_w(mut v, "fav-lbl-gap", 8.0)
+                        }
+                        for i in 0..favs.len() {
+                            if row_of[i] == r {
+                                if pill_gap[i] > 0.0 {
+                                    rep_gap_w(mut v, "pg-${i}", 6.0)
+                                }
+                                rep_fav_pill(s.hosts[favs[i]], pill_w[i], t, mut v)
+                            }
+                        }
+                    }
+                    if r + 1u64 < rows_n {
+                        rep_gap_h(mut v, "fav-row-gap-${r}", 6.0)
+                    }
+                }
+            }
+        }
+    }
+}

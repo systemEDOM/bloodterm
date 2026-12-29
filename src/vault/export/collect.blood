@@ -1,0 +1,363 @@
+/// Export v1 collection: reads the vault SQLite (`rep_export_collect`) into the `ExportData`
+/// records with the exact reference ordering (`normalizeHostname` / `hostNaturalKey` /
+/// `lowerAscii` / ASCII trim and the per-section comparators) and decrypted secrets.
+/// Private row wrappers and collector error literals stay with their only user here; the
+/// record structs, constants and AAD live in `data.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Collector error literals (used only by `rep_export_collect`)
+// ---------------------------------------------------------------------------
+const EXPORT_ERR_HOST_PW: str = "Couldn't decrypt a host password for export."
+const EXPORT_ERR_KEY: str = "Couldn't decrypt an SSH key for export."
+
+// ---------------------------------------------------------------------------
+// Private row wrappers (sorting before projection)
+// ---------------------------------------------------------------------------
+/// Private row wrapper for group sorting (`ExportGroup` carries no id).
+struct ExGroupRow {
+    id: str = ""
+    name: str = ""
+    sort_order: i64 = 0
+}
+
+/// Private row wrapper so forwards can be sorted before projection.
+struct ExForwardRow {
+    sort_key: str = ""
+    forward: ExportForward = ExportForward {}
+}
+
+// ---------------------------------------------------------------------------
+// Name / ordering helpers (exact `normalizeHostname` / `hostNaturalKey` / `lowerAscii` / `trim`)
+// ---------------------------------------------------------------------------
+fn ex_is_ascii_space(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+/// ASCII-whitespace trim (`cppterm::trim`: space, \t, \n, \v, \f, \r).
+fn ex_trim_ascii(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && ex_is_ascii_space(s.byte(start)) {
+        start += 1u64
+    }
+    while end > start && ex_is_ascii_space(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+fn ex_lower_ascii(s: str) -> str {
+    bloodterm.model.lower_ascii(s)
+}
+
+/// `normalizeHostname`: trim, strip one pair of surrounding `[ ]`, strip one trailing `.`,
+/// ASCII-lowercase (matches `models/model.cpp:240-247`; note `core.normalize_hostname` does not
+/// strip brackets, so export sorting uses this local variant).
+fn ex_normalize_hostname(h: str) -> str {
+    let s = ex_trim_ascii(h)
+    if s.len() >= 2u64 && s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8 {
+        s = s[1u64..(s.len() - 1u64)].clone()
+    }
+    if !s.is_empty() && s.byte(s.len() - 1u64) == 46u8 {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    ex_lower_ascii(s)
+}
+
+fn ex_host_natural_key(hostname: str, port: u16, username: str) -> str {
+    "${ex_normalize_hostname(hostname)}|${port}|${ex_lower_ascii(ex_trim_ascii(username))}"
+}
+
+fn ex_cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn ex_group_cmp(a: ExGroupRow, b: ExGroupRow) -> std.Ordering {
+    if a.sort_order < b.sort_order {
+        .Less
+    } else if a.sort_order > b.sort_order {
+        .Greater
+    } else {
+        ex_cmp_str(ex_lower_ascii(a.name), ex_lower_ascii(b.name))
+    }
+}
+
+fn ex_host_cmp(a: ExportHost, b: ExportHost) -> std.Ordering {
+    ex_cmp_str(
+        ex_host_natural_key(a.hostname, a.port, a.username),
+        ex_host_natural_key(b.hostname, b.port, b.username),
+    )
+}
+
+fn ex_key_cmp(a: ExportKey, b: ExportKey) -> std.Ordering {
+    ex_cmp_str(a.fingerprint_sha256, b.fingerprint_sha256)
+}
+
+fn ex_known_cmp(a: ExportKnownHost, b: ExportKnownHost) -> std.Ordering {
+    let ka = "${ex_normalize_hostname(a.hostname)}|${a.port}|${a.key_type}"
+    let kb = "${ex_normalize_hostname(b.hostname)}|${b.port}|${b.key_type}"
+    ex_cmp_str(ka, kb)
+}
+
+fn ex_snippet_cmp(a: ExportSnippet, b: ExportSnippet) -> std.Ordering {
+    ex_cmp_str(ex_lower_ascii(a.name), ex_lower_ascii(b.name))
+}
+
+fn ex_forward_row_cmp(a: ExForwardRow, b: ExForwardRow) -> std.Ordering {
+    ex_cmp_str(a.sort_key, b.sort_key)
+}
+
+// ---------------------------------------------------------------------------
+// Collect from the vault (`buildExportData`)
+// ---------------------------------------------------------------------------
+/// Reads the whole vault at `dir` (SQLite) and returns the export `data` records in reference
+/// output order, with secrets decrypted using `dek` / `vault_id` (sealed-blob AADs
+/// `<vault_id>|hosts|<id>|password`, `<vault_id>|ssh_keys|<id>|private_key|passphrase`).
+///
+/// `password` is not needed here. Fails with `VaultError.Export` when a host password or key
+/// private key cannot be decrypted; an unreadable key passphrase is omitted (not an error).
+pub fn rep_export_collect(
+    dir: str,
+    vault_id: str,
+    dek: [u8; 32],
+) -> ExportData needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(db_path(dir))?
+    defer close_db(move db)
+
+    // ---- groups ----
+    let group_rows: Vec<ExGroupRow> = []
+    let grows = xquery0(mut db, "SELECT id, name, sort_order FROM groups")?
+    for r in 0..grows.len() {
+        group_rows.push(ExGroupRow {
+            id: cstr(grows, r, 0u64),
+            name: cstr(grows, r, 1u64),
+            sort_order: ci64(grows, r, 2u64),
+        })
+    }
+    group_rows.sort_by(ex_group_cmp)
+
+    // ---- ssh keys (read first: hosts reference fingerprints) ----
+    let keys: Vec<ExportKey> = []
+    let key_ids: Vec<str> = []
+    let key_fps: Vec<str> = []
+    let krows = xquery0(
+        mut db,
+        "SELECT id, name, key_type, fingerprint_sha256, public_key, has_passphrase, private_key_sealed, passphrase_sealed FROM ssh_keys",
+    )?
+    for r in 0..krows.len() {
+        let kid = cstr(krows, r, 0u64)
+        let priv_blob = cblob(krows, r, 6u64)
+        let priv_armor = match (try bloodterm.crypto.open_record_string(
+            dek,
+            vault_id,
+            "ssh_keys",
+            kid,
+            "private_key",
+            priv_blob,
+        )) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Export(EXPORT_ERR_KEY)
+        }
+        let passphrase: Option<str> = .None
+        if ci64(krows, r, 5u64) != 0i64 {
+            let pp_blob = cblob(krows, r, 7u64)
+            match (try bloodterm.crypto.open_record_string(
+                dek,
+                vault_id,
+                "ssh_keys",
+                kid,
+                "passphrase",
+                pp_blob,
+            )) {
+                .Ok(v) => passphrase = .Some(v)
+                .Err(_) => ()
+            }
+        }
+        let fp = cstr(krows, r, 3u64)
+        keys.push(ExportKey {
+            name: cstr(krows, r, 1u64),
+            key_type: cstr(krows, r, 2u64),
+            fingerprint_sha256: fp.clone(),
+            public_key: cstr(krows, r, 4u64),
+            private_key_openssh: priv_armor,
+            passphrase,
+        })
+        key_ids.push(kid)
+        key_fps.push(fp)
+    }
+    keys.sort_by(ex_key_cmp)
+
+    // ---- hosts ----
+    let hosts: Vec<ExportHost> = []
+    let hrows = xquery0(
+        mut db,
+        "SELECT id, label, hostname, port, username, auth_method, key_id, group_id, tags, favorite, notes, password_sealed FROM hosts",
+    )?
+    for r in 0..hrows.len() {
+        let host_id = cstr(hrows, r, 0u64)
+        let auth_method = cstr(hrows, r, 5u64)
+        let key_id = cstr(hrows, r, 6u64)
+        let group_id = cstr(hrows, r, 7u64)
+
+        // key_fingerprint: key auth -> referenced key's fingerprint, else null.
+        let key_fp: Option<str> = .None
+        if auth_method == "key" && !key_id.is_empty() {
+            let i: u64 = 0u64
+            while i < key_ids.len() {
+                if key_ids[i] == key_id {
+                    key_fp = .Some(key_fps[i].clone())
+                    break
+                }
+                i += 1u64
+            }
+        }
+        // group: name of the host's group, else null.
+        let group_name: Option<str> = .None
+        if !group_id.is_empty() {
+            let i: u64 = 0u64
+            while i < group_rows.len() {
+                if group_rows[i].id == group_id {
+                    group_name = .Some(group_rows[i].name.clone())
+                    break
+                }
+                i += 1u64
+            }
+        }
+        // password: only password-auth hosts with a sealed blob; decrypted plaintext.
+        let password: Option<str> = .None
+        let pw_blob = cblob(hrows, r, 11u64)
+        if auth_method == "password" && pw_blob.len() > 0u64 {
+            let pw = match (try bloodterm.crypto.open_record_string(
+                dek,
+                vault_id,
+                "hosts",
+                host_id,
+                "password",
+                pw_blob,
+            )) {
+                .Ok(v) => v
+                .Err(_) => fail VaultError.Export(EXPORT_ERR_HOST_PW)
+            }
+            password = .Some(pw)
+        }
+        hosts.push(ExportHost {
+            label: cstr(hrows, r, 1u64),
+            hostname: cstr(hrows, r, 2u64),
+            port: ci64(hrows, r, 3u64).to_u16(),
+            username: cstr(hrows, r, 4u64),
+            auth_method,
+            key_fingerprint: key_fp,
+            group: group_name,
+            tags: parse_tag_json(cstr(hrows, r, 8u64)),
+            favorite: ci64(hrows, r, 9u64) != 0i64,
+            notes: cstr(hrows, r, 10u64),
+            password,
+        })
+    }
+    hosts.sort_by(ex_host_cmp)
+
+    // ---- known hosts ----
+    let known_hosts: Vec<ExportKnownHost> = []
+    let khrows = xquery0(
+        mut db,
+        "SELECT hostname, port, key_type, public_key, fingerprint_sha256 FROM known_hosts",
+    )?
+    for r in 0..khrows.len() {
+        known_hosts.push(ExportKnownHost {
+            hostname: cstr(khrows, r, 0u64),
+            port: ci64(khrows, r, 1u64).to_u16(),
+            key_type: cstr(khrows, r, 2u64),
+            public_key: cstr(khrows, r, 3u64),
+            fingerprint_sha256: cstr(khrows, r, 4u64),
+        })
+    }
+    known_hosts.sort_by(ex_known_cmp)
+
+    // ---- snippets ----
+    let snippets: Vec<ExportSnippet> = []
+    let srows = xquery0(mut db, "SELECT name, command, description FROM snippets")?
+    for r in 0..srows.len() {
+        snippets.push(ExportSnippet {
+            name: cstr(srows, r, 0u64),
+            command: cstr(srows, r, 1u64),
+            description: cstr(srows, r, 2u64),
+        })
+    }
+    snippets.sort_by(ex_snippet_cmp)
+
+    // ---- port forwards (embedded host; rules with a missing host are skipped) ----
+    let fwd_rows: Vec<ExForwardRow> = []
+    let frows = xquery0(
+        mut db,
+        "SELECT host_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start FROM port_forwards",
+    )?
+    for r in 0..frows.len() {
+        let host_id = cstr(frows, r, 0u64)
+        let hrows_f = xquery(
+            mut db,
+            "SELECT hostname, port, username FROM hosts WHERE id = ?",
+            [bsqlite.OwnedVal.text(host_id)],
+        )?
+        if hrows_f.len() == 0u64 {
+            continue
+        }
+        let h_hostname = cstr(hrows_f, 0u64, 0u64)
+        let h_port = ci64(hrows_f, 0u64, 1u64).to_u16()
+        let h_username = cstr(hrows_f, 0u64, 2u64)
+        let kind = cstr(frows, r, 2u64)
+        let bind_host = cstr(frows, r, 3u64)
+        let bind_port = ci64(frows, r, 4u64).to_u16()
+        // DB CHECK: dynamic => targets NULL; local/remote => both NOT NULL.
+        let is_dynamic = kind == "dynamic"
+        let target_host: Option<str> = if is_dynamic {
+            .None
+        } else {
+            .Some(cstr(frows, r, 5u64))
+        }
+        let target_port: Option<u16> = if is_dynamic {
+            .None
+        } else {
+            .Some(ci64(frows, r, 6u64).to_u16())
+        }
+        let sort_key = "${ex_host_natural_key(h_hostname, h_port, h_username)}|${kind}|${ex_lower_ascii(bind_host)}|${bind_port}"
+        fwd_rows.push(ExForwardRow {
+            sort_key,
+            forward: ExportForward {
+                host: ExportForwardHost {
+                    hostname: h_hostname,
+                    port: h_port,
+                    username: h_username,
+                },
+                name: cstr(frows, r, 1u64),
+                kind,
+                bind_host,
+                bind_port,
+                target_host,
+                target_port,
+                auto_start: ci64(frows, r, 7u64) != 0i64,
+            },
+        })
+    }
+    fwd_rows.sort_by(ex_forward_row_cmp)
+
+    // ---- project ----
+    let out = ExportData {}
+    for g in group_rows {
+        out.groups.push(ExportGroup { name: g.name.clone(), sort_order: g.sort_order })
+    }
+    out.hosts = hosts
+    out.ssh_keys = keys
+    out.known_hosts = known_hosts
+    out.snippets = snippets
+    for f in fwd_rows {
+        out.port_forwards.push(f.forward.clone())
+    }
+    out
+}

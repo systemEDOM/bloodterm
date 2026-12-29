@@ -1,0 +1,139 @@
+/// Port forwarding rule CRUD.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Port forwards
+// ---------------------------------------------------------------------------
+pub fn list_forwards(
+    s: VaultSession,
+)-> Vec<bloodterm.model.PortForward> needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery0(
+        mut db,
+        "SELECT id, host_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start, created_at, updated_at FROM port_forwards ORDER BY name",
+    )?
+    let out: Vec<bloodterm.model.PortForward> = []
+    for r in 0..rows.len() {
+        out.push(bloodterm.model.PortForward {
+            id: cstr(rows, r, 0u64),
+            host_id: cstr(rows, r, 1u64),
+            name: cstr(rows, r, 2u64),
+            kind: bloodterm.model.ForwardKind.from_str(cstr(
+                            rows,
+                            r,
+                            3u64,
+                        )),
+            bind_host: cstr(rows, r, 4u64),
+            bind_port: ci64(rows, r, 5u64).to_u16(),
+            target_host: cstr(rows, r, 6u64),
+            target_port: ci64(rows, r, 7u64).to_u16(),
+            auto_start: ci64(rows, r, 8u64) != 0i64,
+            created_at: ci64(rows, r, 9u64),
+            updated_at: ci64(rows, r, 10u64),
+        })
+    }
+    out
+}
+
+pub fn save_forward(
+    s: VaultSession,
+    id: str,
+    input: bloodterm.model.PortForwardInput,
+) -> bloodterm.model.PortForward needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { VaultError } {
+    let norm = match (try bloodterm.model.normalize_port_forward_input(input)) {
+        .Ok(v) => v
+        .Err(e) => fail VaultError.InvalidInput(core_text(e))
+    }
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let now = bloodterm.model.now_millis()
+    let fid = if id.is_empty() {
+        match (try bloodterm.model.new_id()) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Io
+        }
+    } else {
+        id.clone()
+    }
+    let th = if norm.kind is .Dynamic {
+        bsqlite.OwnedVal.Null
+    } else {
+        bsqlite.OwnedVal.text(norm.target_host)
+    }
+    let tp = if norm.kind is .Dynamic {
+        bsqlite.OwnedVal.Null
+    } else {
+        bsqlite.OwnedVal.Int(norm.target_port.to_i64())
+    }
+    if id.is_empty() {
+        let _ = xrun(
+            mut db,
+            "INSERT INTO port_forwards (id, host_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(fid),
+                bsqlite.OwnedVal.text(norm.host_id),
+                bsqlite.OwnedVal.text(norm.name),
+                bsqlite.OwnedVal.text(norm.kind.as_str()),
+                bsqlite.OwnedVal.text(norm.bind_host),
+                bsqlite.OwnedVal.Int(
+                    norm.bind_port.to_i64(),
+                ),
+                th,
+                tp,
+                bsqlite.OwnedVal.bool(norm.auto_start),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+    } else {
+        let _ = xrun(
+            mut db,
+            "UPDATE port_forwards SET host_id = ?, name = ?, kind = ?, bind_host = ?, bind_port = ?, target_host = ?, target_port = ?, auto_start = ?, updated_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(norm.host_id),
+                bsqlite.OwnedVal.text(norm.name),
+                bsqlite.OwnedVal.text(norm.kind.as_str()),
+                bsqlite.OwnedVal.text(norm.bind_host), bsqlite.OwnedVal.Int(
+                    norm.bind_port.to_i64(),
+                ), th, tp,
+                bsqlite.OwnedVal.bool(norm.auto_start),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(fid),
+            ],
+        )?
+    }
+    bloodterm.model.PortForward {
+        id: fid,
+        host_id: norm.host_id,
+        name: norm.name,
+        kind: norm.kind,
+        bind_host: norm.bind_host,
+        bind_port: norm.bind_port,
+        target_host: if norm.kind is .Dynamic {
+                    ""
+                } else {
+                    norm.target_host
+                },
+        target_port: if norm.kind is .Dynamic {
+                    0u16
+                } else {
+                    norm.target_port
+                },
+        auto_start: norm.auto_start,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn delete_forward(s: VaultSession, id: str) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(mut db, "DELETE FROM port_forwards WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+}

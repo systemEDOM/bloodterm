@@ -1,0 +1,305 @@
+/// Replica auth — left brand panel (split from `auth.blood`): `drawAuthLeft` panel with the
+/// wordmark row, masthead, operator-log transcript card (prompt + key/value lines) and footer.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Left brand panel (CppTerm `drawAuthLeft`): term_bg, 1 px term_line divider at x = w-1,
+// padX 40 / padTop 30 / padBottom 26. Top row (y 30): wordmark BRAND + "by OmSoft" LABEL +
+// right meta MONO_MICRO. Footer (y = h-43): tagline SMALL + version MONO_MICRO. Body column
+// vertically centred between y 52 and h-43: mark 54 (+22), masthead 108 (+22), card 210.
+// ---------------------------------------------------------------------------
+
+fn rep_auth_left(s: RepState, t: theme.Palette, left_w: f32, vh: f32, mut v: ui.View<RepMsg>) {
+    let live = !s.demo
+    // C++ draws the right-aligned top meta / footer version in a rect that ends 2 px past
+    // `leftW - padX`; the padded content span is therefore [37, leftW - 38].
+    let span_w = left_w - 75.0
+    let inner_w = left_w - 80.0
+    let card_w = std.num.min<f32>(470.0, inner_w)
+    let body_h = 54.0 + 22.0 + 108.0 + 22.0 + 210.0
+    let area_top = 52.0
+    let area_bottom = vh - 43.0
+    let gap_top = std.num.max<f32>(0.0, (area_bottom - area_top - body_h) * 0.5)
+    v.stack("auth-left", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+    }) { mut v =>
+        v.col("left-pad", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fill,
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 37.0,
+                top: 30.0,
+                right: 38.0,
+                bottom: 26.0,
+            },
+        }) { mut v =>
+            rep_auth_left_top(live, t, span_w, mut v)
+            rep_gap_h(mut v, "left-gap", gap_top)
+            v.col("left-body", ui.Box {
+                w: .Fixed(span_w),
+                h: .Hug,
+                gap: 22.0,
+                align: .Start,
+            }) { mut v =>
+                // Brand mark 54x54 at x = padX - 3 = 37.
+                v.col("mark-row", ui.Box {
+                    w: .Fixed(span_w),
+                    h: .Hug,
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_brand_mark(mut v, "mark", 54.0, t.brand, t.text)
+                }
+                // Masthead: HERO lines + 8 + H2 subtitle, at x = padX = 40.
+                v.col("mast", ui.Box {
+                    w: .Fixed(span_w),
+                    h: .Hug,
+                    gap: 0.0,
+                    align: .Start,
+                    pad: ui.Insets {
+                        left: 3.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    let f = theme.hero()
+                    let hl1_w = v.measure_text("A ", f)
+                    let hl2_t = "for the servers you run."
+                    let hl2_w = std.num.max<f32>(inner_w, v.measure_text(hl2_t, f) + 2.0)
+                    let sub_t = "Your infrastructure, in your hands."
+                    let sub_w = std.num.max<f32>(inner_w, v.measure_text(sub_t, theme.h2()) + 2.0)
+                    v.row("hl1", ui.Box {
+                        w: .Hug,
+                        h: .Fixed(40.0),
+                        gap: 0.0,
+                        align: .Center,
+                    }) { mut v =>
+                        let wa = hl1_w
+                        let wq = v.measure_text("quiet", f)
+                        let ww = v.measure_text(" workspace", f)
+                        rep_label_w(mut v, "a", "A ", f, t.text, .Left, wa)
+                        rep_label_w(mut v, "quiet", "quiet", f, t.accent_text, .Left, wq)
+                        rep_label_w(mut v, "ws", " workspace", f, t.text, .Left, ww + 2.0)
+                    }
+                    // Fixed lines like C++ `drawText(...)` without Wrap: at the 960 px minimum the
+                    // second line runs past the 352 px text column but stays inside the panel.
+                    rep_label_w(mut v, "hl2", hl2_t, f, t.text, .Left, hl2_w)
+                    rep_gap_h(mut v, "hg", 8.0)
+                    rep_label_w(mut v, "sub", sub_t, theme.h2(), t.term_dim, .Left, sub_w)
+                }
+                // Transcript card at x = padX = 40.
+                v.row("card-row", ui.Box {
+                    w: .Fixed(span_w),
+                    h: .Hug,
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 3.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_auth_card(card_w, card_w - 32.0, t, mut v)
+                }
+            }
+            v.space()
+            rep_auth_left_foot(t, span_w, mut v)
+        }
+        // 1 px term_line divider at the panel's right edge.
+        v.row("left-div", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fill,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: left_w - 1.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("left-line", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fill,
+                style: v.style(ui.Style { bg: .Some(t.term_line) }),
+            })
+        }
+    }
+}
+
+/// Top row (y 30, BRAND line height 22): "BloodTerm" BRAND term_white, "by OmSoft" LABEL
+/// term_dim 6 px after the wordmark, version meta MONO_MICRO term_dim right-aligned.
+fn rep_auth_left_top(live: bool, t: theme.Palette, span_w: f32, mut v: ui.View<RepMsg>) {
+    let meta = if live {
+        "v0.2 · local vault"
+    } else {
+        "v0.2 · demo"
+    }
+    v.row("left-top", ui.Box {
+        w: .Fixed(span_w),
+        h: .Fixed(22.0),
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", 3.0)
+        let bw = v.measure_text("BloodTerm", theme.brand())
+        rep_label_w(mut v, "word", "BloodTerm", theme.brand(), t.term_white, .Left, bw)
+        rep_gap_w(mut v, "g1", 6.0)
+        let cw = v.measure_text("by OmSoft", theme.label())
+        rep_label_w(mut v, "by", "by OmSoft", theme.label(), t.term_dim, .Left, cw + 2.0)
+        v.space()
+        let mw = v.measure_text(meta, theme.mono_micro())
+        v.col("meta-col", ui.Box {
+            w: .Fixed(mw + 2.0),
+            h: .Fixed(22.0),
+            gap: 0.0,
+            align: .End,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 3.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "t", meta, theme.mono_micro(), t.term_dim, .Right, mw + 2.0)
+        }
+    }
+}
+
+/// Footer (y = h - 43): "Local-first · Open source · No telemetry" SMALL term_dim left,
+/// version MONO_MICRO term_dim right-aligned.
+fn rep_auth_left_foot(t: theme.Palette, span_w: f32, mut v: ui.View<RepMsg>) {
+    let tag = "Local-first · Open source · No telemetry"
+    let fw = v.measure_text(tag, theme.small())
+    let vw_ = v.measure_text(REP_AUTH_VERSION, theme.mono_micro())
+    v.row("left-foot", ui.Box {
+        w: .Fixed(span_w),
+        h: .Fixed(17.0),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", 3.0)
+        rep_label_w(mut v, "fl", tag, theme.small(), t.term_dim, .Left, fw + 2.0)
+        v.space()
+        rep_label_w(mut v, "fv", REP_AUTH_VERSION, theme.mono_micro(), t.term_dim, .Right, vw_ + 2.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator-log transcript card: w = min(470, leftW-80), h 210, R_LG, term_bg_soft fill,
+// 1 px term_line border, pad 16; six MONO 12/18 lines (7 px gaps), 3 px spacer, prompt line.
+// ---------------------------------------------------------------------------
+
+fn rep_auth_card(card_w: f32, inner_w: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    v.col("card", ui.Box {
+        w: .Fixed(card_w),
+        h: .Fixed(210.0),
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets {
+            left: 16.0,
+            top: 16.0,
+            right: 16.0,
+            bottom: 16.0,
+        },
+        style: v.style(ui.Style {
+            bg: .Some(t.term_bg_soft),
+            radius: theme.R_LG,
+            border_w: 1.0,
+            border: .Some(t.term_line),
+        }),
+    }) { mut v =>
+        v.col("log", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Hug,
+            gap: 7.0,
+            align: .Start,
+        }) { mut v =>
+            rep_auth_prompt("l1", "bloodterm status", false, t, mut v)
+            rep_auth_kv("l2", "vault", "encrypted on this device", t.term_green, t, mut v)
+            rep_auth_kv("l3", "sync", "none, by design", t.term_cyan, t, mut v)
+            rep_auth_kv("l4", "telemetry", "off", t.term_cyan, t, mut v)
+            rep_auth_kv("l5", "host keys", "checked before every session", t.term_green, t, mut v)
+            rep_auth_kv("l6", "secrets", "never printed, never logged", t.term_fg, t, mut v)
+            v.col("tail", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                rep_sp(mut v, "sp3", 1.0, 3.0)
+                rep_auth_prompt("l7", "", true, t, mut v)
+            }
+        }
+    }
+}
+
+/// Prompt line: ops@laptop (ops/laptop MonoBold term_green; @ and : term_dim) : ~ (term_cyan)
+/// "$ " (term_fg) + optional command (term_white) + optional 8x15 term_cursor block cursor
+/// (R 1.5) centred on the 18 px line. The Hug row's width is the prompt advance.
+fn rep_auth_prompt(key: str, cmd: str, with_cursor: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let fb = theme.mono_bold()
+    let f = theme.mono()
+    v.row(key, ui.Box {
+        w: .Hug,
+        h: .Fixed(18.0),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        let w1 = v.measure_text("ops", fb)
+        let w2 = v.measure_text("@", f)
+        let w3 = v.measure_text("laptop", fb)
+        let w4 = v.measure_text(":", f)
+        let w5 = v.measure_text("~", f)
+        let w6 = v.measure_text("$ ", f)
+        rep_label_w(mut v, "p1", "ops", fb, t.term_green, .Left, w1)
+        rep_label_w(mut v, "p2", "@", f, t.term_dim, .Left, w2)
+        rep_label_w(mut v, "p3", "laptop", fb, t.term_green, .Left, w3)
+        rep_label_w(mut v, "p4", ":", f, t.term_dim, .Left, w4)
+        rep_label_w(mut v, "p5", "~", f, t.term_cyan, .Left, w5)
+        rep_label_w(mut v, "p6", "$ ", f, t.term_fg, .Left, w6)
+        if !cmd.is_empty() {
+            let wc = v.measure_text(cmd, f)
+            rep_label_w(mut v, "cmd", cmd, f, t.term_white, .Left, wc + 2.0)
+        }
+        if with_cursor {
+            v.rect("cur", ui.Box {
+                w: .Fixed(8.0),
+                h: .Fixed(15.0),
+                style: v.style(ui.Style {
+                    bg: .Some(t.term_cursor),
+                    radius: 1.5,
+                }),
+            })
+        }
+    }
+}
+
+/// Key/value transcript line: key padded to 13 chars + 2 spaces in MONO term_dim, value at the
+/// next column in `val_col`.
+fn rep_auth_kv(key: str, k: str, val: str, val_col: ui.Color, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let f = theme.mono()
+    let padded = rep_auth_pad_right(k, 13u64)
+    let kfull = "${padded}  "
+    v.row(key, ui.Box {
+        w: .Hug,
+        h: .Fixed(18.0),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        let kw = v.measure_text(kfull, f)
+        rep_label_w(mut v, "k", kfull, f, t.term_dim, .Left, kw)
+        let vw_ = v.measure_text(val, f)
+        rep_label_w(mut v, "v", val, f, val_col, .Left, vw_ + 2.0)
+    }
+}

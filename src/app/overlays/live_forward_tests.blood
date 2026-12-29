@@ -1,0 +1,502 @@
+/// Phase 1 forwarding integration tests: live overlay handlers (`!s.demo`) write forwarding
+/// rules through the real vault (`save_forward` / `delete_forward`), reload state, and leave the
+/// form, `s.forwards` and `s.fwd_running` untouched on errors. Uses a temp vault per test; no
+/// network connections are attempted.
+namespace bloodterm
+
+fn rep_lf_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rep_lf_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+/// Id of the newest toast (0 when none). The toast list is a 4-item ring, so "no new toast" is
+/// checked by comparing this id rather than the list length.
+fn rep_lf_last_toast_id(s: RepState) -> u64 {
+    if s.toasts.is_empty() {
+        0u64
+    } else {
+        s.toasts[s.toasts.len() - 1u64].id
+    }
+}
+
+fn rep_lf_find(xs: Vec<bloodterm.model.PortForward>, id: str) -> i64 {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Boots a live state on a fresh temp vault with one host ("bastion"), unlocks it and reloads.
+/// Returns the seeded host id.
+fn rep_lf_seed(mut s: RepState, dir: str) -> str needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    rep_live_boot_at(mut s, dir)
+    let res = bloodterm.vault.create_vault(dir, "correct-horse-12345")?
+    s.vault_id = res.vault_id.clone()
+    s.dek = res.dek
+    res.close()
+    s.mode = .Unlocked
+    rep_live_reload(mut s)
+    let vs = rep_vault_session(s)
+    let h = bloodterm.vault.save_host(
+        vs,
+        "",
+        bloodterm.model.HostInput {
+            label: "bastion",
+            hostname: "10.0.0.5",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Password,
+        },
+        "s3cret",
+        false,
+    )?
+    rep_live_reload(mut s)
+    h.id.clone()
+}
+
+/// A temp vault path that does not exist, used to force vault failures while `mode` is Locked.
+fn rep_lf_missing_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lf-missing-${tag}-${bloodterm.model.now_millis()}"
+}
+
+test "rep live forwarding save edit delete" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lf-fwd-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        let hid = rep_lf_seed(mut s, dir.clone())?
+        assert s.demo == false
+        assert s.hosts.len() == 1u64
+        assert s.forwards.len() == 0u64
+
+        // Open the forwarding dialog in live mode.
+        rep_lf_cmd(mut s, "tool-forwards")
+        assert s.overlay is .Forwarding
+        assert s.fwd.form_open == false
+
+        // --- Save a new local rule via the form + submit id: vault row + reload + toast ---
+        rep_lf_cmd(mut s, "fwd:new")
+        assert s.fwd.form_open
+        assert s.fwd.host_id == hid
+        rep_edit(mut s, "fwd:name", "Grafana local")
+        rep_edit(mut s, "fwd:bind-host", "127.0.0.1")
+        rep_edit(mut s, "fwd:bind-port", "3001")
+        rep_edit(mut s, "fwd:target-host", "10.24.30.5")
+        rep_edit(mut s, "fwd:target-port", "3000")
+        rep_lf_cmd(mut s, "fwd:auto-form")
+        assert s.fwd.auto_start
+        rep_lf_cmd(mut s, "submit:fwd:name")
+        assert s.overlay is .Forwarding
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert s.fwd.confirm_delete == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lf_last_toast(s) == "Forward rule saved"
+        assert s.forwards.len() == 1u64
+        let fw = s.forwards[0u64].clone()
+        assert fw.id.len() == 36u64
+        assert fw.host_id == hid
+        assert fw.name == "Grafana local"
+        assert fw.kind is .Local
+        assert fw.bind_host == "127.0.0.1"
+        assert fw.bind_port == 3001u16
+        assert fw.target_host == "10.24.30.5"
+        assert fw.target_port == 3000u16
+        assert fw.auto_start
+        let fid = fw.id.clone()
+        let vf = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf.len() == 1u64
+        assert vf[0u64].id == fid
+        assert vf[0u64].host_id == hid
+        assert vf[0u64].name == "Grafana local"
+        assert vf[0u64].kind is .Local
+        assert vf[0u64].bind_host == "127.0.0.1"
+        assert vf[0u64].bind_port == 3001u16
+        assert vf[0u64].target_host == "10.24.30.5"
+        assert vf[0u64].target_port == 3000u16
+        assert vf[0u64].auto_start
+
+        // --- Edit existing rule: same id updated in place (no duplicate) ---
+        rep_lf_cmd(mut s, "fwd:edit:${fid}")
+        assert s.overlay is .Forwarding
+        assert s.fwd.form_open
+        assert s.fwd.editing_id == fid
+        assert s.fwd.name == "Grafana local"
+        assert s.fwd.kind == "local"
+        assert s.fwd.bind_host == "127.0.0.1"
+        assert s.fwd.bind_port == "3001"
+        assert s.fwd.target_host == "10.24.30.5"
+        assert s.fwd.target_port == "3000"
+        assert s.fwd.host_id == hid
+        assert s.fwd.auto_start
+        rep_edit(mut s, "fwd:name", "Grafana read")
+        rep_edit(mut s, "fwd:bind-port", "3002")
+        rep_edit(mut s, "fwd:target-host", "10.24.30.6")
+        rep_edit(mut s, "fwd:target-port", "3001")
+        rep_lf_cmd(mut s, "fwd:auto-form")
+        assert !s.fwd.auto_start
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert rep_lf_last_toast(s) == "Forward rule saved"
+        assert s.forwards.len() == 1u64
+        assert s.forwards[0u64].id == fid
+        assert s.forwards[0u64].name == "Grafana read"
+        assert s.forwards[0u64].bind_port == 3002u16
+        assert s.forwards[0u64].target_host == "10.24.30.6"
+        assert s.forwards[0u64].target_port == 3001u16
+        assert s.forwards[0u64].auto_start == false
+        let vf2 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf2.len() == 1u64
+        assert vf2[0u64].id == fid
+        assert vf2[0u64].name == "Grafana read"
+        assert vf2[0u64].bind_port == 3002u16
+        assert vf2[0u64].target_host == "10.24.30.6"
+        assert vf2[0u64].target_port == 3001u16
+        assert vf2[0u64].auto_start == false
+
+        // Editing a running rule keeps its running id (phase 2 reconciles the listener) and the
+        // vault row follows the edit.
+        s.fwd_running = [fid.clone()]
+        rep_lf_cmd(mut s, "fwd:edit:${fid}")
+        rep_edit(mut s, "fwd:bind-port", "3003")
+        rep_lf_cmd(mut s, "fwd:save")
+        assert rep_list_has(s.fwd_running, fid.clone())
+        assert s.forwards[0u64].id == fid
+        assert s.forwards[0u64].bind_port == 3003u16
+        let vf2b = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf2b.len() == 1u64
+        assert vf2b[0u64].bind_port == 3003u16
+        s.fwd_running = []
+
+        // --- Dynamic rule: empty name falls back to bindHost:bindPort, target fields zeroed ---
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_lf_cmd(mut s, "fwd:kind:2")
+        assert s.fwd.kind == "dynamic"
+        rep_edit(mut s, "fwd:bind-port", "1080")
+        rep_edit(mut s, "fwd:target-host", "ignored")
+        rep_edit(mut s, "fwd:target-port", "bogus")
+        rep_lf_cmd(mut s, "fwd:save")
+        assert rep_lf_last_toast(s) == "Forward rule saved"
+        assert s.forwards.len() == 2u64
+        let didx = -1i64
+        let di = 0u64
+        while di < s.forwards.len() {
+            if s.forwards[di].kind is .Dynamic {
+                didx = di.to_i64()
+            }
+            di += 1u64
+        }
+        assert didx >= 0i64
+        let df = s.forwards[didx.to_u64()].clone()
+        assert df.name == "127.0.0.1:1080"
+        assert df.host_id == hid
+        assert df.kind is .Dynamic
+        assert df.bind_host == "127.0.0.1"
+        assert df.bind_port == 1080u16
+        assert df.target_host == ""
+        assert df.target_port == 0u16
+        assert df.auto_start == false
+        let did = df.id.clone()
+        let vf3 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf3.len() == 2u64
+        let vdi = rep_lf_find(vf3, did.clone())
+        assert vdi >= 0i64
+        assert vf3[vdi.to_u64()].name == "127.0.0.1:1080"
+        assert vf3[vdi.to_u64()].kind is .Dynamic
+        assert vf3[vdi.to_u64()].bind_port == 1080u16
+        assert vf3[vdi.to_u64()].target_host == ""
+        assert vf3[vdi.to_u64()].target_port == 0u16
+        assert vf3[vdi.to_u64()].host_id == hid
+
+        // --- Existing form validation: errors keep the form open, no toast, vault untouched ---
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Bad rule")
+        rep_edit(mut s, "fwd:bind-host", "  ")
+        rep_edit(mut s, "fwd:bind-port", "99999")
+        rep_edit(mut s, "fwd:target-host", "")
+        rep_edit(mut s, "fwd:target-port", "0")
+        s.fwd.host_id = ""
+        let tid0 = rep_lf_last_toast_id(s)
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_bind_host == "Enter a bind address."
+        assert s.fwd.err_bind_port == "Use a port between 1 and 65535."
+        assert s.fwd.err_target_host == "Enter the destination host."
+        assert s.fwd.err_target_port == "Use a port between 1 and 65535."
+        assert s.fwd.err_host == "Choose the host that carries this tunnel."
+        assert s.fwd.err_name == ""
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+        // Unknown host id (not in s.hosts) is rejected before the vault too.
+        rep_edit(mut s, "fwd:name", "Orphan rule")
+        rep_edit(mut s, "fwd:bind-host", "127.0.0.1")
+        rep_edit(mut s, "fwd:bind-port", "9100")
+        rep_edit(mut s, "fwd:target-host", "10.0.0.9")
+        rep_edit(mut s, "fwd:target-port", "9100")
+        s.fwd.host_id = "bogus-host"
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_host == "Choose the host that carries this tunnel."
+        assert s.fwd.err_name == ""
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+        // Long name.
+        rep_lf_cmd(mut s, "fwd:new")
+        let long_name = std.text.Builder.new()
+        let li = 0u64
+        while li < 201u64 {
+            long_name.push_byte(120u8)
+            li += 1u64
+        }
+        rep_edit(mut s, "fwd:name", long_name.finish())
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_name == "Keep the rule name under 200 characters."
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+
+        // --- Vault InvalidInput mapping: the message lands on the field it names ---
+        // Name with a control character -> err_name.
+        rep_lf_cmd(mut s, "fwd:new")
+        let ctl = std.text.Builder.new()
+        ctl.push_byte(98u8)
+        ctl.push_byte(7u8)
+        ctl.push_byte(120u8)
+        rep_edit(mut s, "fwd:name", ctl.finish())
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_name == "forward name cannot contain control characters"
+        assert s.fwd.err_bind_host == ""
+        assert s.fwd.err_target_host == ""
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+        // Bind host with a space -> err_bind_host (target stays clean).
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Bad bind")
+        rep_edit(mut s, "fwd:bind-host", "bad host")
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_bind_host == "binding/target host contains invalid characters"
+        assert s.fwd.err_target_host == ""
+        assert s.fwd.err_name == ""
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+        // Target host with '@' -> err_target_host (bind host now valid).
+        rep_edit(mut s, "fwd:bind-host", "127.0.0.1")
+        rep_edit(mut s, "fwd:target-host", "bad@host")
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_bind_host == ""
+        assert s.fwd.err_target_host == "binding/target host contains invalid characters"
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+        // Empty name whose fallback `${bind_host}:${bind_port}` exceeds 200 characters.
+        rep_lf_cmd(mut s, "fwd:new")
+        let long_host = std.text.Builder.new()
+        let hi = 0u64
+        while hi < 205u64 {
+            long_host.push_byte(97u8)
+            hi += 1u64
+        }
+        rep_edit(mut s, "fwd:bind-host", long_host.finish())
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_name == "forward name must be at most 200 characters"
+        assert rep_lf_last_toast_id(s) == tid0
+        assert s.forwards.len() == 2u64
+
+        // --- Vault infrastructure failure on save: danger toast, form stays open, list intact ---
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Will fail")
+        rep_edit(mut s, "fwd:bind-host", "127.0.0.1")
+        rep_edit(mut s, "fwd:bind-port", "9100")
+        rep_edit(mut s, "fwd:target-host", "10.0.0.9")
+        rep_edit(mut s, "fwd:target-port", "9100")
+        let real_dir = s.data_dir.clone()
+        let keep_mode = s.mode
+        s.data_dir = rep_lf_missing_dir("save")
+        s.mode = .Locked
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.editing_id == ""
+        assert s.forwards.len() == 2u64
+        assert rep_lf_last_toast_id(s) != tid0
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lf_last_toast(s) == "Couldn't save the forward rule: Couldn't read or write the vault file."
+        assert s.fwd.err_name == ""
+        assert s.fwd.err_bind_host == ""
+        assert s.fwd.err_host == ""
+        s.data_dir = real_dir.clone()
+        s.mode = keep_mode
+        rep_lf_cmd(mut s, "fwd:cancel")
+        assert s.fwd.form_open == false
+        let vf4 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf4.len() == 2u64
+
+        // --- fwd:auto:<id> persists the toggled auto_start through the vault ---
+        let ix1 = rep_lf_find(s.forwards, fid.clone()).to_u64()
+        assert s.forwards[ix1].auto_start == false
+        let tid1 = rep_lf_last_toast_id(s)
+        rep_lf_cmd(mut s, "fwd:auto:${fid}")
+        assert rep_lf_last_toast_id(s) == tid1
+        assert s.forwards[rep_lf_find(s.forwards, fid.clone()).to_u64()].auto_start
+        let vf5 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        let vi5 = rep_lf_find(vf5, fid.clone())
+        assert vi5 >= 0i64
+        assert vf5[vi5.to_u64()].auto_start
+        rep_lf_cmd(mut s, "fwd:auto:${fid}")
+        assert rep_lf_last_toast_id(s) == tid1
+        assert !s.forwards[rep_lf_find(s.forwards, fid.clone()).to_u64()].auto_start
+        let vf6 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert !vf6[rep_lf_find(vf6, fid.clone()).to_u64()].auto_start
+        // Unknown rule id: nothing changes, no toast.
+        rep_lf_cmd(mut s, "fwd:auto:nope")
+        assert rep_lf_last_toast_id(s) == tid1
+        // Vault failure on the toggle: danger toast and the in-memory flag stays as it was.
+        s.data_dir = rep_lf_missing_dir("auto")
+        s.mode = .Locked
+        rep_lf_cmd(mut s, "fwd:auto:${fid}")
+        assert rep_lf_last_toast_id(s) != tid1
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lf_last_toast(s) == "Couldn't update the forward rule: Couldn't read or write the vault file."
+        assert !s.forwards[rep_lf_find(s.forwards, fid.clone()).to_u64()].auto_start
+        s.data_dir = real_dir.clone()
+        s.mode = keep_mode
+
+        // --- Delete error path: vault failure keeps rule, form, editing id and running id ---
+        s.fwd_running = [fid.clone()]
+        rep_lf_cmd(mut s, "fwd:edit:${fid}")
+        rep_lf_cmd(mut s, "fwd:delete-ask")
+        assert s.fwd.confirm_delete
+        let tid2 = rep_lf_last_toast_id(s)
+        s.data_dir = rep_lf_missing_dir("del")
+        s.mode = .Locked
+        rep_lf_cmd(mut s, "fwd:delete-confirm")
+        assert s.fwd.confirm_delete == false
+        assert s.fwd.form_open
+        assert s.fwd.editing_id == fid
+        assert s.forwards.len() == 2u64
+        assert rep_lf_find(s.forwards, fid.clone()) >= 0i64
+        assert rep_list_has(s.fwd_running, fid.clone())
+        assert rep_lf_last_toast_id(s) != tid2
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lf_last_toast(s) == "Couldn't delete the forward rule: Couldn't read or write the vault file."
+        s.data_dir = real_dir.clone()
+        s.mode = keep_mode
+        let vf7 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf7.len() == 2u64
+        assert rep_lf_find(vf7, fid.clone()) >= 0i64
+
+        // --- Delete success: vault row gone, s.forwards reloaded, running id pruned, form reset ---
+        rep_lf_cmd(mut s, "fwd:delete-ask")
+        assert s.fwd.confirm_delete
+        rep_lf_cmd(mut s, "fwd:delete-confirm")
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert s.fwd.confirm_delete == false
+        assert s.fwd.err_name == ""
+        assert s.fwd.err_bind_host == ""
+        assert s.fwd.err_bind_port == ""
+        assert s.fwd.err_target_host == ""
+        assert s.fwd.err_target_port == ""
+        assert s.fwd.err_host == ""
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lf_last_toast(s) == "Forward rule deleted"
+        assert s.forwards.len() == 1u64
+        assert rep_lf_find(s.forwards, fid.clone()) == -1i64
+        assert !rep_list_has(s.fwd_running, fid.clone())
+        assert s.fwd_running.len() == 0u64
+        let vf8 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf8.len() == 1u64
+        assert rep_lf_find(vf8, fid.clone()) == -1i64
+        assert vf8[0u64].id == did
+
+        // --- Delete the last rule: state and vault empty, no dangling editing id ---
+        rep_lf_cmd(mut s, "fwd:edit:${did}")
+        assert s.fwd.kind == "dynamic"
+        assert s.fwd.target_host == ""
+        assert s.fwd.target_port == ""
+        rep_lf_cmd(mut s, "fwd:delete-ask")
+        rep_lf_cmd(mut s, "fwd:delete-confirm")
+        assert rep_lf_last_toast(s) == "Forward rule deleted"
+        assert s.forwards.len() == 0u64
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert s.fwd.confirm_delete == false
+        let vf9 = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf9.len() == 0u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+test "rep live forwarding save errors leave demo-equivalent state intact" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lf-fwd2-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        let hid = rep_lf_seed(mut s, dir.clone())?
+        rep_lf_cmd(mut s, "tool-forwards")
+
+        // Saving a second rule with a duplicate name is allowed (names are not unique); both
+        // rows persist with distinct ids and the sorted reload keeps them findable.
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Tunnel")
+        rep_edit(mut s, "fwd:target-host", "10.0.0.8")
+        rep_lf_cmd(mut s, "fwd:save")
+        rep_lf_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Tunnel")
+        rep_edit(mut s, "fwd:bind-port", "8081")
+        rep_edit(mut s, "fwd:target-host", "10.0.0.8")
+        rep_lf_cmd(mut s, "fwd:save")
+        assert s.forwards.len() == 2u64
+        assert s.forwards[0u64].id != s.forwards[1u64].id
+        assert s.forwards[0u64].name == "Tunnel"
+        assert s.forwards[1u64].name == "Tunnel"
+        assert s.forwards[0u64].host_id == hid
+        let vf = bloodterm.vault.list_forwards(rep_vault_session(s))?
+        assert vf.len() == 2u64
+
+        // Editing an unknown id is a no-op with no toast.
+        let tid = rep_lf_last_toast_id(s)
+        rep_lf_cmd(mut s, "fwd:edit:no-such-rule")
+        assert s.fwd.form_open == false
+        assert rep_lf_last_toast_id(s) == tid
+        // fwd:save with the form closed is a no-op.
+        rep_lf_cmd(mut s, "fwd:save")
+        assert rep_lf_last_toast_id(s) == tid
+        assert s.forwards.len() == 2u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}

@@ -1,0 +1,88 @@
+/// Host group CRUD.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+pub fn list_groups(
+    s: VaultSession,
+)-> Vec<bloodterm.model.Group> needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery0(
+        mut db,
+        "SELECT id, name, sort_order, created_at, updated_at FROM groups ORDER BY sort_order, name_key",
+    )?
+    let out: Vec<bloodterm.model.Group> = []
+    for r in 0..rows.len() {
+        out.push(bloodterm.model.Group {
+            id: cstr(rows, r, 0u64),
+            name: cstr(rows, r, 1u64),
+            sort_order: ci64(rows, r, 2u64),
+            created_at: ci64(rows, r, 3u64),
+            updated_at: ci64(rows, r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn save_group(
+    s: VaultSession,
+    id: str,
+    name: str,
+    sort_order: i64,
+) -> bloodterm.model.Group needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { VaultError } {
+    let nm = match (try bloodterm.model.validate_name(
+        "group name",
+        name,
+    )) { .Ok(v) => v, .Err(e) => fail VaultError.InvalidInput(core_text(e)) }
+    let key = bloodterm.model.group_natural_key(nm)
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let now = bloodterm.model.now_millis()
+    let gid = if id.is_empty() {
+        match (try bloodterm.model.new_id()) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Io
+        }
+    } else {
+        id.clone()
+    }
+    if id.is_empty() {
+        let _ = xrun(
+            mut db,
+            "INSERT INTO groups (id, name, name_key, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(gid),
+                bsqlite.OwnedVal.text(nm),
+                bsqlite.OwnedVal.text(key),
+                bsqlite.OwnedVal.Int(sort_order),
+                bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+    } else {
+        let _ = xrun(
+            mut db,
+            "UPDATE groups SET name = ?, name_key = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(nm), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(sort_order),
+                bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(gid),
+            ],
+        )?
+    }
+    bloodterm.model.Group {
+        id: gid,
+        name: nm,
+        sort_order,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn delete_group(s: VaultSession, id: str) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(mut db, "DELETE FROM groups WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+}

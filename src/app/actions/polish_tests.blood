@@ -1,0 +1,582 @@
+/// Polish lane tests: engine-native exit ghosts on modal overlays and confirm bars (non-blocking,
+/// absent under `MotionPref.Instant`), the toast TTL sweep helpers, and the Win32 RAM wrappers.
+namespace bloodterm
+
+const REP_PL_T0: u64 = 1_000_000_000u64
+const REP_PL_FRAME: u64 = 16_666_667u64
+
+// ---------------------------------------------------------------------------
+// Motion style flags
+// ---------------------------------------------------------------------------
+
+test "motion styles opt overlays and confirm bars into fade_exit" {
+    let layer = m_layer_style()
+    assert layer.fade_enter && layer.enter_dy == 6.0
+    assert layer.fade_exit
+    let rise = m_rise_style(4.0)
+    assert rise.fade_enter && rise.enter_dy == 4.0
+    assert rise.fade_exit
+    // Fade-only surfaces (auth, terminal, SFTP view) stay mounted and never leave ghosts.
+    let fade = m_fade_style()
+    assert fade.fade_enter && !fade.fade_exit
+}
+
+// ---------------------------------------------------------------------------
+// Toast TTL sweep
+// ---------------------------------------------------------------------------
+
+test "rep_toasts_sweep_at removes expired toasts at the boundary, keeps order, reports count" {
+    let s = new_rep_state()
+    s.demo = true
+    assert rep_toasts_sweep_at(mut s, 0i64) == 0u64 && s.toasts.is_empty()
+    // Column order is push order; expiry can differ because `now_ms` moved between pushes.
+    s.now_ms = 1000i64
+    rep_push_toast(mut s, REP_TOAST_INFO, "first")
+    s.now_ms = 0i64
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "second")
+    s.now_ms = 2000i64
+    rep_push_toast(mut s, REP_TOAST_DANGER, "third")
+    assert s.toasts.len() == 3u64
+    assert s.toasts[0u64].expires_at_ms == 4600i64
+    assert s.toasts[1u64].expires_at_ms == 3600i64
+    assert s.toasts[2u64].expires_at_ms == 5600i64
+    // One millisecond before the earliest expiry: nothing is removed.
+    assert rep_toasts_sweep_at(mut s, 3599i64) == 0u64
+    assert s.toasts.len() == 3u64
+    // `expires_at_ms <= now_ms` is expired: only "second" goes, "first" and "third" keep order.
+    assert rep_toasts_sweep_at(mut s, 3600i64) == 1u64
+    assert s.toasts.len() == 2u64
+    assert s.toasts[0u64].text == "first" && s.toasts[0u64].id == 1u64
+    assert s.toasts[1u64].text == "third" && s.toasts[1u64].id == 3u64
+    // Next boundaries, then a complete drain; a sweep never rewinds the id counter.
+    assert rep_toasts_sweep_at(mut s, 4600i64) == 1u64
+    assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "third"
+    assert rep_toasts_sweep_at(mut s, 5600i64) == 1u64
+    assert s.toasts.is_empty()
+    assert rep_toasts_sweep_at(mut s, 9999i64) == 0u64
+    assert s.next_toast_id == 4u64
+    // A toast pushed after the drain takes the next id (its `toast-<id>` key cannot hit a ghost).
+    s.now_ms = 9000i64
+    rep_push_toast(mut s, REP_TOAST_INFO, "fourth")
+    assert s.toasts[0u64].id == 4u64 && s.toasts[0u64].expires_at_ms == 12600i64
+}
+
+test "rep_toasts_sweep reads the demo clock s.now_ms" {
+provide { std.sys.Host } {
+    let s = new_rep_state()
+    s.demo = true
+    s.now_ms = 1000i64
+    rep_push_toast(mut s, REP_TOAST_INFO, "old")
+    s.now_ms = 2000i64
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "new")
+    s.now_ms = 4599i64
+    assert rep_toasts_sweep(mut s) == 0u64 && s.toasts.len() == 2u64
+    s.now_ms = 4600i64
+    assert rep_toasts_sweep(mut s) == 1u64
+    assert s.toasts.len() == 1u64
+    assert s.toasts[0u64].text == "new" && s.toasts[0u64].id == 2u64
+    s.now_ms = 5600i64
+    assert rep_toasts_sweep(mut s) == 1u64 && s.toasts.is_empty()
+    assert rep_toasts_sweep(mut s) == 0u64
+}
+}
+
+// ---------------------------------------------------------------------------
+// Exit ghosts: overlay wrapper + confirm bar (headless ui.Scene, minimal app)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+enum RepPlMsg { ToggleOv, CloseOv, Ping, ToggleBar, CloseBar }
+
+@derive(Copy)
+struct RepPlApp {
+    ov: bool = false
+    bar: bool = false
+    base_pings: u64 = 0u64
+    close_hits: u64 = 0u64
+}
+
+fn rep_pl_app_draw(s: RepPlApp, mut v: ui.View<RepPlMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("base-col", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+        }) { mut v =>
+            v.button_box("base", "Base", .Fixed(120.0), .Fixed(32.0), ui.StyleId.none(), .Ping)
+        }
+        if s.ov {
+            // Same composition as `rep-ov-host` in root.blood: modal overlay wrapper styled by
+            // `m_layer_style` (overlay + blocks_input + fade_enter + fade_exit). The dialog sits
+            // bottom-right so the base button at the top-left is only covered by the backdrop.
+            v.stack("modal", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                style: v.style(ui.Style { overlay: true, ..m_layer_style() }),
+            }) { mut v =>
+                v.rect("scrim", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.68)) }),
+                })
+                v.col("dlg-pos", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 0.0,
+                    align: .End,
+                    justify: .End,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 40.0,
+                        bottom: 40.0,
+                    },
+                }) { mut v =>
+                    v.row("dlg", ui.Box { w: .Fixed(200.0), h: .Fixed(80.0), gap: 0.0 }) { mut v =>
+                        v.button("ov-close", "Dismiss", .CloseOv)
+                    }
+                }
+            }
+        }
+        if s.bar {
+            v.col("bar-row", ui.Box {
+                w: .Fill,
+                h: .Fixed(48.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .End,
+            }) { mut v =>
+                // Same helper as the host-editor / keychain / snippets confirm strips.
+                v.col("bar", ui.Box {
+                    w: .Fixed(240.0),
+                    h: .Fixed(40.0),
+                    gap: 0.0,
+                    style: v.style(m_rise_style(4.0)),
+                }) { mut v =>
+                    v.button("bar-ok", "Delete", .CloseBar)
+                }
+            }
+        }
+    }
+}
+
+fn rep_pl_app_on(mut s: RepPlApp, move msg: RepPlMsg, move cmds: ui.Cmds<RepPlMsg>) -> ui.Cmds<RepPlMsg> {
+    match msg {
+        .ToggleOv => s.ov = !s.ov
+        .CloseOv => {
+            s.ov = false
+            s.close_hits += 1u64
+        }
+        .Ping => s.base_pings += 1u64
+        .ToggleBar => s.bar = !s.bar
+        .CloseBar => {
+            s.bar = false
+            s.close_hits += 1u64
+        }
+    }
+    cmds
+}
+
+fn rep_pl_step(mut w: ui.Scene<RepPlMsg>, mut app: RepPlApp, mut sh: ui.Window, t_ns: u64) {
+    w.input_with(mut app, ui.Input.Tick { now_ns: t_ns }, rep_pl_app_draw, rep_pl_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rep_pl_app_draw)
+}
+
+fn rep_pl_click(mut w: ui.Scene<RepPlMsg>, mut app: RepPlApp, x: f32, y: f32) {
+    w.input_with(mut app, ui.Input.Down { x, y }, rep_pl_app_draw, rep_pl_app_on)
+    w.input_with(mut app, ui.Input.Up { x, y }, rep_pl_app_draw, rep_pl_app_on)
+}
+
+/// Substring search over raw bytes (ghost label bytes spliced into the headless GPU frame).
+fn rep_pl_has(hay: [u8], needle: [u8]) -> bool {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 || m > n {
+        return false
+    }
+    let i = 0u64
+    while i <= n - m {
+        let j = 0u64
+        while j < m && hay[i + j] == needle[j] {
+            j += 1u64
+        }
+        if j == m {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "overlay and confirm fade_exit ghosts are non-blocking and fade out (headless scene)" {
+    let app = RepPlApp {}
+    let w = ui.Scene.open<RepPlMsg>(32u64, 320.0, 200.0)
+    w.prefer(ui.MotionPref.Full)
+    let sh = ui.Window.headless(.Dark)
+    let base = ui.key("root").child("base-col").child("base")
+    let modal = ui.key("root").child("modal")
+    let ov_close = modal.child("dlg-pos").child("dlg").child("ov-close")
+    let bar = ui.key("root").child("bar-row").child("bar")
+    let bar_ok = bar.child("bar-ok")
+    rep_pl_step(mut w, mut app, mut sh, REP_PL_T0)
+    assert w.rect_of(base) is .Some(_)
+    assert sh.core.fb.text.len() == 0u64
+
+    // Open the modal: the live wrapper mounts and fades in; once settled it is a blocking
+    // backdrop, so the base button beneath it is gated.
+    ui.dispatch_with(mut w, mut app, .ToggleOv, rep_pl_app_draw, rep_pl_app_on)
+    rep_pl_step(mut w, mut app, mut sh, REP_PL_T0 + REP_PL_FRAME)
+    assert w.rect_of(modal) is .Some(_)
+    rep_pl_step(mut w, mut app, mut sh, REP_PL_T0 + REP_PL_FRAME * 40u64)
+    rep_pl_click(mut w, mut app, 20.0, 16.0)
+    assert app.base_pings == 0u64 && app.close_hits == 0u64
+
+    // Close through the dialog's button.
+    w.input_with(mut app, ui.Input.Activate { id: ov_close }, rep_pl_app_draw, rep_pl_app_on)
+    assert app.close_hits == 1u64 && app.ov == false
+    let tc = REP_PL_T0 + REP_PL_FRAME * 42u64
+    rep_pl_step(mut w, mut app, mut sh, tc)
+    // The wrapper left the live tree, but its exit ghost still paints: the headless GPU frame
+    // carries the spliced "Dismiss" label bytes and the scene still wants frames to fade it.
+    assert w.rect_of(modal) is .None
+    assert rep_pl_has(sh.core.fb.text.view_of(), b"Dismiss")
+    assert w.wants_frame()
+    // Ghosts are out of hit testing: the base button under the fading modal is live again now.
+    rep_pl_click(mut w, mut app, 20.0, 16.0)
+    assert app.base_pings == 1u64
+    // Once the fade settles the ghost is retired and no ghost bytes remain.
+    rep_pl_step(mut w, mut app, mut sh, tc + 2_000_000_000u64)
+    rep_pl_step(mut w, mut app, mut sh, tc + 2_000_000_000u64 + REP_PL_FRAME)
+    assert !rep_pl_has(sh.core.fb.text.view_of(), b"Dismiss")
+    assert sh.core.fb.text.len() == 0u64
+    assert !w.wants_frame()
+
+    // Confirm bar (`m_rise_style`): mounts, dismisses through its button, ghosts out, clears.
+    ui.dispatch_with(mut w, mut app, .ToggleBar, rep_pl_app_draw, rep_pl_app_on)
+    let tb = tc + 3_000_000_000u64
+    rep_pl_step(mut w, mut app, mut sh, tb)
+    assert w.rect_of(bar) is .Some(_)
+    rep_pl_step(mut w, mut app, mut sh, tb + REP_PL_FRAME * 40u64)
+    w.input_with(mut app, ui.Input.Activate { id: bar_ok }, rep_pl_app_draw, rep_pl_app_on)
+    assert app.close_hits == 2u64 && app.bar == false
+    let td = tb + REP_PL_FRAME * 42u64
+    rep_pl_step(mut w, mut app, mut sh, td)
+    assert w.rect_of(bar) is .None
+    assert rep_pl_has(sh.core.fb.text.view_of(), b"Delete")
+    assert w.wants_frame()
+    rep_pl_step(mut w, mut app, mut sh, td + 2_000_000_000u64)
+    rep_pl_step(mut w, mut app, mut sh, td + 2_000_000_000u64 + REP_PL_FRAME)
+    assert !rep_pl_has(sh.core.fb.text.view_of(), b"Delete")
+    assert sh.core.fb.text.len() == 0u64
+    assert !w.wants_frame()
+}
+
+// ---------------------------------------------------------------------------
+// Exit ghosts: real `draw_rep_main` tree (palette overlay close)
+// ---------------------------------------------------------------------------
+
+fn rep_pl_tree_draw(s: RepState, mut v: ui.View<RepMsg>) {
+    draw_rep_main(ui.app.MAIN, s, mut v)
+}
+
+fn rep_pl_tree_on(mut s: RepState, move msg: RepMsg, move cmds: ui.Cmds<RepMsg>) -> ui.Cmds<RepMsg> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    match move msg {
+        .Cmd(id) => rep_cmd(mut s, id, mut cmds)
+        .Edit(field, value) => rep_edit(mut s, field, value)
+        _ => ()
+    }
+    cmds
+}
+
+fn rep_pl_tree_step(mut w: ui.Scene<RepMsg>, mut s: RepState, mut sh: ui.Window, t_ns: u64) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    w.input_with(mut s, ui.Input.Tick { now_ns: t_ns }, rep_pl_tree_draw, rep_pl_tree_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rep_pl_tree_draw)
+}
+
+test "closing the palette leaves a fading ghost that no longer gates shell shortcuts (real tree)" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    let w = ui.Scene.open<RepMsg>(256u64, 1280.0, 800.0)
+    w.prefer(ui.MotionPref.Full)
+    let sh = ui.Window.headless(.Dark)
+    let cmd = ui.Mods { cmd: true }
+    let ov = ui.key("rep-frame").child("rep-ov-host")
+    rep_pl_tree_step(mut w, mut s, mut sh, REP_PL_T0)
+    // Ctrl+K opens the palette (standalone control: no field is focused yet).
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: cmd }, rep_pl_tree_draw, rep_pl_tree_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rep_pl_tree_draw)
+    assert s.overlay is .Palette
+    assert w.rect_of(ov) is .Some(_)
+    assert sh.core.fb.text.len() == 0u64
+    // Let the overlay enter fade settle, then Esc closes it.
+    rep_pl_tree_step(mut w, mut s, mut sh, REP_PL_T0 + REP_PL_FRAME * 40u64)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rep_pl_tree_draw, rep_pl_tree_on)
+    assert s.overlay is .None
+    let tc = REP_PL_T0 + REP_PL_FRAME * 42u64
+    rep_pl_tree_step(mut w, mut s, mut sh, tc)
+    // Wrapper (overlay + blocks_input + m_layer_style) is gone from the live tree; its ghost is
+    // still painted (ghost text bytes are spliced into the headless frame).
+    assert w.rect_of(ov) is .None
+    assert sh.core.fb.text.len() > 0u64
+    assert w.wants_frame()
+    // Base shell shortcuts are not gated by the fading modal ghost: Ctrl+B toggles the sidebar.
+    assert s.sidebar_collapsed == false
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'b' }, mods: cmd }, rep_pl_tree_draw, rep_pl_tree_on)
+    assert s.sidebar_collapsed
+    // The ghost retires on its own; spliced ghost bytes clear.
+    rep_pl_tree_step(mut w, mut s, mut sh, tc + 2_000_000_000u64)
+    rep_pl_tree_step(mut w, mut s, mut sh, tc + 2_000_000_000u64 + REP_PL_FRAME)
+    assert sh.core.fb.text.len() == 0u64
+}
+}
+
+test "overlay-to-overlay swap keeps the wrapper live and ghosts only the old inner layer (real tree)" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "host-editor")
+    let w = ui.Scene.open<RepMsg>(256u64, 1280.0, 800.0)
+    w.prefer(ui.MotionPref.Full)
+    let sh = ui.Window.headless(.Dark)
+    let ov = ui.key("rep-frame").child("rep-ov-host")
+    let he_layer = ov.child("rep-he-layer")
+    let kc_layer = ov.child("rep-kc-layer")
+    rep_pl_tree_step(mut w, mut s, mut sh, REP_PL_T0)
+    // Settle the host-editor enter fade so the swap starts from full opacity.
+    rep_pl_tree_step(mut w, mut s, mut sh, REP_PL_T0 + REP_PL_FRAME * 40u64)
+    assert s.overlay is .HostEditor
+    assert w.rect_of(ov) is .Some(_) && w.rect_of(he_layer) is .Some(_)
+    assert w.rect_of(kc_layer) is .None
+    // "Manage keys" swaps HostEditor -> Keychain directly: the `rep-ov-host` wrapper stays
+    // mounted, the old inner layer unmounts and the new one mounts in its place.
+    ui.dispatch_with(mut w, mut s, RepMsg.Cmd("host-editor:manage-keys"), rep_pl_tree_draw, rep_pl_tree_on)
+    let ts = REP_PL_T0 + REP_PL_FRAME * 42u64
+    rep_pl_tree_step(mut w, mut s, mut sh, ts)
+    assert s.overlay is .Keychain
+    assert w.rect_of(ov) is .Some(_)
+    assert w.rect_of(kc_layer) is .Some(_)
+    assert w.rect_of(he_layer) is .None
+    // The old inner layer's ghost is still painted (spliced ghost bytes) and the scene is busy.
+    assert sh.core.fb.text.len() > 0u64
+    assert w.wants_frame()
+    // Once settled the old layer's ghost is retired and the keychain layer stays live.
+    rep_pl_tree_step(mut w, mut s, mut sh, ts + 2_000_000_000u64)
+    rep_pl_tree_step(mut w, mut s, mut sh, ts + 2_000_000_000u64 + REP_PL_FRAME)
+    assert sh.core.fb.text.len() == 0u64
+    assert w.rect_of(ov) is .Some(_) && w.rect_of(kc_layer) is .Some(_)
+    assert w.rect_of(he_layer) is .None
+}
+}
+
+test "Instant motion (snapshots, Reduce motion) never spawns overlay ghosts (real tree)" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    let w = ui.Scene.open<RepMsg>(256u64, 1280.0, 800.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let cmd = ui.Mods { cmd: true }
+    let ov = ui.key("rep-frame").child("rep-ov-host")
+    rep_pl_tree_step(mut w, mut s, mut sh, REP_PL_T0)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: cmd }, rep_pl_tree_draw, rep_pl_tree_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rep_pl_tree_draw)
+    assert s.overlay is .Palette && w.rect_of(ov) is .Some(_)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rep_pl_tree_draw, rep_pl_tree_on)
+    assert s.overlay is .None
+    let tc = REP_PL_T0 + REP_PL_FRAME * 4u64
+    rep_pl_tree_step(mut w, mut s, mut sh, tc)
+    assert w.rect_of(ov) is .None
+    // Settled end-state on the very next frame: no ghost rows, no ghost bytes, no pending fade.
+    assert sh.core.fb.text.len() == 0u64
+    assert !w.wants_frame_now()
+}
+}
+
+// ---------------------------------------------------------------------------
+// Win32 RAM wrappers (compile + safe behavior in a windowless test process)
+// ---------------------------------------------------------------------------
+
+test "win RAM wrappers never trap without a main window" {
+provide { bloodterm.WinSys } {
+    // No `BloodUiWindowClass` window exists in this process: IsIconic path reports not minimized.
+    assert win_main_window_minimized() == false
+    // Trimming the working set is optional to assert on (0 when the OS refuses), never traps.
+    let trimmed = win_trim_working_set()
+    assert trimmed <= 1u64
+}
+}
+
+// ---------------------------------------------------------------------------
+// Live housekeeping: 500 ms timer arm, wall clock, toast sweep, minimize poll
+// ---------------------------------------------------------------------------
+
+/// `(is_housekeep, delay_ns)` for a popped effect: (true, 500_000_000) for `.Housekeep` after
+/// 500 ms, (false, delay) for any other `.After`, (false, 0) otherwise.
+fn rep_pl_after_info(move eff: Option<ui.Effect<RepMsg>>) -> (bool, u64) {
+    let hk = false
+    let delay_ns = 0u64
+    match move eff {
+        .Some(.After { delay_ns: d, msg }) => {
+            delay_ns = d
+            match move msg {
+                .Housekeep => {
+                    hk = true
+                }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    (hk, delay_ns)
+}
+
+test "live housekeeping arms one 500 ms timer, sweeps on Housekeep, and re-arms while unlocked" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    assert !s.demo && !s.snap && s.mode is .Unlocked
+    // Keep rep_live_persist from writing to an empty data dir.
+    s.settings_snapshot = rep_settings_encode(s.settings)
+    s.workspace_snapshot = rep_workspace_encode(s)
+    assert !s.hk_armed
+    // First arm schedules exactly one `.After(500 ms, .Housekeep)`.
+    let c0 = ui.Cmds.new<RepMsg>()
+    rep_hk_arm(mut s, mut c0)
+    assert s.hk_armed && c0.len() == 1u64
+    let (is_hk, delay) = rep_pl_after_info(c0.pop())
+    assert is_hk && delay == 500_000_000u64 && c0.len() == 0u64
+    // A pending housekeeping timer is never doubled.
+    let c1 = ui.Cmds.new<RepMsg>()
+    rep_hk_arm(mut s, mut c1)
+    assert c1.len() == 0u64 && s.hk_armed
+
+    // A live `.Cmd` refreshes the wall clock before dispatch (not the demo fixture 0) and keeps
+    // the timer armed; the first live `rep_update` arms housekeeping itself.
+    let s2 = new_rep_state()
+    s2.settings_snapshot = rep_settings_encode(s2.settings)
+    s2.workspace_snapshot = rep_workspace_encode(s2)
+    let c2 = ui.Cmds.new<RepMsg>()
+    rep_update(mut s2, .Cmd("noop"), mut c2)
+    assert s2.now_ms > 1_000_000_000_000i64
+    assert s2.hk_armed
+    assert c2.len() == 1u64
+    let (is_hk2, delay2) = rep_pl_after_info(c2.pop())
+    assert is_hk2 && delay2 == 500_000_000u64
+    // A live toast is stamped from wall time, so a 1 h TTL is in the future for the sweep.
+    rep_push_toast(mut s2, REP_TOAST_SUCCESS, "live toast")
+    assert s2.toasts[0u64].expires_at_ms == s2.now_ms + REP_TOAST_TTL_MS
+    assert s2.toasts[0u64].expires_at_ms > 1_000_000_000_000i64
+
+    // Deliver `.Housekeep`: consumes the guard, sweeps the expired toast, polls minimize state
+    // (no window in a test process -> false) and re-arms while unlocked.
+    s2.toasts[0u64].expires_at_ms = 1i64
+    let c3 = ui.Cmds.new<RepMsg>()
+    rep_update(mut s2, .Housekeep, mut c3)
+    assert s2.hk_armed // re-armed immediately by the Housekeep handler
+    assert s2.toasts.is_empty()
+    assert s2.window_minimized == false
+    assert c3.len() == 1u64
+    let (is_hk3, delay3) = rep_pl_after_info(c3.pop())
+    assert is_hk3 && delay3 == 500_000_000u64
+    // A fresh toast after the sweep lives a full TTL from the refreshed wall clock.
+    rep_push_toast(mut s2, REP_TOAST_INFO, "fresh")
+    let c4 = ui.Cmds.new<RepMsg>()
+    rep_update(mut s2, .Housekeep, mut c4)
+    assert s2.toasts.len() == 1u64
+    assert s2.toasts[0u64].expires_at_ms > s2.now_ms
+    assert c4.len() == 1u64
+
+    // Locked with no toasts: nothing to do, so housekeeping stops re-arming.
+    let l = new_rep_state()
+    l.mode = .Locked
+    l.settings_snapshot = rep_settings_encode(l.settings)
+    l.workspace_snapshot = rep_workspace_encode(l)
+    let c5 = ui.Cmds.new<RepMsg>()
+    rep_hk_arm(mut l, mut c5)
+    assert c5.len() == 0u64 && !l.hk_armed
+    // A locked live state with a toast still arms (so the toast can expire).
+    rep_push_toast(mut l, REP_TOAST_INFO, "locked toast")
+    let c6 = ui.Cmds.new<RepMsg>()
+    rep_hk_arm(mut l, mut c6)
+    assert c6.len() == 1u64 && l.hk_armed
+    // `.Quit` never arms.
+    let q = new_rep_state()
+    q.quit = true
+    let c7 = ui.Cmds.new<RepMsg>()
+    rep_hk_arm(mut q, mut c7)
+    assert c7.len() == 0u64 && !q.hk_armed
+}
+}
+
+test "live boot keeps next_toast_id monotonic across re-unlock" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-polish-boot-${bloodterm.model.now_millis()}"
+    let s = new_rep_state()
+    s.next_toast_id = 5u64
+    s.toasts.push(RepToast { id: 4u64, kind: REP_TOAST_INFO, text: "fading", expires_at_ms: 0i64 })
+    rep_live_boot_at(mut s, dir.clone())
+    // Toasts clear on boot, but the id counter continues (no `toast-<id>` ghost key reuse).
+    assert s.toasts.is_empty()
+    assert s.next_toast_id == 5u64
+    rep_push_toast(mut s, REP_TOAST_INFO, "after boot")
+    assert s.toasts[0u64].id == 5u64
+}
+}
+
+test "demo and snapshot runs never arm housekeeping and keep their fixture clock" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    // Demo: `.Cmd` / `.Tick` never arm housekeeping; `s.now_ms` stays the fixture clock and the
+    // tick sweep only reads it (a toast expires once the fixture clock passes its TTL).
+    let d = new_rep_state()
+    apply_scene(mut d, "workspace")
+    assert d.demo
+    d.now_ms = 5000i64
+    rep_push_toast(mut d, REP_TOAST_INFO, "demo toast")
+    assert d.toasts[0u64].expires_at_ms == 8600i64
+    let c1 = ui.Cmds.new<RepMsg>()
+    rep_update(mut d, .Cmd("noop"), mut c1)
+    assert c1.len() == 0u64 && !d.hk_armed && d.now_ms == 5000i64
+    let c2 = ui.Cmds.new<RepMsg>()
+    rep_update(mut d, .Tick, mut c2)
+    assert c2.len() == 0u64 && !d.hk_armed && d.now_ms == 5000i64
+    assert d.toasts.len() == 1u64 // fixture time 5000 < 8600: still visible
+    d.now_ms = 8600i64
+    let c3 = ui.Cmds.new<RepMsg>()
+    rep_update(mut d, .Tick, mut c3)
+    assert d.toasts.is_empty() // fixture time reached the TTL: swept on the demo tick
+    assert c3.len() == 0u64 && !d.hk_armed && d.now_ms == 8600i64
+    // A stray `.Housekeep` in demo is inert.
+    let c4 = ui.Cmds.new<RepMsg>()
+    rep_update(mut d, .Housekeep, mut c4)
+    assert c4.len() == 0u64 && !d.hk_armed && d.now_ms == 8600i64
+
+    // Snapshot (non-demo, unlocked): no housekeeping arm and no wall-clock update. `started`
+    // skips the one-time snap-open 16 ms tick so only housekeeping could add an effect.
+    let z = new_rep_state()
+    z.snap = true
+    z.started = true
+    z.settings_snapshot = rep_settings_encode(z.settings)
+    z.workspace_snapshot = rep_workspace_encode(z)
+    let c5 = ui.Cmds.new<RepMsg>()
+    rep_update(mut z, .Cmd("noop"), mut c5)
+    assert c5.len() == 0u64 && !z.hk_armed && z.now_ms == 0i64
+    let c6 = ui.Cmds.new<RepMsg>()
+    rep_update(mut z, .Tick, mut c6)
+    assert !z.hk_armed && z.now_ms == 0i64
+    // Snap `.Tick` only schedules the fixed 8-frame 16 ms capture cadence.
+    let (is_hk6, delay6) = rep_pl_after_info(c6.pop())
+    assert !is_hk6 && delay6 == 16_000_000u64
+}
+}

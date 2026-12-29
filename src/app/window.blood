@@ -1,0 +1,199 @@
+/// Replica update loop + run entry (`rep_update`, `run_rep`): opens the configured Runner,
+/// dispatches updates/edits/ticks and runs the window loop.
+namespace bloodterm
+
+/// Arms the 500 ms live housekeeping timer when none is pending: live interactive runs only
+/// (`!s.demo && !s.snap`, never after `.Quit`), while the vault is unlocked or a toast is still
+/// waiting out its TTL. The timer delivers `.Housekeep`, which sweeps expired toasts, polls the
+/// main window for a minimize transition (working-set trim) and re-arms itself. Demo scenes and
+/// snapshot runs never arm, so their timelines and `cmds` counts stay unchanged.
+fn rep_hk_arm(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.demo || s.snap || s.quit || s.hk_armed {
+        return
+    }
+    if !(s.mode is .Unlocked) && s.toasts.is_empty() {
+        return
+    }
+    s.hk_armed = true
+    cmds.after(std.time.millis(500i64), .Housekeep)
+}
+
+fn rep_update(mut s: RepState, move msg: RepMsg, mut cmds: ui.Cmds<RepMsg>) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    bloodterm.WinSys,
+} {
+    if !s.started {
+        s.started = true
+        // Paint the dark native title bar once the Runner window exists (no-op when
+        // headless, e.g. --snap runs). Legacy applies the same chrome from app/update.
+        let _ = win_apply_titlebar(0u64)
+        if s.snap {
+            cmds.after(std.time.millis(16i64), .Tick)
+        }
+    }
+    // Live interactive wall clock: `rep_push_toast` stamps `expires_at_ms` from `s.now_ms`, which
+    // demo scenes drive as a fixture clock (0 in most scenes, moved by tests). Live runs keep
+    // `s.now_ms` on real wall time so toasts created by this message expire against
+    // `rep_toasts_sweep`'s live clock (`rep_now_ms`). Demo/snapshot runs keep their fixture time.
+    if !s.demo && !s.snap {
+        s.now_ms = rep_now_ms()
+    }
+    match move msg {
+        .Cmd(id) => {
+            rep_cmd(mut s, id, mut cmds)
+            if !s.snap && s.live_tick_armed {
+                // A live `.Tick` timer is already pending (it runs the SFTP tick/arm itself);
+                // keep the SFTP arm from scheduling a second 16 ms chain.
+                s.sftp_tick_armed = true
+            }
+            // Start/keep the 16 ms demo transfer tick chain while the SFTP queue is visible with
+            // Active transfers (never during snapshot runs, so scene fixtures stay static).
+            rep_sftp_arm_tick(mut s, mut cmds)
+            if !s.snap {
+                // Live SSH: resolve queued opens against the vault, close sockets of tabs that
+                // were just closed/locked, fit grids to panes and arm the live tick if needed.
+                rep_live_prepare(mut s)
+                rep_live_reap(mut s)
+                rep_live_sync_sizes(mut s)
+                // Live SFTP: sync the focused tab, queue a deferred connect/close, run cheap
+                // local Fs work; blocking work runs on the next `.Tick`.
+                rep_live_sftp_pump(mut s, false)
+                // Live local forwarding: cheap pass (handlers already queued intents); listener
+                // bind/accept and tunnel relay run on the next `.Tick`.
+                rep_live_forward_pump(mut s, false)
+                rep_live_arm_tick(mut s, mut cmds)
+                rep_live_sftp_arm_tick(mut s, mut cmds)
+                rep_live_forward_arm_tick(mut s, mut cmds)
+                // Live housekeeping: keep the 500 ms sweep/minimize poll armed while unlocked or
+                // while a toast (possibly just pushed by this command) is still on screen.
+                rep_hk_arm(mut s, mut cmds)
+            }
+        }
+        .Edit(field, value) => rep_edit(mut s, field, value)
+        .TermInput(text) => {
+            if !s.snap {
+                rep_live_send_input(mut s, text)
+            }
+        }
+        .Tick => {
+            s.frames += 1u64
+            if s.snap && s.frames < 8u64 {
+                cmds.after(std.time.millis(16i64), .Tick)
+            }
+            if !s.snap {
+                // This tick consumed any armed transfer timer; advance demo transfers by 16 ms
+                // and re-arm while the queue is visible and something is still Active.
+                s.sftp_tick_armed = false
+                rep_sftp_tick(mut s, 16.0)
+                rep_sftp_arm_tick(mut s, mut cmds)
+                // Live SSH pump: deferred connects + poll/feed vt + close cleanup; re-arm while
+                // any connect/session remains (separate guard so SFTP tick tests stay intact).
+                s.live_tick_armed = false
+                rep_live_pump(mut s)
+                rep_live_reap(mut s)
+                // Live SFTP pump: deferred connect, remote ops/listings, one queued live
+                // transfer, idle client close; share the same 16 ms tick chain guard.
+                rep_live_sftp_pump(mut s, true)
+                // Live local forwarding pump: lock/boot cleanup, start/stop/reconcile intents,
+                // auto-start sync, one accepted client (blocking SSH open) + tunnel relay.
+                rep_live_forward_pump(mut s, true)
+                rep_live_arm_tick(mut s, mut cmds)
+                rep_live_sftp_arm_tick(mut s, mut cmds)
+                rep_live_forward_arm_tick(mut s, mut cmds)
+                // Toast TTL sweep on the existing fast tick (cheap `<=` scan; demo ticks sweep
+                // only against the fixture clock `s.now_ms`, which the demo never advances on its
+                // own) and keep live housekeeping armed.
+                let _ = rep_toasts_sweep(mut s)
+                rep_hk_arm(mut s, mut cmds)
+            }
+        }
+        .Housekeep => {
+            // 500 ms live housekeeping (armed by `rep_hk_arm`; never armed in demo/snap runs).
+            s.hk_armed = false
+            if !s.demo && !s.snap {
+                s.now_ms = rep_now_ms()
+                let _ = rep_toasts_sweep(mut s)
+                // Minimize poll: trim the working set once on the not-minimized -> minimized
+                // edge (ghost frames keep drawing; the OS faults pages back in on restore).
+                let m = win_main_window_minimized()
+                if m && !s.window_minimized {
+                    let _ = win_trim_working_set()
+                }
+                s.window_minimized = m
+                rep_hk_arm(mut s, mut cmds)
+            }
+        }
+        .WinSize(w, h) => {
+            s.width = w
+            s.height = h
+            // Re-apply on resize/first open (the Shell on_change fires on open).
+            let _ = win_apply_titlebar(0u64)
+            if !s.snap {
+                rep_live_sync_sizes(mut s)
+                rep_live_sftp_pump(mut s, false)
+                rep_live_forward_pump(mut s, false)
+                rep_live_sftp_arm_tick(mut s, mut cmds)
+                rep_live_forward_arm_tick(mut s, mut cmds)
+            }
+        }
+        .Quit => s.quit = true
+    }
+    // Live updater deferred work (unlock hook, queued check/download/restart, release-page open).
+    // The pump itself no-ops in demo and snapshot runs; never runs network in snapshots.
+    if !s.snap {
+        rep_upd_pump(mut s, mut cmds)
+    }
+    // Live persistence after every update message while unlocked (settings + workspace snapshots).
+    rep_live_persist(mut s)
+}
+
+fn run_rep(move args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    ui.WindowHost,
+    WinSys,
+} {
+    let s = new_rep_state()
+    rep_parse_args(mut s)
+    if s.quit {
+        return 0u8
+    }
+    rep_setup_scene(mut s)
+    // Updater: latch the env/args guard, then run the startup apply/relaunch step for live
+    // interactive launches only (demo/snapshot/headless/list-scenes runs are disabled above).
+    rep_upd_configure(mut s, args.view_of())
+    rep_upd_startup(mut s, args)
+    if s.quit {
+        return 0u8
+    }
+    let r = ui.app.Runner.open<ui.app.Main, RepMsg>()
+    register_fonts(mut r, fonts_base())
+    let frames = 0u64
+    while r.next(
+        mut s,
+        rep_shell,
+        draw_rep_main,
+        { mut st: RepState, move msg: RepMsg, mut cmds: ui.Cmds<RepMsg> =>
+            rep_update(mut st, move msg, mut cmds)
+        },
+    ) {
+        frames += 1u64
+        if s.quit || (s.snap && frames >= 4u64) {
+            break
+        }
+    }
+    r.close()
+    0u8
+}

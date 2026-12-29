@@ -1,0 +1,114 @@
+/// Replica shared widgets — segmented control (split from `widgets.blood`; mirrors CppTerm
+/// `src/ui/ui.cpp` `segmented`): `rep_segmented`. Official ui.kit rail: the `choice` plate FLIPs
+/// horizontally on `MOTION_TOUCH` when the selection moves; clicks emit `Cmd(prefix + ":" + i)`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Segmented control (ui.cpp segmented): H 30, track radius 6 (input_bg) + hairline, pad 2;
+// indicator plate radius 4 (raised_2) + hairline; segment labels SMALL_MEDIUM text (selected) /
+// SMALL muted; hover fill on unselected segments.
+// Motion: official ui.kit rail (a decorative row whose leading spacer sets the selected x), so
+// the indicator plate FLIPs horizontally on `MOTION_TOUCH` when the selection moves; the label
+// ink swaps on the same frame.
+// Clicks emit `Cmd(prefix + ":" + index)`.
+// ---------------------------------------------------------------------------
+
+pub fn rep_segmented(
+    mut v: ui.View<RepMsg>,
+    prefix: str,
+    w: f32,
+    options: Vec<str>,
+    selected: u64,
+    t: theme.Palette,
+) {
+    let n = options.len()
+    if n == 0u64 {
+        return
+    }
+    let seg_w = (w - 4.0) / n.to_f32()
+    let idx = if selected >= n {
+        n - 1u64
+    } else {
+        selected
+    }
+    let track_bg = t.input_bg
+    let track_border = rep_flat(t.hairline, track_bg)
+    let sel_bg = t.raised_2
+    let sel_border = rep_flat(t.hairline, sel_bg)
+    let hov_bg = rep_flat(t.hover, track_bg)
+    let no_fill: Option<ui.Color> = .None
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(track_border),
+        pad: ui.Insets.xy(2.0, 2.0),
+    })
+    v.stack(prefix, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(30.0),
+        style: track_st,
+    }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.spacer("lead", ui.Sizing.Fixed { pt: idx.to_f32() * seg_w }, ui.Sizing.Fill)
+            let choice_st = v.style(ui.Style {
+                bg: .Some(sel_bg),
+                radius: theme.R_XS,
+                border_w: 1.0,
+                border: .Some(sel_border),
+                transition: .Curve(MOTION_TOUCH.enter),
+            })
+            v.rect("choice", ui.Box {
+                w: .Fixed(seg_w),
+                h: .Fill,
+                style: choice_st,
+            })
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..n {
+                let is_sel = i == idx
+                let st = v.style(ui.Style {
+                    bg: .None,
+                    hover_bg: if is_sel {
+                        no_fill
+                    } else {
+                        .Some(hov_bg)
+                    },
+                    pressed_bg: if is_sel {
+                        no_fill
+                    } else {
+                        .Some(hov_bg)
+                    },
+                    radius: theme.R_XS,
+                })
+                v.stack("seg${i}", ui.Box {
+                    w: .Fixed(seg_w),
+                    h: .Fixed(26.0),
+                    gap: 0.0,
+                    style: st,
+                }) { mut v =>
+                    v.col("seg-t", ui.Box {
+                        w: .Fixed(seg_w),
+                        h: .Fixed(26.0),
+                        gap: 0.0,
+                        justify: .Center,
+                    }) { mut v =>
+                        let font = if is_sel {
+                            theme.small_medium()
+                        } else {
+                            theme.small()
+                        }
+                        let fg = if is_sel {
+                            t.text
+                        } else {
+                            t.muted
+                        }
+                        rep_label_w(mut v, "t", options[i].clone(), font, fg, .Center, seg_w)
+                    }
+                }
+                v.on_click(.Cmd("${prefix}:${i}"))
+            }
+        }
+    }
+}

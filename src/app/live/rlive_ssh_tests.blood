@@ -1,0 +1,559 @@
+/// Replica live SSH tests (Phase 3): pure input byte encoding, SshFailure text mapping, real
+/// host-key payload parsing, pane grid dims, live quick-connect routing, deferred vault-auth
+/// connect flow, host-key trust/replace persistence through a temp vault and lock cleanup.
+/// No network connections are attempted (connects stay queued as pending requests).
+namespace bloodterm
+
+fn rep_ls_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+test "rep live ssh key encoding" {
+    let esc = rep_term_bytes_str(b"\x1b")
+    assert rep_term_key_bytes(ui.KeyIn.Enter, 0u16) == rep_term_bytes_str(b"\r")
+    assert rep_term_key_bytes(ui.KeyIn.Backspace, 0u16) == rep_term_bytes_str(b"\x7f")
+    assert rep_term_key_bytes(ui.KeyIn.Tab, 0u16) == rep_term_bytes_str(b"\t")
+    assert rep_term_key_bytes(ui.KeyIn.Tab, REP_TERM_MOD_SHIFT) == "${esc}[Z"
+    assert rep_term_key_bytes(ui.KeyIn.Escape, 0u16) == esc
+    assert rep_term_key_bytes(ui.KeyIn.Space, 0u16) == " "
+    assert rep_term_key_bytes(ui.KeyIn.Up, 0u16) == "${esc}[A"
+    assert rep_term_key_bytes(ui.KeyIn.Down, 0u16) == "${esc}[B"
+    assert rep_term_key_bytes(ui.KeyIn.Right, 0u16) == "${esc}[C"
+    assert rep_term_key_bytes(ui.KeyIn.Left, 0u16) == "${esc}[D"
+    assert rep_term_key_bytes(ui.KeyIn.Home, 0u16) == "${esc}[H"
+    assert rep_term_key_bytes(ui.KeyIn.End, 0u16) == "${esc}[F"
+    assert rep_term_key_bytes(ui.KeyIn.PageUp, 0u16) == "${esc}[5~"
+    assert rep_term_key_bytes(ui.KeyIn.PageDown, 0u16) == "${esc}[6~"
+    assert rep_term_key_bytes(ui.KeyIn.Delete, 0u16) == "${esc}[3~"
+    // Function keys: F1-F4 SS3, F5-F12 CSI.
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 1u8 }, 0u16) == "${esc}OP"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 2u8 }, 0u16) == "${esc}OQ"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 3u8 }, 0u16) == "${esc}OR"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 4u8 }, 0u16) == "${esc}OS"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 5u8 }, 0u16) == "${esc}[15~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 6u8 }, 0u16) == "${esc}[17~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 7u8 }, 0u16) == "${esc}[18~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 8u8 }, 0u16) == "${esc}[19~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 9u8 }, 0u16) == "${esc}[20~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 10u8 }, 0u16) == "${esc}[21~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 11u8 }, 0u16) == "${esc}[23~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 12u8 }, 0u16) == "${esc}[24~"
+    assert rep_term_key_bytes(ui.KeyIn.F { n: 13u8 }, 0u16) == ""
+    // Characters: plain, ctrl, cmd/super (treated as ctrl), alt prefix, utf-8 scalar.
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 97u32 }, 0u16) == "a"
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 65u32 }, 0u16) == "A"
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 99u32 }, REP_TERM_MOD_CTRL) == rep_term_bytes_str(b"\x03")
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 65u32 }, REP_TERM_MOD_CTRL) == rep_term_bytes_str(b"\x01")
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 99u32 }, REP_TERM_MOD_SUPER) == rep_term_bytes_str(b"\x03")
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 120u32 }, REP_TERM_MOD_ALT) == "${esc}x"
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 120u32 }, REP_TERM_MOD_ALT | REP_TERM_MOD_CTRL) == "${esc}${rep_term_bytes_str(b"\x18")}"
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 120u32 }, REP_TERM_MOD_SUPER | REP_TERM_MOD_CTRL) == rep_term_bytes_str(b"\x18")
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 120u32 }, REP_TERM_MOD_SUPER | REP_TERM_MOD_SHIFT) == "x"
+    assert rep_term_key_bytes(ui.KeyIn.Char { ch: 120u32 }, REP_TERM_MOD_ALT | REP_TERM_MOD_SUPER) == rep_term_bytes_str(b"\x18")
+    let utf8 = std.bytes.of_str(rep_term_key_bytes(ui.KeyIn.Char { ch: 227u32 }, 0u16))
+    assert utf8.len() == 2u64
+    assert utf8[0] == 0xC3u8
+    assert utf8[1] == 0xA3u8
+    // Unmapped keys produce nothing.
+    assert rep_term_key_bytes(ui.KeyIn.Insert, 0u16) == ""
+    assert rep_term_key_bytes(ui.KeyIn.Hotkey { id: 1u32 }, 0u16) == ""
+}
+
+test "rep live ssh error text and host key payload" {
+    assert rep_ssh_error_text(.Network("dial failed")) == "dial failed"
+    assert rep_ssh_error_text(.Protocol("bad banner")) == "bad banner"
+    assert rep_ssh_error_text(.HostKeyUnknown("h|22|ssh-ed25519|k|fp")) == "The server key isn't trusted yet."
+    assert rep_ssh_error_text(.HostKeyMismatch("SHA256:old")) == "Server key changed - connection blocked. Trusted fingerprint: SHA256:old"
+    assert rep_ssh_error_text(.AuthFailed("Authentication failed")) == "Authentication failed"
+    assert rep_ssh_error_text(.Unsupported("no agent")) == "no agent"
+    assert rep_ssh_error_text(.Closed) == "Connection closed."
+
+    let ok = rep_live_parse_host_key_payload("10.0.0.5|2222|ssh-ed25519|ssh-ed25519 AAAAC3|SHA256:abc")
+    assert ok.ok
+    assert ok.hostname == "10.0.0.5"
+    assert ok.port == 2222u16
+    assert ok.key_type == "ssh-ed25519"
+    assert ok.public_key == "ssh-ed25519 AAAAC3"
+    assert ok.fingerprint == "SHA256:abc"
+
+    let bad = rep_live_parse_host_key_payload("only-one-part")
+    assert !bad.ok
+    assert bad.hostname == ""
+    assert bad.port == 22u16
+    assert bad.fingerprint == ""
+
+    let bad_port = rep_live_parse_host_key_payload("h|notaport|ssh-ed25519|k|fp")
+    assert bad_port.ok
+    assert bad_port.port == 22u16
+
+    // Host-key state mappers fill the overlay from the real payload.
+    let s = new_rep_state()
+    s.demo = false
+    s.tabs.push(rep_live_tab_new(7u64, "h1", "box", "10.0.0.5", 2222u16, "dev"))
+    rep_live_hostkey_unknown(mut s, 7u64, "10.0.0.5|2222|ssh-ed25519|ssh-ed25519 AAAA|SHA256:abc", "", 0u16, "dev")
+    assert s.overlay is .HostKey
+    assert s.host_key.active
+    assert !s.host_key.mismatch
+    assert s.host_key.host_id == "h1"
+    assert s.host_key.host_label == "box"
+    assert s.host_key.target == "dev@10.0.0.5:2222"
+    assert s.host_key.key_type == "ssh-ed25519"
+    assert s.host_key.fingerprint == "SHA256:abc"
+    assert s.host_key.public_key == "ssh-ed25519 AAAA"
+    assert s.host_key.hostname == "10.0.0.5"
+    assert s.host_key.port == 2222u16
+    assert s.host_key.username == "dev"
+    assert s.host_key.tab_id == 7u64
+    assert s.tabs[0u64].status is .WaitingHostKey
+    assert s.tabs[0u64].error == "The server key isn't trusted yet."
+
+    // Malformed payload falls back to the given host/port and payload-as-fingerprint.
+    rep_live_hostkey_unknown(mut s, 7u64, "garbage", "10.0.0.5", 2222u16, "dev")
+    assert s.host_key.fingerprint == "garbage"
+    assert s.host_key.public_key == ""
+    assert s.host_key.hostname == "10.0.0.5"
+    assert s.host_key.key_type == "ssh-ed25519"
+
+    // Mismatch mapper sets trusted + presented key fields and marks the tab failed.
+    s.known.push(bloodterm.model.KnownHost {
+        id: "k1",
+        hostname: "10.0.0.5",
+        port: 2222u16,
+        key_type: "ssh-ed25519",
+        public_key: "ssh-ed25519 OLD",
+        fingerprint_sha256: "SHA256:old",
+        added_at: 1i64,
+    })
+    rep_live_hostkey_mismatch(mut s, 7u64, "10.0.0.5", 2222u16, "dev", "SHA256:old", "ssh-ed25519", "ssh-ed25519 NEW", "SHA256:new")
+    assert s.host_key.active
+    assert s.host_key.mismatch
+    assert !s.host_key.ack
+    assert s.host_key.trusted_fp == "SHA256:old"
+    assert s.host_key.trusted_type == "ssh-ed25519"
+    assert s.host_key.fingerprint == "SHA256:new"
+    assert s.host_key.public_key == "ssh-ed25519 NEW"
+    assert s.tabs[0u64].status is .Failed
+    assert s.tabs[0u64].error == "Server key changed - connection blocked. Trusted fingerprint: SHA256:old"
+}
+
+test "rep live grid dims and quick connect routing" {
+    provide { std.sys.Host } {
+        // 1280x800, sidebar 292, status 30, tab strip 44, px 13 -> view 958x700 at 7.8 x 19.76.
+        let s = new_rep_state()
+        s.demo = false
+        let d0 = rep_live_grid_dims(s, 1u64)
+        assert d0.0 == 122u16
+        assert d0.1 == 35u16
+        s.sidebar_collapsed = true
+        let d1 = rep_live_grid_dims(s, 1u64)
+        assert d1.0 == 160u16
+        assert d1.1 == 35u16
+        s.sidebar_collapsed = false
+        s.settings.term_px = 26.0
+        let d2 = rep_live_grid_dims(s, 1u64)
+        assert d2.0 == 61u16
+        assert d2.1 == 17u16
+        // Split: left pane 493 px, right 494 px, pane height 698 (28 px header).
+        s.settings.term_px = 13.0
+        s.tabs.push(RepTab { id: 1u64, live: true })
+        s.tabs.push(RepTab { id: 2u64, live: true })
+        s.active_tab = 1i64
+        s.split_tab = 2i64
+        let dl = rep_live_grid_dims(s, 1u64)
+        let dr = rep_live_grid_dims(s, 2u64)
+        assert dl.0 == 59u16
+        assert dr.0 == 59u16
+        assert dl.1 == 34u16
+        assert dr.1 == 34u16
+
+        // Saved host match: natural key (hostname, port, username) routes through rep_open_host.
+        let q = new_rep_state()
+        q.demo = false
+        q.mode = .Unlocked
+        q.hosts.push(bloodterm.model.Host {
+            id: "h-web",
+            label: "web",
+            hostname: "10.0.0.5",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Password,
+        })
+        rep_live_quick_connect(mut q, "deploy", "10.0.0.5", 22u16)
+        assert q.tabs.len() == 1u64
+        assert q.tabs[0u64].host_id == "h-web"
+        assert q.tabs[0u64].label == "web"
+        assert q.tabs[0u64].live
+        assert q.tabs[0u64].status is .Connecting
+        assert q.tabs[0u64].cols == 120u16
+        assert q.tabs[0u64].rows == 34u16
+        assert q.live_opens.len() == 1u64
+        assert q.active_tab == q.tabs[0u64].id.to_i64()
+        assert q.focused_terminal == q.tabs[0u64].id
+
+        // No match: ephemeral live tab (empty host id, user@host label, password auth).
+        let e = new_rep_state()
+        e.demo = false
+        e.mode = .Unlocked
+        e.overlay = .Palette
+        rep_live_quick_connect(mut e, "alice", "example.internal", 2200u16)
+        assert e.overlay is .None
+        assert e.tabs.len() == 1u64
+        let eph = e.tabs[0u64].clone()
+        assert eph.host_id == ""
+        assert eph.label == "alice@example.internal"
+        assert eph.hostname == "example.internal"
+        assert eph.port == 2200u16
+        assert eph.username == "alice"
+        assert eph.home == "/home/alice"
+        assert eph.live
+        assert eph.status is .Connecting
+        assert eph.cols == 120u16
+        assert eph.rows == 34u16
+        assert e.live_opens.len() == 1u64
+        assert e.active_tab == eph.id.to_i64()
+        assert e.focused_terminal == eph.id
+        // Prepare materializes the ephemeral pending connect with an empty password.
+        rep_live_prepare(mut e)
+        assert e.live_opens.len() == 0u64
+        assert e.live_pending.len() == 1u64
+        assert e.live_pending[0u64].tab_id == eph.id
+        assert e.live_pending[0u64].auth is .Password
+        assert e.live_pending[0u64].password == ""
+        assert e.tabs.len() == 1u64
+        assert e.tabs[0u64].status is .Connecting
+
+        // Saved host with no readable vault: prepare toasts the vault error and drops the tab.
+        let f = new_rep_state()
+        f.demo = false
+        f.mode = .Unlocked
+        f.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rls-missing-${bloodterm.model.now_millis()}"
+        f.hosts.push(bloodterm.model.Host {
+            id: "h-web",
+            label: "web",
+            hostname: "10.0.0.5",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Password,
+        })
+        rep_live_quick_connect(mut f, "deploy", "10.0.0.5", 22u16)
+        assert f.tabs.len() == 1u64
+        rep_live_prepare(mut f)
+        assert f.tabs.len() == 0u64
+        assert f.live_pending.len() == 0u64
+        assert f.live_opens.len() == 0u64
+        assert f.toasts.len() == 1u64
+        assert f.toasts[0u64].kind == REP_TOAST_DANGER
+        assert f.toasts[0u64].text == "Couldn't read or write the vault file."
+
+        // Agent and key-less hosts are rejected up-front with info toasts and create no tab.
+        let g = new_rep_state()
+        g.demo = false
+        g.mode = .Unlocked
+        g.hosts.push(bloodterm.model.Host {
+            id: "h-agent",
+            label: "agent-box",
+            hostname: "10.0.0.9",
+            port: 22u16,
+            username: "ops",
+            auth_method: .Agent,
+        })
+        g.hosts.push(bloodterm.model.Host {
+            id: "h-nokey",
+            label: "keyless",
+            hostname: "10.0.0.10",
+            port: 22u16,
+            username: "ops",
+            auth_method: .Key,
+        })
+        rep_open_host(mut g, "h-agent")
+        assert g.tabs.len() == 0u64
+        assert g.toasts.len() == 1u64
+        assert g.toasts[0u64].kind == REP_TOAST_INFO
+        assert g.toasts[0u64].text == "SSH agent authentication is not available in this build yet."
+        rep_open_host(mut g, "h-nokey")
+        assert g.tabs.len() == 0u64
+        assert g.toasts.len() == 2u64
+        assert g.toasts[1u64].kind == REP_TOAST_INFO
+        assert g.toasts[1u64].text == "This host has no SSH key assigned. Edit the host to pick one."
+    }
+}
+
+test "rep live deferred connect failure maps network error" {
+    provide { std.sys.Host } {
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.tabs.push(rep_live_tab_new(1u64, "", "127.0.0.1", "127.0.0.1", 1u16, "dev"))
+        s.active_tab = 1i64
+        s.focused_terminal = 1u64
+        s.next_tab_id = 2u64
+        s.live_pending.push(RepPendingConnect { tab_id: 1u64, auth: .Password, password: "x" })
+        // Pump runs the deferred connect; 127.0.0.1:1 is refused -> Failed tab + danger toast.
+        rep_live_pump(mut s)
+        assert s.live_sessions.len() == 0u64
+        assert s.live_pending.len() == 0u64
+        assert s.tabs[0u64].status is .Failed
+        assert s.tabs[0u64].error == "Couldn't connect to 127.0.0.1:1 (unreachable or timed out)."
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == "Couldn't connect to 127.0.0.1:1 (unreachable or timed out)."
+    }
+}
+
+test "rep live tick arms through rep_update and pumps connect" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Locked
+        rep_live_quick_connect(mut s, "dev", "127.0.0.1", 1u16)
+        // .Cmd resolves the ephemeral open into a pending connect and arms one 16 ms tick.
+        let c1 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("noop"), mut c1)
+        assert s.live_opens.len() == 0u64
+        assert s.live_pending.len() == 1u64
+        assert s.live_tick_armed
+        assert c1.len() == 1u64
+        // .Tick runs connect_shell (127.0.0.1:1 refused) -> Failed tab, live tick chain stops;
+        // the failure toast arms the one 500 ms housekeeping timer (live, toasts non-empty).
+        let c2 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c2)
+        assert s.live_pending.len() == 0u64
+        assert s.live_sessions.len() == 0u64
+        assert !s.live_tick_armed
+        assert s.tabs[0u64].status is .Failed
+        assert s.tabs[0u64].error == "Couldn't connect to 127.0.0.1:1 (unreachable or timed out)."
+        assert c2.len() == 1u64
+        assert s.hk_armed
+        // Snap ticks never pump or arm even with queued live work.
+        s.snap = true
+        s.live_pending.push(RepPendingConnect { tab_id: s.tabs[0u64].id, auth: .Password, password: "" })
+        let c3 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c3)
+        assert s.live_pending.len() == 1u64
+        assert s.live_sessions.len() == 0u64
+        assert !s.live_tick_armed
+        assert s.tabs[0u64].status is .Failed
+    }
+}
+
+test "rep live host connect auth reconnect and host keys" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rls-vault-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        let vs = rep_vault_session(s)
+        let h = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "dev-box",
+                hostname: "127.0.0.1",
+                port: 2222u16,
+                username: "dev",
+                auth_method: .Password,
+            },
+            "devpass",
+            false,
+        )?
+        let hn = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "no-pw",
+                hostname: "127.0.0.2",
+                port: 2222u16,
+                username: "dev",
+                auth_method: .Password,
+            },
+            "",
+            false,
+        )?
+        rep_live_reload(mut s)
+        assert s.hosts.len() == 2u64
+        let hid = h.id.clone()
+        let hid_np = hn.id.clone()
+
+        // 1) host-row opens a live tab at once; prepare resolves the vault password.
+        rep_ls_cmd(mut s, "host-row:${hid}")
+        assert s.tabs.len() == 1u64
+        let tid = s.tabs[0u64].id
+        assert s.tabs[0u64].live
+        assert s.tabs[0u64].status is .Connecting
+        assert s.tabs[0u64].host_id == hid
+        assert s.tabs[0u64].label == "dev-box"
+        assert s.tabs[0u64].hostname == "127.0.0.1"
+        assert s.tabs[0u64].port == 2222u16
+        assert s.tabs[0u64].username == "dev"
+        assert s.tabs[0u64].cols == 120u16
+        assert s.tabs[0u64].rows == 34u16
+        assert s.active_tab == tid.to_i64()
+        assert s.focused_terminal == tid
+        assert s.live_opens.len() == 1u64
+        rep_live_prepare(mut s)
+        assert s.live_opens.len() == 0u64
+        assert s.live_pending.len() == 1u64
+        assert s.live_pending[0u64].tab_id == tid
+        assert s.live_pending[0u64].auth is .Password
+        assert s.live_pending[0u64].password == "devpass"
+        assert s.live_pending[0u64].private_key == ""
+
+        // 2) Reconnect: existing Failed live tab with no session re-queues on host-row.
+        s.live_pending = []
+        s.tabs[0u64].status = .Failed
+        s.tabs[0u64].error = "boom"
+        rep_ls_cmd(mut s, "host-row:${hid}")
+        assert s.tabs.len() == 1u64
+        assert s.tabs[0u64].status is .Connecting
+        assert s.tabs[0u64].error == ""
+        assert s.live_opens.len() == 1u64
+        rep_live_prepare(mut s)
+        assert s.live_pending.len() == 1u64
+        assert s.live_pending[0u64].password == "devpass"
+
+        // 3) Closing the tab cancels the pending connect.
+        s.live_pending = []
+        rep_ls_cmd(mut s, "tab-close:${tid}")
+        assert s.tabs.len() == 0u64
+        assert s.live_pending.len() == 0u64
+        assert s.live_opens.len() == 0u64
+        assert s.live_sessions.len() == 0u64
+
+        // 4) Host without a saved password: the tab is created, then dropped by prepare with
+        //    the exact info toast.
+        rep_ls_cmd(mut s, "host-row:${hid_np}")
+        assert s.tabs.len() == 1u64
+        rep_live_prepare(mut s)
+        assert s.tabs.len() == 0u64
+        assert s.live_pending.len() == 0u64
+        let tn = s.toasts.len()
+        assert s.toasts[tn - 1u64].kind == REP_TOAST_INFO
+        assert s.toasts[tn - 1u64].text == "No saved password for no-pw. Edit the host to add one."
+
+        // 5) Host-key trust: real payload fills the dialog; trust persists the real key via
+        //    remember_host_key, updates s.known and retries rep_open_host on the same tab.
+        rep_ls_cmd(mut s, "host-row:${hid}")
+        let tid2 = s.tabs[0u64].id
+        rep_live_prepare(mut s)
+        s.live_pending = []
+        rep_live_hostkey_unknown(mut s, tid2, "127.0.0.1|2222|ssh-ed25519|ssh-ed25519 AAAATEST|SHA256:NEWKEY", "127.0.0.1", 2222u16, "dev")
+        assert s.overlay is .HostKey
+        assert s.host_key.active
+        assert !s.host_key.mismatch
+        assert s.host_key.host_id == hid
+        assert s.host_key.host_label == "dev-box"
+        assert s.host_key.hostname == "127.0.0.1"
+        assert s.host_key.port == 2222u16
+        assert s.host_key.username == "dev"
+        assert s.host_key.public_key == "ssh-ed25519 AAAATEST"
+        assert s.host_key.fingerprint == "SHA256:NEWKEY"
+        assert s.host_key.tab_id == tid2
+        assert s.tabs[0u64].status is .WaitingHostKey
+        rep_ls_cmd(mut s, "hostkey:trust")
+        assert s.overlay is .None
+        assert !s.host_key.active
+        assert s.known.len() == 1u64
+        assert s.known[0u64].hostname == "127.0.0.1"
+        assert s.known[0u64].port == 2222u16
+        assert s.known[0u64].key_type == "ssh-ed25519"
+        assert s.known[0u64].public_key == "ssh-ed25519 AAAATEST"
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:NEWKEY"
+        let tt = s.toasts.len()
+        assert s.toasts[tt - 1u64].kind == REP_TOAST_SUCCESS
+        assert s.toasts[tt - 1u64].text == "Trusted host key — connecting"
+        assert s.live_opens.len() == 1u64
+        // Persisted in the vault too.
+        rep_live_reload(mut s)
+        assert s.known.len() == 1u64
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:NEWKEY"
+        assert s.known[0u64].public_key == "ssh-ed25519 AAAATEST"
+        rep_live_prepare(mut s)
+        assert s.live_pending.len() == 1u64
+        assert s.live_pending[0u64].tab_id == tid2
+        assert s.live_pending[0u64].password == "devpass"
+        s.live_pending = []
+
+        // 6) Host-key mismatch replace: needs ack, upserts the presented key, retries connect.
+        rep_live_hostkey_mismatch(mut s, tid2, "127.0.0.1", 2222u16, "dev", "SHA256:NEWKEY", "ssh-ed25519", "ssh-ed25519 AAAASECOND", "SHA256:SECONDKEY")
+        assert s.overlay is .HostKey
+        assert s.host_key.mismatch
+        assert !s.host_key.ack
+        assert s.host_key.trusted_fp == "SHA256:NEWKEY"
+        assert s.host_key.trusted_type == "ssh-ed25519"
+        assert s.host_key.key_type == "ssh-ed25519"
+        assert s.host_key.fingerprint == "SHA256:SECONDKEY"
+        assert s.host_key.public_key == "ssh-ed25519 AAAASECOND"
+        assert s.host_key.host_id == hid
+        assert s.tabs[0u64].status is .Failed
+        rep_ls_cmd(mut s, "hostkey:replace")
+        assert s.host_key.mismatch
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:NEWKEY"
+        assert s.live_opens.len() == 0u64
+        rep_ls_cmd(mut s, "hostkey:ack")
+        assert s.host_key.ack
+        rep_ls_cmd(mut s, "hostkey:replace")
+        assert s.overlay is .None
+        assert !s.host_key.active
+        assert s.known.len() == 1u64
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:SECONDKEY"
+        assert s.known[0u64].public_key == "ssh-ed25519 AAAASECOND"
+        assert s.live_opens.len() == 1u64
+        let tr = s.toasts.len()
+        assert s.toasts[tr - 1u64].kind == REP_TOAST_SUCCESS
+        assert s.toasts[tr - 1u64].text == "Trusted key replaced — connecting"
+        rep_live_reload(mut s)
+        assert s.known.len() == 1u64
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:SECONDKEY"
+        assert s.known[0u64].public_key == "ssh-ed25519 AAAASECOND"
+
+        // 7) Cancel keeps the existing toast copy and never connects.
+        rep_live_hostkey_unknown(mut s, tid2, "127.0.0.1|2222|ssh-ed25519|ssh-ed25519 AAAA|SHA256:CANCEL", "127.0.0.1", 2222u16, "dev")
+        s.live_opens = []
+        rep_ls_cmd(mut s, "hostkey:cancel")
+        assert s.overlay is .None
+        assert !s.host_key.active
+        assert s.live_opens.len() == 0u64
+        assert s.live_pending.len() == 0u64
+        let tc = s.toasts.len()
+        assert s.toasts[tc - 1u64].kind == REP_TOAST_INFO
+        assert s.toasts[tc - 1u64].text == "Host key was not trusted"
+
+        // 8) Lock: shutdown moves live sessions to the deferred-close queue, clears queued
+        //    opens/pending; reap closes them (fd -1 no-op here).
+        s.live_sessions.push(RepLiveSession {
+            tab_id: tid2,
+            conn: bloodterm.ssh.SshConn {},
+            term: vt.Terminal.new(34u64, 120u64),
+        })
+        s.live_pending.push(RepPendingConnect { tab_id: tid2, auth: .Password, password: "secret" })
+        s.live_opens.push(RepLiveOpen { tab_id: tid2, new_tab: false })
+        rep_ls_cmd(mut s, "lock-vault")
+        assert s.mode is .Locked
+        assert s.tabs.len() == 0u64
+        assert s.live_sessions.len() == 0u64
+        assert s.live_pending.len() == 0u64
+        assert s.live_opens.len() == 0u64
+        assert s.live_closing.len() == 1u64
+        rep_live_reap(mut s)
+        assert s.live_closing.len() == 0u64
+        assert s.live_tick_armed == false
+
+        // Cleanup the temp vault directory.
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}

@@ -1,0 +1,674 @@
+/// Replica Phase 1.1 tests: command dispatch (auth/shell/settings/palette/split/sftp basics),
+/// toasts, edit handling, and the demo terminal generator.
+namespace bloodterm
+
+fn rep_t_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+test "rep auth commands" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "onboarding")
+    rep_t_cmd(mut s, "onboarding-show")
+    assert s.onb_show
+    rep_t_cmd(mut s, "onboarding-show-2")
+    assert s.onb_show == false
+    rep_t_cmd(mut s, "onboarding-remember")
+    assert s.onb_remember
+    // Invalid submit: too short + mismatch.
+    rep_edit(mut s, "onboarding-pw", "short")
+    rep_edit(mut s, "onboarding-pw2", "shorter")
+    rep_t_cmd(mut s, "onboarding-submit")
+    assert s.mode is .Onboarding
+    assert s.onb_pw == "short"
+    assert s.onb_pw2 == "shorter"
+    assert s.onb_pw_err == "Use at least 10 characters for your master password."
+    assert s.onb_confirm_err == "Passwords don't match."
+    // initDemo pre-opens the prod-web-01 tab behind the auth screen (C++ behavior); submit stays put.
+    assert s.tabs.len() == 1u64
+    assert s.overlay is .None
+    // Valid submit (exactly 10 codepoints is enough).
+    rep_edit(mut s, "onboarding-pw", "0123456789")
+    rep_edit(mut s, "onboarding-pw2", "0123456789")
+    rep_t_cmd(mut s, "submit:onboarding-confirm")
+    assert s.mode is .Unlocked
+    assert s.onb_pw == ""
+    assert s.onb_pw2 == ""
+    assert s.onb_pw_err == ""
+    assert s.onb_confirm_err == ""
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[0u64].status is .Connected
+    assert s.toasts.len() == 1u64
+    assert s.toasts[0u64].id == 1u64
+    assert s.toasts[0u64].kind == REP_TOAST_SUCCESS
+    assert s.toasts[0u64].text == "Local vault created — welcome to BloodTerm"
+    assert s.toasts[0u64].expires_at_ms == 3600i64
+    // Locked flow.
+    apply_scene(mut s, "locked")
+    rep_t_cmd(mut s, "locked-show")
+    assert s.locked_show
+    rep_t_cmd(mut s, "locked-show")
+    assert s.locked_show == false
+    rep_t_cmd(mut s, "locked-unlock")
+    assert s.mode is .Locked
+    assert s.locked_err == "Enter your master password."
+    rep_edit(mut s, "locked-pw", "wrong")
+    rep_t_cmd(mut s, "submit:locked-password")
+    assert s.mode is .Locked
+    assert s.locked_err == "That password doesn't match this vault. Check it and try again."
+    rep_edit(mut s, "locked-pw", "demo")
+    rep_t_cmd(mut s, "locked-unlock")
+    assert s.mode is .Unlocked
+    assert s.locked_pw == ""
+    assert s.locked_err == ""
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[0u64].status is .Connected
+    // Demo device unlock is a no-op.
+    rep_edit(mut s, "locked-pw", "demo")
+    rep_t_cmd(mut s, "locked-unlock-device")
+    assert s.mode is .Unlocked
+    assert s.locked_pw == "demo"
+    // Demo-only mode links reset both auth forms.
+    rep_t_cmd(mut s, "auth:to-onboarding")
+    assert s.mode is .Onboarding
+    assert s.locked_pw == ""
+    assert s.onb_pw == ""
+    rep_t_cmd(mut s, "auth:to-locked")
+    assert s.mode is .Locked
+    assert s.locked_err == ""
+}
+}
+
+test "rep shell commands" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    rep_t_cmd(mut s, "collapse-sidebar")
+    assert s.sidebar_collapsed
+    rep_t_cmd(mut s, "expand-sidebar")
+    assert s.sidebar_collapsed == false
+    rep_t_cmd(mut s, "filter:fav")
+    assert s.sidebar_filter == 1u8
+    rep_t_cmd(mut s, "filter:g:g-prod")
+    assert s.sidebar_filter == 2u8
+    assert s.sidebar_filter_group == "g-prod"
+    rep_t_cmd(mut s, "filter:all")
+    assert s.sidebar_filter == 0u8
+    assert s.sidebar_filter_group == ""
+    // host-row on an existing tab activates it.
+    rep_t_cmd(mut s, "host-row:h-prod-web-01")
+    assert s.tabs.len() == 1u64
+    assert s.active_tab == 1i64
+    // host-row on a known host opens a new Connected demo tab.
+    rep_t_cmd(mut s, "host-row:h-prod-web-02")
+    assert s.tabs.len() == 2u64
+    assert s.tabs[1u64].id == 2u64
+    assert s.tabs[1u64].label == "prod-web-02"
+    assert s.tabs[1u64].status is .Connected
+    assert s.active_tab == 2i64
+    assert s.focused_terminal == 2u64
+    // Unknown host key -> TOFU modal, no tab.
+    rep_t_cmd(mut s, "host-row:h-metrics-01")
+    assert s.tabs.len() == 2u64
+    assert s.overlay is .HostKey
+    assert s.host_key.host_label == "metrics-01"
+    assert s.host_key.mismatch == false
+    assert s.host_key.fingerprint == "SHA256:BRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k"
+    assert s.host_key.ack == false
+    // Mismatch host -> mismatch modal.
+    rep_t_cmd(mut s, "overlay:close")
+    assert s.overlay is .None
+    rep_t_cmd(mut s, "host-row:h-ci-runner-03")
+    assert s.overlay is .HostKey
+    assert s.host_key.mismatch
+    assert s.host_key.trusted_fp == REP_FP_CI_RUNNER
+    assert s.host_key.trusted_type == "ssh-ed25519"
+    rep_t_cmd(mut s, "overlay:scrim")
+    assert s.overlay is .None
+    // empty-fav opens a tab; host-star toggles favorite.
+    rep_t_cmd(mut s, "empty-fav:h-prod-db-primary")
+    assert s.tabs.len() == 3u64
+    assert s.tabs[2u64].label == "prod-db-primary"
+    rep_t_cmd(mut s, "host-star:h-prod-web-01")
+    assert s.hosts[0u64].favorite == false
+    rep_t_cmd(mut s, "host-star:h-prod-web-01")
+    assert s.hosts[0u64].favorite
+    // host-edit opens the editor; unknown edit target leaves the overlay closed.
+    rep_t_cmd(mut s, "host-edit:h-prod-web-01")
+    assert s.overlay is .HostEditor
+    assert s.host_form.editing_id == "h-prod-web-01"
+    assert s.overlay_return == "host-row"
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "host-edit:h-missing")
+    assert s.overlay is .None
+    // Tab activate / focus / close in the split scene.
+    apply_scene(mut s, "split")
+    rep_t_cmd(mut s, "tab:1")
+    assert s.active_tab == 1i64
+    assert s.focus_pane == 0u8
+    assert s.focused_terminal == 1u64
+    rep_t_cmd(mut s, "pane-focus:2")
+    assert s.focus_pane == 1u8
+    assert s.focused_terminal == 2u64
+    rep_t_cmd(mut s, "pane-focus:1")
+    assert s.focus_pane == 0u8
+    assert s.focused_terminal == 1u64
+    rep_t_cmd(mut s, "terminal:2")
+    assert s.focus_pane == 1u8
+    assert s.focused_terminal == 2u64
+    rep_t_cmd(mut s, "tab-close:1")
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].id == 2u64
+    assert s.active_tab == 2i64
+    assert s.split_tab == -1i64
+    assert s.focus_pane == 0u8
+    assert s.focused_terminal == 2u64
+    rep_t_cmd(mut s, "tab-close:2")
+    assert s.tabs.len() == 0u64
+    assert s.active_tab == -1i64
+    assert s.split_tab == -1i64
+    assert s.focused_terminal == 0u64
+    assert s.files_dock == false
+    // files-action toggles the dock only when tabs exist.
+    apply_scene(mut s, "workspace")
+    rep_t_cmd(mut s, "files-action")
+    assert s.files_dock
+    assert s.view is .Terminal
+    rep_t_cmd(mut s, "files-action")
+    assert s.files_dock == false
+    // split menu: terminal with 1 tab -> toast.
+    rep_t_cmd(mut s, "split-action")
+    assert s.overlay is .SplitMenu
+    assert s.overlay_return == "split-action"
+    rep_t_cmd(mut s, "split:panel")
+    assert s.overlay is .SplitMenu
+    rep_t_cmd(mut s, "split:terminal")
+    assert s.overlay is .None
+    assert s.split_tab == -1i64
+    assert s.toasts.len() == 1u64
+    assert s.toasts[0u64].kind == REP_TOAST_INFO
+    assert s.toasts[0u64].text == "Open another host or tab first"
+    // split menu with two tabs: active (2) + first other (1).
+    rep_t_cmd(mut s, "host-row:h-prod-web-02")
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:terminal")
+    assert s.split_tab == 1i64
+    assert s.active_tab == 2i64
+    assert s.focus_pane == 0u8
+    assert s.focused_terminal == 2u64
+    assert s.overlay is .None
+    // toggle split off.
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:terminal")
+    assert s.split_tab == -1i64
+    assert s.focus_pane == 0u8
+    assert s.focused_terminal == 2u64
+    // split:dock-files toggles the Files dock.
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:dock-files")
+    assert s.files_dock
+    assert s.view is .Terminal
+    assert s.overlay is .None
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:dock-files")
+    assert s.files_dock == false
+    // From the full-window SFTP view the dock command returns to Terminal.
+    apply_scene(mut s, "sftp")
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:dock-files")
+    assert s.files_dock == false
+    assert s.view is .Terminal
+    // No tabs: dock command toasts.
+    apply_scene(mut s, "empty-session")
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "split:dock-files")
+    assert s.toasts.len() == 1u64
+    assert s.toasts[0u64].text == "Connect to a host first"
+    rep_t_cmd(mut s, "files-action")
+    assert s.files_dock == false
+    assert s.view is .Terminal
+    // toggle-theme was removed with the dark-only theme: ignored, no state change, no toast.
+    apply_scene(mut s, "workspace")
+    rep_t_cmd(mut s, "toggle-theme")
+    assert s.settings.theme == "dark"
+    assert s.toasts.len() == 0u64
+    rep_t_cmd(mut s, "toggle-theme")
+    assert s.settings.theme == "dark"
+    assert s.toasts.len() == 0u64
+    // tool-* / search-trigger / new-host overlay opens.
+    rep_t_cmd(mut s, "tool-keys")
+    assert s.overlay is .Keychain
+    assert s.keychain.selected == "k-prod"
+    rep_t_cmd(mut s, "overlay:close")
+    assert s.overlay is .None
+    rep_t_cmd(mut s, "tool-known-hosts")
+    assert s.overlay is .KnownHosts
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "tool-snippets")
+    assert s.overlay is .Snippets
+    assert s.snippet.editing_id == "sn-du"
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "tool-forwards")
+    assert s.overlay is .Forwarding
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "tool-transfer")
+    assert s.overlay is .ImportExport
+    assert s.ie.tab == 0u8
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "tool-settings")
+    assert s.overlay is .Settings
+    rep_t_cmd(mut s, "overlay:close")
+    rep_t_cmd(mut s, "search-trigger")
+    assert s.overlay is .Palette
+    assert s.overlay_return == "search-trigger"
+    rep_t_cmd(mut s, "new-host")
+    assert s.overlay is .HostEditor
+    assert s.host_form.editing_id == ""
+    assert s.overlay_return == "new-host"
+    // lock-vault disconnects when lock_disconnects is on.
+    apply_scene(mut s, "workspace")
+    rep_t_cmd(mut s, "lock-vault")
+    assert s.mode is .Locked
+    assert s.tabs.len() == 0u64
+    assert s.files_dock == false
+    assert s.view is .Terminal
+    // lock-vault keeps tabs when lock_disconnects is off.
+    apply_scene(mut s, "workspace")
+    s.settings.lock_disconnects = false
+    rep_t_cmd(mut s, "split-action")
+    rep_t_cmd(mut s, "lock-vault")
+    assert s.mode is .Locked
+    assert s.overlay is .None
+    assert s.tabs.len() == 1u64
+    // Unknown command id is a safe no-op.
+    rep_t_cmd(mut s, "unknown:whatever")
+    assert s.mode is .Locked
+    assert s.tabs.len() == 1u64
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, "", mut cmds)
+    assert s.mode is .Locked
+}
+}
+
+test "rep settings palette sftp commands and toasts" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "settings")
+    assert s.overlay is .Settings
+    // The removed settings-theme:* commands are no-ops: theme stays "dark", no toast.
+    rep_t_cmd(mut s, "settings-theme:1")
+    assert s.settings.theme == "dark"
+    rep_t_cmd(mut s, "settings-theme:0")
+    assert s.settings.theme == "dark"
+    rep_t_cmd(mut s, "settings-theme:2")
+    assert s.settings.theme == "dark"
+    assert s.toasts.len() == 0u64
+    rep_t_cmd(mut s, "settings-reduce-motion")
+    assert s.settings.reduce_motion
+    rep_t_cmd(mut s, "settings-reduce-motion")
+    assert s.settings.reduce_motion == false
+    // Demo font clamp 11..17 step 1.
+    rep_t_cmd(mut s, "settings-font-dec")
+    assert s.settings.term_px == 12.0
+    let i = 0u64
+    while i < 10u64 {
+        rep_t_cmd(mut s, "settings-font-inc")
+        i += 1u64
+    }
+    assert s.settings.term_px == 17.0
+    let j = 0u64
+    while j < 10u64 {
+        rep_t_cmd(mut s, "settings-font-dec")
+        j += 1u64
+    }
+    assert s.settings.term_px == 11.0
+    rep_t_cmd(mut s, "settings-font-inc")
+    assert s.settings.term_px == 12.0
+    rep_t_cmd(mut s, "settings-scrollback:0")
+    assert s.settings.scrollback_lines == 2000u64
+    rep_t_cmd(mut s, "settings-scrollback:2")
+    assert s.settings.scrollback_lines == 50000u64
+    rep_t_cmd(mut s, "settings-scrollback:1")
+    assert s.settings.scrollback_lines == 10000u64
+    rep_t_cmd(mut s, "settings-autolock:0")
+    assert s.settings.auto_lock_min == 5u64
+    rep_t_cmd(mut s, "settings-autolock:2")
+    assert s.settings.auto_lock_min == 30u64
+    rep_t_cmd(mut s, "settings-autolock:3")
+    assert s.settings.auto_lock_min == 60u64
+    rep_t_cmd(mut s, "settings-autolock:1")
+    assert s.settings.auto_lock_min == 15u64
+    rep_t_cmd(mut s, "settings-lock-disconnect")
+    assert s.settings.lock_disconnects == false
+    rep_t_cmd(mut s, "settings-lock-disconnect")
+    assert s.settings.lock_disconnects
+    // Settings commands are ignored while the overlay is closed.
+    rep_t_cmd(mut s, "overlay:close")
+    assert s.overlay is .None
+    rep_t_cmd(mut s, "settings-theme:1")
+    assert s.settings.theme == "dark"
+    // settings:reset re-seeds the demo data + toast.
+    apply_scene(mut s, "settings")
+    s.settings.term_px = 16.0
+    rep_t_cmd(mut s, "settings:reset")
+    assert s.overlay is .None
+    assert s.settings.term_px == 13.0
+    assert s.settings.theme == "dark"
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.toasts.len() == 1u64
+    assert s.toasts[0u64].kind == REP_TOAST_SUCCESS
+    assert s.toasts[0u64].text == "Demo data reset"
+    // Palette query edits reset the selection; clear wipes it; closing clears the query.
+    apply_scene(mut s, "palette-connect")
+    assert s.palette.selected == 0i64
+    s.palette.selected = 3i64
+    rep_edit(mut s, "palette-query", "web")
+    assert s.palette.query == "web"
+    assert s.palette.selected == 0i64
+    rep_t_cmd(mut s, "palette:clear")
+    assert s.palette.query == ""
+    assert s.palette.selected == 0i64
+    rep_edit(mut s, "palette-query", "deploy")
+    rep_t_cmd(mut s, "overlay:close")
+    assert s.overlay is .None
+    assert s.palette.query == ""
+    // sftp basics.
+    apply_scene(mut s, "sftp")
+    rep_t_cmd(mut s, "sftp:aim-local")
+    assert s.sftp.active_side == REP_SIDE_LOCAL
+    rep_t_cmd(mut s, "sftp:aim-remote")
+    assert s.sftp.active_side == REP_SIDE_REMOTE
+    rep_t_cmd(mut s, "sftp:back")
+    assert s.view is .Terminal
+    assert s.files_dock == false
+    // Toasts: max 4 (drop oldest), TTL 3600 ms, ids increment.
+    apply_scene(mut s, "workspace")
+    assert s.toasts.len() == 0u64
+    let k = 0u64
+    while k < 6u64 {
+        rep_push_toast(mut s, REP_TOAST_INFO, "t${k}")
+        k += 1u64
+    }
+    assert s.toasts.len() == 4u64
+    assert s.toasts[0u64].id == 3u64
+    assert s.toasts[0u64].text == "t2"
+    assert s.toasts[3u64].id == 6u64
+    assert s.toasts[3u64].text == "t5"
+    assert s.toasts[3u64].kind == REP_TOAST_INFO
+    assert s.toasts[3u64].expires_at_ms == 3600i64
+    assert s.next_toast_id == 7u64
+    s.now_ms = 5000i64
+    rep_push_toast(mut s, REP_TOAST_DANGER, "boom")
+    assert s.toasts.len() == 4u64
+    assert s.toasts[3u64].id == 7u64
+    assert s.toasts[3u64].kind == REP_TOAST_DANGER
+    assert s.toasts[3u64].expires_at_ms == 8600i64
+}
+}
+
+test "rep demo terminal transcripts and output" {
+    let t = rep_tab_make(1u64, "h-prod-web-01", "prod-web-01", "10.24.8.11", 22u16, "deploy", 0i64, true)
+    assert t.status is .Connected
+    assert t.connect_at_ms == 0i64
+    assert t.home == "/home/deploy"
+    assert t.lines.len() == 30u64
+    assert t.lines[0u64].runs.len() == 1u64
+    assert t.lines[0u64].runs[0u64].text == "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-51-generic x86_64)"
+    assert t.lines[0u64].runs[0u64].bold
+    assert t.lines[0u64].runs[0u64].tone == REP_TONE_WHITE
+    assert t.lines[1u64].runs[0u64].text == " "
+    assert t.lines[2u64].runs.len() == 3u64
+    assert t.lines[2u64].runs[0u64].text == " * "
+    assert t.lines[2u64].runs[0u64].tone == REP_TONE_GREEN
+    assert t.lines[2u64].runs[1u64].text == "Documentation:"
+    assert t.lines[2u64].runs[1u64].bold
+    assert t.lines[29u64].runs[0u64].text == "active"
+    assert t.lines[29u64].runs[0u64].tone == REP_TONE_GREEN
+    // Generic tab: Connecting deadline now + 0.9 + 0.12*(id % 3) s.
+    let g = rep_tab_make(2u64, "", "example", "example.com", 2200u16, "root", 1000i64, false)
+    assert g.status is .Connecting
+    assert g.connect_at_ms == 2140i64
+    assert g.home == "/root"
+    assert g.lines.len() == 0u64
+    let gl = rep_session_lines(g)
+    assert gl.len() == 3u64
+    assert gl[0u64].runs[0u64].text == "Connected to example"
+    assert gl[0u64].runs[0u64].bold
+    assert gl[0u64].runs[1u64].text == "  ·  root@example.com:2200"
+    assert gl[0u64].runs[1u64].tone == REP_TONE_DIM
+    assert gl[1u64].runs[0u64].text == "Last login: Wed Dec 24 21:08:44 2026 from 10.24.0.4"
+    // bastion-eu adds uptime + blank.
+    let b = rep_tab_make(3u64, "", "bastion-eu", "bastion.eu.cppterm.dev", 22u16, "ops", 0i64, true)
+    assert b.lines.len() == 6u64
+    assert b.lines[3u64].runs.len() == 5u64
+    assert b.lines[3u64].runs[0u64].text == "ops@bastion-eu"
+    assert b.lines[3u64].runs[0u64].bold
+    assert b.lines[3u64].runs[0u64].tone == REP_TONE_GREEN
+    assert b.lines[3u64].runs[1u64].text == ":"
+    assert b.lines[3u64].runs[1u64].tone == REP_TONE_DIM
+    assert b.lines[3u64].runs[2u64].text == "~"
+    assert b.lines[3u64].runs[2u64].tone == REP_TONE_CYAN
+    assert b.lines[3u64].runs[3u64].text == "$ "
+    assert b.lines[4u64].runs.len() == 5u64
+    assert b.lines[4u64].runs[0u64].text == " 14:32:07"
+    assert b.lines[4u64].runs[0u64].tone == REP_TONE_CYAN
+    assert b.lines[4u64].runs[2u64].text == "42 days,  3:17"
+    assert b.lines[4u64].runs[4u64].text == "0.08, 0.11, 0.09"
+    // prod-db-primary.
+    let db = rep_tab_make(4u64, "h-prod-db-primary", "prod-db-primary", "10.24.9.20", 2222u16, "dba", 0i64, true)
+    assert db.home == "/home/dba"
+    assert db.lines.len() == 14u64
+    assert db.lines[0u64].runs[0u64].text == "PostgreSQL 16.4 on x86_64-pc-linux-gnu"
+    assert db.lines[1u64].runs[0u64].text == "Host 10.24.9.20:2222  ·  primary  ·  1 replica streaming"
+    assert db.lines[6u64].runs.len() == 5u64
+    assert db.lines[6u64].runs[4u64].text == "psql -c \"select count(*) from orders;\""
+    assert db.lines[9u64].runs[0u64].text == "  1842093"
+    assert db.lines[13u64].runs[0u64].text == "active"
+    // staging-api.
+    let st = rep_tab_make(5u64, "h-staging-api", "staging-api", "staging.api.internal", 22u16, "ubuntu", 0i64, true)
+    assert st.lines.len() == 8u64
+    assert st.lines[0u64].runs[0u64].text == "Welcome to staging-api (Ubuntu 24.04.1 LTS)"
+    assert st.lines[5u64].runs[0u64].text == "api          "
+    assert st.lines[5u64].runs[1u64].text == "running"
+    assert st.lines[5u64].runs[1u64].tone == REP_TONE_GREEN
+    assert st.lines[5u64].runs[2u64].text == "    0.0.0.0:8080->8080/tcp"
+    // outputFor(t, ...) on prod-web-01.
+    let pwd = rep_output_for(t, "pwd")
+    assert pwd.len() == 1u64
+    assert pwd[0u64].runs[0u64].text == "/home/deploy"
+    let who = rep_output_for(t, "whoami")
+    assert who[0u64].runs[0u64].text == "deploy"
+    let hn = rep_output_for(t, "hostname")
+    assert hn[0u64].runs[0u64].text == "prod-web-01"
+    let date = rep_output_for(t, "date")
+    assert date[0u64].runs[0u64].text == "Fri 25 Dec 2026 14:32:07 UTC"
+    let ls = rep_output_for(t, "ls")
+    assert ls.len() == 2u64
+    assert ls[0u64].runs.len() == 9u64
+    assert ls[0u64].runs[0u64].text == "logs/"
+    assert ls[0u64].runs[0u64].bold
+    assert ls[0u64].runs[0u64].tone == REP_TONE_CYAN
+    assert ls[0u64].runs[8u64].text == "backup-2026-12-24.tar.gz"
+    assert ls[1u64].runs.len() == 7u64
+    let dk = rep_output_for(t, "docker ps")
+    assert dk.len() == 5u64
+    assert dk[0u64].runs[0u64].text == "NAMES        STATUS       PORTS"
+    assert dk[2u64].runs.len() == 3u64
+    assert dk[2u64].runs[0u64].text == "api-blue     "
+    assert dk[2u64].runs[1u64].text == "Up 6 days    "
+    assert dk[2u64].runs[2u64].text == "127.0.0.1:8081->8080/tcp"
+    assert dk[4u64].runs.len() == 2u64
+    assert dk[4u64].runs[0u64].text == "worker-jobs  "
+    let df = rep_output_for(t, "df -h /")
+    assert df.len() == 4u64
+    assert df[0u64].runs[0u64].text == "Filesystem      Size  Used Avail Use% Mounted on"
+    assert df[0u64].runs[0u64].tone == REP_TONE_DIM
+    assert df[1u64].runs[1u64].text == "62%"
+    assert df[1u64].runs[1u64].tone == REP_TONE_YELLOW
+    assert df[1u64].runs[2u64].text == " /"
+    let up = rep_output_for(t, "uptime")
+    assert up.len() == 1u64
+    assert up[0u64].runs.len() == 5u64
+    assert up[0u64].runs[0u64].text == " 14:32:07"
+    let help = rep_output_for(t, "help")
+    assert help.len() == 6u64
+    assert help[0u64].runs[0u64].text == "Demo shell commands"
+    assert help[4u64].runs[0u64].text == "Ctrl+Shift+C"
+    assert help[4u64].runs[0u64].tone == REP_TONE_YELLOW
+    assert help[4u64].runs[1u64].text == " copies the buffer  ·  "
+    let du = rep_output_for(t, "du -xh --max-depth=1 / | sort -rh | head -20")
+    assert du.len() == 5u64
+    assert du[0u64].runs[0u64].text == "4.1G\t"
+    assert du[0u64].runs[0u64].tone == REP_TONE_YELLOW
+    assert du[0u64].runs[1u64].text == "/var/lib/docker"
+    assert du[4u64].runs[1u64].text == "/etc"
+    // C++ quirk kept faithfully: `head` is the first whitespace-split word ("who;" here), so the
+    // `head == "who" && starts("who;")` branch never matches and the command falls through.
+    let w = rep_output_for(t, "who; ss -tnp | grep ':22'")
+    assert w.len() == 1u64
+    assert w[0u64].runs[0u64].text == "zsh: command not found: who;  ·  type help for demo commands"
+    assert w[0u64].runs[0u64].tone == REP_TONE_DIM
+    let tail = rep_output_for(t, "sudo tail -f /var/log/nginx/error.log")
+    assert tail.len() == 3u64
+    assert tail[0u64].runs[0u64].tone == REP_TONE_YELLOW
+    assert tail[1u64].runs[0u64].tone == REP_TONE_RED
+    assert tail[1u64].runs[0u64].text == "2026/12/25 14:31:58 [error] 812#812: *4821 connect() failed (111) while connecting to upstream"
+    assert tail[2u64].runs[0u64].tone == REP_TONE_FAINT
+    assert tail[2u64].runs[0u64].text == "(demo stream paused after 2 lines)"
+    let rst = rep_output_for(t, "sudo systemctl restart cppterm-api")
+    assert rst.len() == 4u64
+    assert rst[0u64].runs[0u64].text == "● "
+    assert rst[0u64].runs[0u64].tone == REP_TONE_GREEN
+    assert rst[0u64].runs[1u64].text == "cppterm-api.service"
+    assert rst[0u64].runs[1u64].bold
+    assert rst[0u64].runs[2u64].text == " - CppTerm API"
+    assert rst[3u64].runs[0u64].text == "active"
+    let jc = rep_output_for(t, "sudo journalctl -u cppterm-api -n 40 --no-pager")
+    assert jc.len() == 4u64
+    assert jc[0u64].runs[1u64].text == "GET /health 200 2ms"
+    assert jc[3u64].runs[1u64].text == "Started CppTerm API."
+    assert jc[3u64].runs[1u64].tone == REP_TONE_GREEN
+    let sa = rep_output_for(t, "systemctl is-active nginx")
+    assert sa[0u64].runs[0u64].text == "active"
+    assert sa[0u64].runs[0u64].tone == REP_TONE_GREEN
+    let sp = rep_output_for(t, "systemctl is-active postgresql")
+    assert sp[0u64].runs[0u64].text == "active"
+    let sb = rep_output_for(t, "systemctl is-active bogus")
+    assert sb[0u64].runs[0u64].text == "inactive"
+    assert sb[0u64].runs[0u64].tone == REP_TONE_DIM
+    let pg = rep_output_for(t, "pg_lsclusters")
+    assert pg.len() == 2u64
+    assert pg[1u64].runs[1u64].text == "online"
+    let ossl = rep_output_for(t, "echo | openssl s_client -connect host:443")
+    assert ossl.len() == 2u64
+    assert ossl[0u64].runs[0u64].text == "notBefore=Dec 14 09:12:00 2026 GMT"
+    assert ossl[1u64].runs[0u64].text == "notAfter=Mar 14 09:12:00 2027 GMT"
+    let nf = rep_output_for(t, "foo bar")
+    assert nf.len() == 1u64
+    assert nf[0u64].runs[0u64].text == "zsh: command not found: foo  ·  type help for demo commands"
+    assert nf[0u64].runs[0u64].tone == REP_TONE_DIM
+}
+
+test "rep demo terminal submit run and paste" {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    s.tabs[0u64].input = "pwd"
+    let closed1 = rep_tab_submit_at(mut s, 0u64)
+    assert closed1 == false
+    assert s.tabs[0u64].input == ""
+    assert s.tabs[0u64].cursor == 0u64
+    assert s.tabs[0u64].lines.len() == 32u64
+    assert s.tabs[0u64].lines[30u64].runs.len() == 5u64
+    assert s.tabs[0u64].lines[30u64].runs[4u64].text == "pwd"
+    assert s.tabs[0u64].lines[30u64].runs[4u64].tone == REP_TONE_WHITE
+    assert s.tabs[0u64].lines[31u64].runs[0u64].text == "/home/deploy"
+    assert s.tabs[0u64].history.len() == 1u64
+    assert s.tabs[0u64].history[0u64] == "pwd"
+    // clear wipes lines and records history; no echo line.
+    s.tabs[0u64].input = "clear"
+    let closed2 = rep_tab_submit_at(mut s, 0u64)
+    assert closed2 == false
+    assert s.tabs[0u64].lines.len() == 0u64
+    // C++ returns before the history push for `clear`.
+    assert s.tabs[0u64].history.len() == 1u64
+    // empty input echoes the prompt only and is not recorded.
+    s.tabs[0u64].input = "   "
+    let closed3 = rep_tab_submit_at(mut s, 0u64)
+    assert closed3 == false
+    assert s.tabs[0u64].lines.len() == 1u64
+    assert s.tabs[0u64].history.len() == 1u64
+    // exit closes the tab.
+    s.tabs[0u64].input = "exit"
+    let closed4 = rep_tab_submit_at(mut s, 0u64)
+    assert closed4
+    assert s.tabs[0u64].lines.len() == 3u64
+    assert s.tabs[0u64].lines[2u64].runs[0u64].text == "logout"
+    assert s.tabs[0u64].lines[2u64].runs[0u64].tone == REP_TONE_DIM
+    // runCommand sanitizes a single line first.
+    let closed5 = rep_tab_run_command_at(mut s, 0u64, "foo\nbar")
+    assert closed5 == false
+    assert s.tabs[0u64].lines.len() == 5u64
+    assert s.tabs[0u64].lines[3u64].runs[4u64].text == "foobar"
+    assert s.tabs[0u64].lines[4u64].runs[0u64].text == "zsh: command not found: foobar  ·  type help for demo commands"
+    // finish_connecting fills the transcript.
+    s.tabs[0u64].status = .Connecting
+    s.tabs[0u64].lines = []
+    rep_tab_finish_connecting(mut s, 0u64)
+    assert s.tabs[0u64].status is .Connected
+    assert s.tabs[0u64].lines.len() == 30u64
+    // sanitizePaste.
+    assert rep_sanitize_paste("a\nb\tc\r\nd", true) == "abcd"
+    assert rep_sanitize_paste("a\nb\tc", false) == "a b c"
+    assert rep_sanitize_paste("plain", true) == "plain"
+    // visibleText.
+    s.tabs[0u64].input = "ls"
+    let vis = rep_tab_visible_text(s.tabs[0u64].clone())
+    assert vis.starts_with("Welcome to Ubuntu 24.04.1 LTS")
+    assert vis.ends_with("deploy@prod-web-01:~$ ls\n")
+    assert rep_tab_prompt_text(s.tabs[0u64].clone()) == "deploy@prod-web-01:~$ "
+}
+
+test "rep quick connect demo" {
+    let s = new_rep_state()
+    apply_scene(mut s, "empty-session")
+    rep_connect_quick_demo(mut s, "deploy@10.24.8.11")
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[0u64].host_id == "h-prod-web-01"
+    assert s.tabs[0u64].status is .Connected
+    // Existing tab returned: no duplicate.
+    rep_connect_quick_demo(mut s, "deploy@10.24.8.11")
+    assert s.tabs.len() == 1u64
+    // dba@10.24.9.20:2222 matches prod-db-primary.
+    rep_connect_quick_demo(mut s, "dba@10.24.9.20:2222")
+    assert s.tabs.len() == 2u64
+    assert s.tabs[1u64].label == "prod-db-primary"
+    // Unknown target -> ephemeral demo tab labelled with the hostname, default user deploy.
+    rep_connect_quick_demo(mut s, "example.internal:2200")
+    assert s.tabs.len() == 3u64
+    assert s.tabs[2u64].label == "example.internal"
+    assert s.tabs[2u64].host_id == ""
+    assert s.tabs[2u64].username == "deploy"
+    assert s.tabs[2u64].port == 2200u16
+    assert s.tabs[2u64].status is .Connected
+    // Tab ids continue from initDemo's next_tab_id (empty-session cleared tabs but not the counter).
+    assert s.active_tab == s.tabs[2u64].id.to_i64()
+    assert s.focused_terminal == s.tabs[2u64].id
+    // Empty host part is ignored.
+    rep_connect_quick_demo(mut s, "deploy@")
+    assert s.tabs.len() == 3u64
+    // @ with empty user defaults to deploy.
+    rep_connect_quick_demo(mut s, "@10.24.8.12")
+    assert s.tabs.len() == 4u64
+    assert s.tabs[3u64].label == "prod-web-02"
+}

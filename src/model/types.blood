@@ -1,0 +1,171 @@
+/// Core domain types, errors and limits (hosts, groups, keys, known hosts, snippets, forwards).
+namespace bloodterm.model
+
+@derive(Eq, Show) pub enum CoreError {
+    InvalidInput(str)
+}
+
+@derive(Copy, Eq, Show) pub enum AuthMethod {
+    Password, Key, Agent
+}
+
+pub fn AuthMethod.as_str(a: AuthMethod) -> str {
+    match a {
+        .Password => "password"
+        .Key => "key"
+        .Agent => "agent"
+    }
+}
+
+pub fn AuthMethod.label(a: AuthMethod) -> str {
+    match a {
+        .Password => "Password"
+        .Key => "SSH key"
+        .Agent => "SSH agent"
+    }
+}
+
+pub fn AuthMethod.from_str(s: str) -> AuthMethod {
+    if s == "key" {
+        .Key
+    } else if s == "agent" {
+        .Agent
+    } else {
+        .Password
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum ForwardKind {
+    Local, Remote, Dynamic
+}
+
+pub fn ForwardKind.as_str(k: ForwardKind) -> str {
+    match k {
+        .Local => "local"
+        .Remote => "remote"
+        .Dynamic => "dynamic"
+    }
+}
+
+pub fn ForwardKind.label(k: ForwardKind) -> str {
+    match k {
+        .Local => "Local (-L)"
+        .Remote => "Remote (-R)"
+        .Dynamic => "Dynamic (-D)"
+    }
+}
+
+pub fn ForwardKind.from_str(s: str) -> ForwardKind {
+    if s == "dynamic" {
+        .Dynamic
+    } else if s == "remote" {
+        .Remote
+    } else {
+        .Local
+    }
+}
+
+pub struct Host {
+    pub id: str = ""
+    pub label: str = ""
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub username: str = ""
+    pub auth_method: AuthMethod = .Password
+    pub key_id: str = ""
+    pub group_id: str = ""
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+    pub notes: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct HostInput {
+    pub label: str = ""
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub username: str = ""
+    pub auth_method: AuthMethod = .Password
+    pub key_id: str = ""
+    pub group_id: str = ""
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+    pub notes: str = ""
+}
+
+pub struct Group {
+    pub id: str = ""
+    pub name: str = ""
+    pub sort_order: i64 = 0
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct SshKey {
+    pub id: str = ""
+    pub name: str = ""
+    pub key_type: str = ""
+    pub fingerprint_sha256: str = ""
+    pub public_key: str = ""
+    pub has_passphrase: bool = false
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct KnownHost {
+    pub id: str = ""
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub key_type: str = ""
+    pub public_key: str = ""
+    pub fingerprint_sha256: str = ""
+    pub added_at: i64 = 0
+}
+
+pub struct Snippet {
+    pub id: str = ""
+    pub name: str = ""
+    pub command: str = ""
+    pub description: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct PortForward {
+    pub id: str = ""
+    pub host_id: str = ""
+    pub name: str = ""
+    pub kind: ForwardKind = .Local
+    pub bind_host: str = "127.0.0.1"
+    pub bind_port: u16 = 0
+    pub target_host: str = ""
+    pub target_port: u16 = 0
+    pub auto_start: bool = false
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct PortForwardInput {
+    pub host_id: str = ""
+    pub name: str = ""
+    pub kind: ForwardKind = .Local
+    pub bind_host: str = "127.0.0.1"
+    pub bind_port: u16 = 0
+    pub target_host: str = ""
+    pub target_port: u16 = 0
+    pub auto_start: bool = false
+}
+
+pub struct HostKeyInfo {
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub key_type: str = ""
+    pub public_key: str = ""
+    pub fingerprint_sha256: str = ""
+}
+
+pub const MAX_NAME_LEN: u64 = 200u64
+pub const MAX_HOSTNAME_LEN: u64 = 253u64
+pub const MAX_USERNAME_LEN: u64 = 128u64
+pub const MAX_SNIPPET_LEN: u64 = 65536u64

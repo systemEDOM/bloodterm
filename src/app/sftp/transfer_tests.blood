@@ -1,0 +1,267 @@
+/// Phase 2 SFTP tests: enqueue, cancel, clear-done, delete, refresh and transfer tick lifecycle.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Transfers: enqueue, cancel, clear-done, delete, refresh
+// ---------------------------------------------------------------------------
+test "rep sftp transfers and delete refresh" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        assert s.sftp.transfers.len() == 2u64
+        assert s.sftp.next_transfer_id == 3u64
+        // Upload uses the Local pane selection even when the Remote pane is active.
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        rep_s_cmd(mut s, "sftp:upload")
+        assert s.sftp.transfers.len() == 3u64
+        assert s.sftp.next_transfer_id == 4u64
+        let u = s.sftp.transfers[2u64].clone()
+        assert u.id == 3u64
+        assert u.name == "prod-backup-2026-12-20.tar.gz"
+        assert u.dir == REP_XFER_UPLOAD
+        assert u.dest_side == REP_SIDE_REMOTE
+        assert u.dest_path == "/home/deploy"
+        assert u.dest_label == "/home/deploy"
+        assert u.entry.name == "prod-backup-2026-12-20.tar.gz"
+        assert u.entry.kind == REP_FILE_ARCHIVE
+        assert u.entry.size == 48200000u64
+        assert u.entry.modified == "25 Dec 2026"
+        assert u.total == 48200000u64
+        assert u.done == 0.0
+        assert rep_s_approx(u.speed, 48200000.0 / 2.95)
+        assert u.status == REP_XFER_ACTIVE
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Uploading “prod-backup-2026-12-20.tar.gz” → /home/deploy"
+        // Download uses the Remote pane selection.
+        rep_s_cmd(mut s, "sftp:download")
+        assert s.sftp.transfers.len() == 4u64
+        assert s.sftp.next_transfer_id == 5u64
+        let d = s.sftp.transfers[3u64].clone()
+        assert d.id == 4u64
+        assert d.name == "deploy.sh"
+        assert d.dir == REP_XFER_DOWNLOAD
+        assert d.dest_side == REP_SIDE_LOCAL
+        assert d.dest_path == "/Users/you/Downloads"
+        assert d.dest_label == "Downloads"
+        assert d.total == 4182u64
+        assert d.entry.modified == "25 Dec 2026"
+        assert rep_s_approx(d.speed, 4182.0 / 1.6)
+        assert d.status == REP_XFER_ACTIVE
+        assert rep_s_last_toast(s) == "Downloading “deploy.sh” → Downloads"
+        // Upload with no local selection -> info toast, no new transfer.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:crumb-local:1")
+        assert s.sftp.local_sel == ""
+        rep_s_cmd(mut s, "sftp:upload")
+        assert s.sftp.transfers.len() == 2u64
+        assert rep_s_last_toast(s) == "Select a file to upload — folder transfer isn't supported yet."
+        // Selected local entry is a directory -> same message.
+        rep_s_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_sel == "you"
+        rep_s_cmd(mut s, "sftp:upload")
+        assert s.sftp.transfers.len() == 2u64
+        assert rep_s_last_toast(s) == "Select a file to upload — folder transfer isn't supported yet."
+        // Download with a directory selected / nothing selected.
+        rep_s_cmd(mut s, "sftp:crumb-remote:2")
+        assert s.sftp.remote_sel == ""
+        rep_s_cmd(mut s, "sftp:download")
+        assert s.sftp.transfers.len() == 2u64
+        assert rep_s_last_toast(s) == "Select a file to download — folder transfer isn't supported yet."
+        rep_s_cmd(mut s, "sftp:row-remote:0")
+        assert s.sftp.remote_sel == "logs"
+        rep_s_cmd(mut s, "sftp:download")
+        assert s.sftp.transfers.len() == 2u64
+        assert rep_s_last_toast(s) == "Select a file to download — folder transfer isn't supported yet."
+        // Cancel only Active transfers; Done/Cancelled/missing are silent no-ops.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:cancel:2")
+        assert s.sftp.transfers[1u64].status == REP_XFER_CANCELLED
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Transfer cancelled: “backup-2026-12-24.tar.gz”"
+        let nt = s.toasts.len()
+        rep_s_cmd(mut s, "sftp:cancel:2")
+        rep_s_cmd(mut s, "sftp:cancel:1")
+        rep_s_cmd(mut s, "sftp:cancel:99")
+        rep_s_cmd(mut s, "sftp:cancel:abc")
+        assert s.toasts.len() == nt
+        assert s.sftp.transfers[0u64].status == REP_XFER_DONE
+        assert s.sftp.transfers[1u64].status == REP_XFER_CANCELLED
+        // clear-done keeps only Active rows.
+        rep_s_cmd(mut s, "sftp:upload")
+        assert s.sftp.transfers.len() == 3u64
+        let active_id = s.sftp.transfers[2u64].id
+        rep_s_cmd(mut s, "sftp:clear-done")
+        assert s.sftp.transfers.len() == 1u64
+        assert s.sftp.transfers[0u64].id == active_id
+        assert s.sftp.transfers[0u64].status == REP_XFER_ACTIVE
+
+        // Delete selected remote file.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:row-remote:8")
+        assert s.sftp.remote_sel == "notes.md"
+        rep_s_cmd(mut s, "sftp:delete")
+        let re = rep_sftp_remote_entries(s.sftp)
+        assert re.len() == 8u64
+        assert s.sftp.remote_sel == ""
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert rre_has(re, "notes.md") == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_s_last_toast(s) == "Deleted “notes.md”"
+        // Delete with no selection -> info toast, entries unchanged.
+        rep_s_cmd(mut s, "sftp:crumb-remote:2")
+        rep_s_cmd(mut s, "sftp:delete")
+        assert rep_sftp_remote_entries(s.sftp).len() == 8u64
+        assert rep_s_last_toast(s) == "Select a file or folder to delete"
+        // Delete a selected directory on the remote pane.
+        rep_s_cmd(mut s, "sftp:row-remote:3")
+        assert s.sftp.remote_sel == "tmp"
+        rep_s_cmd(mut s, "sftp:delete")
+        assert rep_sftp_remote_entries(s.sftp).len() == 7u64
+        assert rre_has(rep_sftp_remote_entries(s.sftp), "tmp") == false
+        assert rep_s_last_toast(s) == "Deleted “tmp”"
+        // Delete selected local file.
+        rep_s_cmd(mut s, "sftp:aim-local")
+        rep_s_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_sel == "prod-backup-2026-12-20.tar.gz"
+        rep_s_cmd(mut s, "sftp:delete")
+        let le = rep_sftp_local_entries(s.sftp)
+        assert le.len() == 4u64
+        assert le[0u64].name == "hosts-inventory.csv"
+        assert s.sftp.local_sel == ""
+        assert rep_s_last_toast(s) == "Deleted “prod-backup-2026-12-20.tar.gz”"
+
+        // Refresh: stable-sort dirs first then case-insensitive name; info toasts.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:aim-remote")
+        let mut_r = rep_sftp_remote_entries(s.sftp)
+        mut_r.push(RepFileEntry { name: "zzdir", kind: REP_FILE_DIR, size: 0u64, modified: "today".clone() })
+        mut_r.push(RepFileEntry { name: "Beta.txt", kind: REP_FILE_MARKDOWN, size: 1u64, modified: "today".clone() })
+        mut_r.push(RepFileEntry { name: "alpha.txt", kind: REP_FILE_MARKDOWN, size: 1u64, modified: "today".clone() })
+        s.sftp.remote_dirs.insert("/home/deploy", mut_r)
+        rep_s_cmd(mut s, "sftp:refresh")
+        let sorted = rep_sftp_remote_entries(s.sftp)
+        assert sorted.len() == 12u64
+        assert sorted[0u64].name == "logs"
+        assert sorted[1u64].name == "releases"
+        assert sorted[2u64].name == "scripts"
+        assert sorted[3u64].name == "tmp"
+        assert sorted[4u64].name == "zzdir"
+        assert sorted[5u64].name == "alpha.txt"
+        assert sorted[6u64].name == "backup-2026-12-24.tar.gz"
+        assert sorted[7u64].name == "Beta.txt"
+        assert sorted[8u64].name == "deploy.sh"
+        assert sorted[11u64].name == "notes.md"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Remote folder refreshed"
+        // Local refresh sorts too.
+        rep_s_cmd(mut s, "sftp:aim-local")
+        let mut_l = rep_sftp_local_entries(s.sftp)
+        mut_l.push(RepFileEntry { name: "zeta.md", kind: REP_FILE_MARKDOWN, size: 1u64, modified: "today".clone() })
+        mut_l.push(RepFileEntry { name: "Adir", kind: REP_FILE_DIR, size: 0u64, modified: "today".clone() })
+        s.sftp.local_dirs.insert("/Users/you/Downloads", mut_l)
+        rep_s_cmd(mut s, "sftp:refresh")
+        let lsorted = rep_sftp_local_entries(s.sftp)
+        assert lsorted[0u64].name == "Adir"
+        assert lsorted[0u64].kind == REP_FILE_DIR
+        assert lsorted[1u64].name == "cppterm-release-notes.md"
+        assert lsorted[6u64].name == "zeta.md"
+        assert rep_s_last_toast(s) == "Local folder refreshed"
+        // Refresh of a path missing from the dir map: no crash, no map entry created, still toasts.
+        apply_scene(mut s, "sftp")
+        s.sftp.remote_path = ["missing"]
+        rep_s_cmd(mut s, "sftp:refresh")
+        assert rep_sftp_remote_entries(s.sftp).len() == 0u64
+        assert rep_s_last_toast(s) == "Remote folder refreshed"
+    }
+}
+
+fn rre_has(list: Vec<RepFileEntry>, name: str) -> bool {
+    for e in list {
+        if e.name == name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Transfer tick lifecycle
+// ---------------------------------------------------------------------------
+test "rep sftp transfer tick lifecycle" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "sftp")
+    // Only Active transfers with total > 0 advance: fixture transfer 2 (download, speed 6.2 MB/s).
+    rep_sftp_tick(mut s, 16.0)
+    assert rep_s_approx(s.sftp.transfers[1u64].done, 131648716.8 + 6200000.0 * 0.016)
+    assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+    assert s.sftp.transfers[0u64].done == 6246.0
+    assert s.sftp.transfers[0u64].status == REP_XFER_DONE
+    rep_sftp_tick(mut s, 1600.0)
+    assert rep_s_approx(s.sftp.transfers[1u64].done, 141667916.8)
+    rep_sftp_tick(mut s, 10000.0)
+    assert rep_s_approx(s.sftp.transfers[1u64].done, 203667916.8)
+    assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+    // Completion clamps at total, flips to Done, and adds no toast.
+    rep_sftp_tick(mut s, 2000.0)
+    assert s.sftp.transfers[1u64].status == REP_XFER_DONE
+    assert s.sftp.transfers[1u64].done == 212336640.0
+    assert s.toasts.len() == 0u64
+    rep_sftp_tick(mut s, 5000.0)
+    assert s.sftp.transfers[1u64].done == 212336640.0
+    // New transfer: id 3 upload duration 2.95 s; completes on a 2950 ms tick.
+    apply_scene(mut s, "sftp")
+    rep_s_cmd(mut s, "sftp:upload")
+    assert s.sftp.transfers[2u64].id == 3u64
+    rep_sftp_tick(mut s, 2950.0)
+    assert s.sftp.transfers[2u64].status == REP_XFER_DONE
+    assert s.sftp.transfers[2u64].done == 48200000.0
+    // Download id 3 has duration 2.95 s (4182 bytes at 4182/2.95 B/s); a 3 s tick completes it.
+    apply_scene(mut s, "sftp")
+    rep_s_cmd(mut s, "sftp:download")
+    assert s.sftp.transfers[2u64].id == 3u64
+    rep_sftp_tick(mut s, 3000.0)
+    assert s.sftp.transfers[2u64].status == REP_XFER_DONE
+    assert s.sftp.transfers[2u64].done == 4182.0
+    // Cancelled transfers do not advance.
+    apply_scene(mut s, "sftp")
+    rep_s_cmd(mut s, "sftp:cancel:2")
+    let cancelled_done = s.sftp.transfers[1u64].done
+    rep_sftp_tick(mut s, 16.0)
+    assert s.sftp.transfers[1u64].done == cancelled_done
+    assert s.sftp.transfers[1u64].status == REP_XFER_CANCELLED
+    // Hidden queue (Terminal view, no dock): tick does not advance.
+    apply_scene(mut s, "sftp")
+    rep_s_cmd(mut s, "sftp:back")
+    assert s.view is .Terminal
+    assert s.files_dock == false
+    rep_sftp_tick(mut s, 16.0)
+    assert s.sftp.transfers[1u64].done == 131648716.8
+    assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+    // Files dock visible counts as visible even in Terminal view.
+    apply_scene(mut s, "workspace")
+    rep_s_cmd(mut s, "files-action")
+    assert s.files_dock
+    assert s.view is .Terminal
+    s.sftp = rep_sftp_demo_state()
+    rep_sftp_tick(mut s, 16.0)
+    assert rep_s_approx(s.sftp.transfers[1u64].done, 131648716.8 + 6200000.0 * 0.016)
+    // Zero-total Active transfers are skipped.
+    apply_scene(mut s, "sftp")
+    s.sftp.transfers.push(RepTransfer {
+        id: 9u64,
+        name: "zero.bin",
+        dir: REP_XFER_UPLOAD,
+        dest_side: REP_SIDE_REMOTE,
+        dest_path: "/home/deploy",
+        dest_label: "/home/deploy",
+        total: 0u64,
+        done: 0.0,
+        speed: 1234.0,
+        status: REP_XFER_ACTIVE,
+    })
+    rep_sftp_tick(mut s, 16.0)
+    assert s.sftp.transfers[2u64].done == 0.0
+    assert s.sftp.transfers[2u64].status == REP_XFER_ACTIVE
+    }
+}

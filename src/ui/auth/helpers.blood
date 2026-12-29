@@ -1,0 +1,81 @@
+/// Replica auth — pure helpers (split from `auth.blood`): auth layout constants, password
+/// strength (`App::passwordStrength`, `app.cpp:426-453`) and the byte right-pad helper.
+namespace bloodterm
+
+const REP_AUTH_VERSION: str = "0.2.1"
+const REP_AUTH_GAP: f32 = 15.0
+const REP_AUTH_LOCKED_GAP: f32 = 16.0
+const REP_AUTH_INPUT_H: f32 = 34.0
+const REP_AUTH_FIELD_GAP: f32 = 5.0
+const REP_AUTH_EYE: f32 = 30.0
+const REP_AUTH_EYE_GAP: f32 = 6.0
+const REP_AUTH_LABEL_H: f32 = 16.0
+const REP_AUTH_BTN_H: f32 = 38.0
+const REP_AUTH_DEVICE_H: f32 = 36.0
+const REP_AUTH_ROW_H: f32 = 24.0
+const REP_AUTH_METER_H: f32 = 17.0
+
+// ---------------------------------------------------------------------------
+// Pure helpers (CppTerm `App::passwordStrength`, `app.cpp:426-453`)
+// ---------------------------------------------------------------------------
+
+/// Strength score (0..3) + label. Empty -> 0 "Use at least 10 characters"; < 10 code points ->
+/// 0 "Too short"; < 12 -> 1 "Fair"; >= 12 with >= 3 of lower/upper/digit/other -> 3 "Strong",
+/// else 2 "Good".
+fn rep_auth_strength(pw: str) -> (u8, str) {
+    if pw.is_empty() {
+        return (0u8, "Use at least 10 characters")
+    }
+    let len = 0u64
+    for _c: u32 in pw.chars() {
+        len += 1u64
+    }
+    if len < 10u64 {
+        return (0u8, "Too short")
+    }
+    if len < 12u64 {
+        return (1u8, "Fair")
+    }
+    let lower = false
+    let upper = false
+    let digit = false
+    let other = false
+    for c: u32 in pw.chars() {
+        if c >= 48u32 && c <= 57u32 {
+            digit = true
+        } else if c >= 97u32 && c <= 122u32 {
+            lower = true
+        } else if c >= 65u32 && c <= 90u32 {
+            upper = true
+        } else {
+            other = true
+        }
+    }
+    let classes = 0u64
+    if lower {
+        classes += 1u64
+    }
+    if upper {
+        classes += 1u64
+    }
+    if digit {
+        classes += 1u64
+    }
+    if other {
+        classes += 1u64
+    }
+    if classes >= 3u64 {
+        (3u8, "Strong")
+    } else {
+        (2u8, "Good")
+    }
+}
+
+/// Right-pads `s` with spaces to `width` bytes (ASCII keys; mirrors the C++ `append(13 - size, ' ')`).
+fn rep_auth_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}

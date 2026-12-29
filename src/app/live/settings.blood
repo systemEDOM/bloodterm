@@ -1,0 +1,354 @@
+/// Settings persistence (CppTerm `app.settings.v1`): `live.cpp:165-217, 496-514` and
+/// `json.cpp:99-118`. The stored row value is a JSON string literal holding the compact settings
+/// object (`encodeSettingsRow`); loading also accepts a raw JSON object (`decodeSettingsRow`).
+/// Missing/wrong-typed keys fall back to the reference defaults; `reduce_motion` is neither saved
+/// nor loaded. All functions are live-only; callers guard with `!s.demo`.
+namespace bloodterm
+
+/// Vault `settings` table key for the persisted `SettingsState` (storage key kept from CppTerm).
+const REP_SETTINGS_KEY: str = "app.settings.v1"
+/// Fixed terminal font family written to the settings row (`settingsToJson`, `live.cpp:169`).
+const REP_SETTINGS_FONT_FAMILY: str = "JetBrains Mono"
+
+/// Live boot settings defaults (`liveBoot`: `SettingsState{}` with theme "dark" — Blood Charcoal
+/// is the single appearance — term 13.5).
+fn rep_settings_live_defaults() -> RepSettings {
+    let s = RepSettings {}
+    s.term_px = 13.5
+    s
+}
+
+// ---------------------------------------------------------------------------
+// JSON string encoding helpers (compact, `QJsonDocument(Compact)` compatible)
+// ---------------------------------------------------------------------------
+/// JSON string literal for `text`: surrounding quotes, `"`/`\`/control escapes; non-ASCII stays
+/// raw UTF-8 like `QJsonDocument::toJson(Compact)` on a one-element string array.
+fn rep_json_quote(text: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\"")
+    let hex = "0123456789abcdef"
+    for c in text.chars() {
+        if c == 34u32 {
+            b.push_str("\\\"")
+        } else if c == 92u32 {
+            b.push_str("\\\\")
+        } else if c == 10u32 {
+            b.push_str("\\n")
+        } else if c == 13u32 {
+            b.push_str("\\r")
+        } else if c == 9u32 {
+            b.push_str("\\t")
+        } else if c < 32u32 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte(((c >> 4u32) & 15u32).to_u64()))
+            b.push_byte(hex.byte((c & 15u32).to_u64()))
+        } else {
+            b.push_scalar(c)
+        }
+    }
+    b.push_str("\"")
+    b.finish()
+}
+
+/// JSON number text for the font size (`QJsonDocument` writes 13.5 as `13.5` and 13.0 as `13`).
+fn rep_json_f32(x: f32) -> str {
+    let d = x.to_f64()
+    if !std.f64.is_finite(d) {
+        return "13.5".clone()
+    }
+    let out = ""
+    out.push_f32_shortest(x)
+    // Qt serializes integral doubles without a trailing ".0" (13.0 -> 13).
+    if out.ends_with(".0") {
+        return out[0u64..out.len() - 2u64].clone()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Encode (`settingsToJson` / `settingsSnapshot` / `encodeSettingsRow`)
+// ---------------------------------------------------------------------------
+/// Compact settings JSON object. Keys are in `QJsonObject` (sorted) order:
+/// `auto_download_updates`, `auto_lock_minutes`, `check_updates_on_startup`, `confirm_snippet_run`,
+/// `lock_disconnects_sessions`, `restore_workspace`, `scrollback_lines`, `start_sftp_at_home`,
+/// `terminal_font_family`, `terminal_font_size`, `theme`.
+pub fn rep_settings_encode(s: RepSettings) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"auto_download_updates\":")
+    b.push_bool(s.auto_download_updates)
+    b.push_str(",\"auto_lock_minutes\":")
+    b.push_u64(s.auto_lock_min)
+    b.push_str(",\"check_updates_on_startup\":")
+    b.push_bool(s.check_updates_on_startup)
+    b.push_str(",\"confirm_snippet_run\":")
+    b.push_bool(s.confirm_snippet_run)
+    b.push_str(",\"lock_disconnects_sessions\":")
+    b.push_bool(s.lock_disconnects)
+    b.push_str(",\"restore_workspace\":")
+    b.push_bool(s.restore_workspace)
+    b.push_str(",\"scrollback_lines\":")
+    b.push_u64(s.scrollback_lines)
+    b.push_str(",\"start_sftp_at_home\":")
+    b.push_bool(s.start_sftp_at_home)
+    b.push_str(",\"terminal_font_family\":")
+    b.push_str(rep_json_quote(REP_SETTINGS_FONT_FAMILY))
+    b.push_str(",\"terminal_font_size\":")
+    b.push_str(rep_json_f32(s.term_px))
+    b.push_str(",\"theme\":")
+    // Dark-only: the key stays in the persisted JSON shape and always writes "dark".
+    b.push_str(rep_json_quote("dark"))
+    b.push_str("}")
+    b.finish()
+}
+
+/// Vault row value for `app.settings.v1`: JSON string literal of the compact settings object
+/// (`json::encodeSettingsRow`).
+pub fn rep_settings_row_value(s: RepSettings) -> str {
+    rep_json_quote(rep_settings_encode(s))
+}
+
+// ---------------------------------------------------------------------------
+// Decode (`decodeSettingsRow` / `jsonToSettings`)
+// ---------------------------------------------------------------------------
+fn rep_json_try_parse(text: str) -> Option<std.json.Value> {
+    let t = text.trim().clone()
+    if t.is_empty() {
+        return .None
+    }
+    match (try std.json.Value.parse(t)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// JSON object member lookup that never fails (missing key or non-object -> `.None`).
+fn rep_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try obj.get(key)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Settings object from a stored row value: raw JSON object, or a JSON string literal whose
+/// decoded text is a JSON object (`decodeSettingsRow`, `json.cpp:103-118`).
+fn rep_settings_row_object(raw: str) -> Option<std.json.Value> {
+    let root = match rep_json_try_parse(raw) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if root.is_object() {
+        return .Some(root)
+    }
+    if root.is_str() {
+        let inner = match root.as_str() {
+            .Some(v) => v.trim().clone()
+            .None => return .None
+        }
+        let obj = match rep_json_try_parse(inner) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if obj.is_object() {
+            return .Some(obj)
+        }
+    }
+    .None
+}
+
+/// Stored `theme` values are accepted and ignored: Blood Charcoal ("dark") is the only
+/// appearance, so legacy "light"/"system"/unknown/wrong-typed rows all load as "dark".
+fn rep_settings_theme_of(obj: std.json.Value) -> str {
+    let _ = obj
+    "dark"
+}
+
+/// `doubleOr(j, "terminal_font_size", 13.5)` clamped to 10..28; non-finite falls back to 13.5.
+fn rep_settings_font_px_of(obj: std.json.Value) -> f32 {
+    let px = 13.5
+    if rep_json_field(obj, "terminal_font_size") is .Some(v) {
+        if v.as_f64() is .Some(x) {
+            px = if std.f64.is_finite(x) {
+                x
+            } else {
+                13.5
+            }
+        }
+    }
+    let clamped = if px < 10.0 {
+        10.0
+    } else if px > 28.0 {
+        28.0
+    } else {
+        px
+    }
+    clamped.to_f32()
+}
+
+/// `intOr(j, key, def)` as an integer: JSON numbers with an integral value only, else `def`
+/// (mirrors `QJsonValue::toInteger`).
+fn rep_settings_int_of(obj: std.json.Value, key: str, def: i64) -> i64 {
+    if rep_json_field(obj, key) is .Some(v) {
+        if v.as_f64() is .Some(x) {
+            if std.f64.is_finite(x) && x >= -9.0e18 && x <= 9.0e18 {
+                let n = x.to_i64()
+                if n.to_f64() == x {
+                    return n
+                }
+            }
+        }
+    }
+    def
+}
+
+fn rep_settings_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// `jsonToSettings`: theme is always "dark" (the stored value is ignored); font/scrollback/auto-lock
+/// use the hard-coded live defaults when absent or wrong-typed; the six booleans keep `base`'s
+/// current value; `reduce_motion` is left as `base.reduce_motion`.
+fn rep_settings_apply_obj(obj: std.json.Value, base: RepSettings) -> RepSettings {
+    let out = RepSettings {
+        theme: rep_settings_theme_of(obj),
+        term_px: rep_settings_font_px_of(obj),
+        scrollback_lines: rep_settings_clamp_i64(
+            rep_settings_int_of(obj, "scrollback_lines", 10000i64),
+            1000i64,
+            100000i64,
+        ).to_u64(),
+        auto_lock_min: rep_settings_clamp_i64(
+            rep_settings_int_of(obj, "auto_lock_minutes", 15i64),
+            0i64,
+            240i64,
+        ).to_u64(),
+        lock_disconnects: base.lock_disconnects,
+        reduce_motion: base.reduce_motion,
+        confirm_snippet_run: base.confirm_snippet_run,
+        start_sftp_at_home: base.start_sftp_at_home,
+        restore_workspace: base.restore_workspace,
+        check_updates_on_startup: base.check_updates_on_startup,
+        auto_download_updates: base.auto_download_updates,
+    }
+    if rep_json_field(obj, "lock_disconnects_sessions") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.lock_disconnects = b
+        }
+    }
+    if rep_json_field(obj, "confirm_snippet_run") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.confirm_snippet_run = b
+        }
+    }
+    if rep_json_field(obj, "start_sftp_at_home") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.start_sftp_at_home = b
+        }
+    }
+    if rep_json_field(obj, "restore_workspace") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.restore_workspace = b
+        }
+    }
+    if rep_json_field(obj, "check_updates_on_startup") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.check_updates_on_startup = b
+        }
+    }
+    if rep_json_field(obj, "auto_download_updates") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            out.auto_download_updates = b
+        }
+    }
+    out
+}
+
+/// Parses a stored settings row value over `base` (non-boolean fields use the live defaults when
+/// absent/wrong-typed; booleans keep `base`'s value). `.None` when the value is not a settings
+/// object in either accepted form.
+pub fn rep_settings_decode(raw: str, base: RepSettings) -> Option<RepSettings> {
+    match rep_settings_row_object(raw) {
+        .Some(obj) => .Some(rep_settings_apply_obj(obj, base)),
+        .None => .None
+    }
+}
+
+/// Parses a stored settings row value (string-literal or raw-object form) against the live boot
+/// defaults (`theme "dark"`, `term_px 13.5`, booleans true). `.None` when unparseable.
+pub fn rep_settings_parse(raw: str) -> Option<RepSettings> {
+    rep_settings_decode(raw, rep_settings_live_defaults())
+}
+
+// ---------------------------------------------------------------------------
+// Vault persistence (`loadSettingsIntoApp` / `saveSettingsFromApp`, live.cpp:496-514)
+// ---------------------------------------------------------------------------
+/// Loads `app.settings.v1` from the vault in `dir` into `s.settings` (missing row, open errors
+/// and invalid JSON are ignored) and records `s.settings_snapshot = rep_settings_encode(s.settings)`
+/// so an unchanged snapshot is never rewritten.
+pub fn rep_settings_load(mut s: RepState, dir: str) needs { std.sys.Fs } {
+    let dbp = bloodterm.vault.db_path(dir)
+    if std.sys.Fs.exists(dbp.clone()) ?? false {
+        match (try bsqlite.Database.open_writer(dbp, "")) {
+            .Ok(db) => {
+                defer bsqlite.Database.close(move db)
+                let raw = match (try bloodterm.vault.get_setting(mut db, REP_SETTINGS_KEY)) {
+                    .Ok(v) => v,
+                    .Err(_) => ""
+                }
+                if !raw.is_empty() {
+                    match rep_settings_decode(raw, s.settings.clone()) {
+                        .Some(loaded) => {
+                            s.settings = loaded
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    s.settings_snapshot = rep_settings_encode(s.settings)
+}
+
+/// Saves `s.settings` to `app.settings.v1` only when the encoded JSON differs from
+/// `s.settings_snapshot`; on success updates the snapshot, on failure shows the danger toast
+/// `"Couldn't save settings: <err>"` and leaves the snapshot unchanged.
+pub fn rep_settings_save(mut s: RepState, dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    let snap = rep_settings_encode(s.settings)
+    if snap == s.settings_snapshot {
+        return
+    }
+    let dbp = bloodterm.vault.db_path(dir)
+    if !(std.sys.Fs.exists(dbp.clone()) ?? false) {
+        let err = rep_vault_error_text(bloodterm.vault.VaultError.Db)
+        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save settings: ${err}")
+        return
+    }
+    match (try bsqlite.Database.open_writer(dbp, "")) {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            match (try bloodterm.vault.set_setting(
+                mut db,
+                REP_SETTINGS_KEY,
+                rep_settings_row_value(s.settings),
+            )) {
+                .Ok(_) => {
+                    s.settings_snapshot = snap
+                }
+                .Err(e) => {
+                    let err = rep_vault_error_text(e)
+                    rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save settings: ${err}")
+                }
+            }
+        }
+        .Err(_) => {
+            let err = rep_vault_error_text(bloodterm.vault.VaultError.Db)
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save settings: ${err}")
+        }
+    }
+}

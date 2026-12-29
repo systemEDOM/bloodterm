@@ -1,0 +1,351 @@
+/// Packet layer: chacha20-poly1305@openssh.com sealing, framing and receive buffers.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Packet layer
+// ---------------------------------------------------------------------------
+fn chacha_nonce(seq: u32) -> [u8; 12] {
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+     ((seq >> 24u32) & 255u32).to_u8(), ((seq >> 16u32) & 255u32).to_u8(),
+     ((seq >> 8u32) & 255u32).to_u8(), (seq & 255u32).to_u8()]
+}
+
+fn fixed12(v: [u8]) -> [u8; 12] {
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]]
+}
+
+fn fixed32(v: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[off + i]
+        i += 1u64
+    }
+    out
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { SshFailure } {
+    let opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(n)?)
+    } catch {
+        _ => .None
+    }
+    match opt {
+        .Some(v) => v
+        .None => fail SshFailure.Protocol("random number generator failed")
+    }
+}
+
+fn chacha20_block_bytes(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    let out: [u8; 64] = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    std.crypto.chacha20_block(key, counter, nonce, mut out)
+    out
+}
+
+fn chacha20_xor_data(
+    key: [u8; 32],
+    counter: u32,
+    nonce: [u8; 12],
+    data: [u8],
+) -> Vec<u8> fails { SshFailure } {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    let dst = out.slice_mut(0u64, data.len())
+    let ok: Option<()> = try {
+        std.crypto.chacha20_xor_into(key, counter, nonce, data, mut dst)?
+        .Some(())
+    } catch {
+        _ => .None
+    }
+    if ok is .None {
+        fail SshFailure.Protocol("chacha20 failed")
+    }
+    out.into_vec()
+}
+
+fn poly1305_tag(poly_key: [u8; 32], msg: [u8]) -> [u8; 16] {
+    let tag: [u8; 16] = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+    std.crypto.poly1305_mac(poly_key, msg, mut tag)
+    tag
+}
+
+fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+@overflow(wrap)
+fn seq_next(seq: u32) -> u32 {
+    seq + 1u32
+}
+
+fn send_packet_impl(
+    mut c: SshConn,
+    payload: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let seq = c.seq_out
+    // Padding alignment: for plaintext packets the 4-byte length counts toward the 8-byte block;
+    // for chacha20-poly1305@openssh.com the length is encrypted separately (AAD), and OpenSSH
+    // requires packet_length (padding_length + payload + padding) itself to be a multiple of 8.
+    let pad: u64 = if c.enc_out {
+        let b = 1u64 + payload.len()
+        let p0 = 8u64 - (b % 8u64)
+        if p0 < 4u64 {
+            p0 + 8u64
+        } else {
+            p0
+        }
+    } else {
+        let b = 4u64 + 1u64 + payload.len()
+        let p0 = 8u64 - (b % 8u64)
+        if p0 < 4u64 {
+            p0 + 8u64
+        } else {
+            p0
+        }
+    }
+    let pkt_len = 1u64 + payload.len() + pad
+    let padding = random_bytes(pad)?
+    let out = std.bytes.Bytes.with_capacity(4u64 + pkt_len + 16u64)
+    if !c.enc_out {
+        out.push_u32_be(pkt_len.to_u32())
+        out.push_byte(pad.to_u8())
+        out.push_bytes(payload)
+        out.push_bytes(padding)
+    } else {
+        let nonce = chacha_nonce(seq)
+        let len_plain: [u8; 4] = [
+            ((pkt_len >> 24u64) & 255u64).to_u8(), ((pkt_len >> 16u64) & 255u64).to_u8(),
+            ((pkt_len >> 8u64) & 255u64).to_u8(), (pkt_len & 255u64).to_u8(),
+        ]
+        let enc_len = chacha20_xor_data(c.k2_out, 0u32, nonce, len_plain)?
+        let block = std.bytes.Bytes.with_capacity(pkt_len)
+        block.push_byte(pad.to_u8())
+        block.push_bytes(payload)
+        block.push_bytes(padding)
+        let enc_block = chacha20_xor_data(c.k1_out, 1u32, nonce, block.view_of())?
+        let block0 = chacha20_block_bytes(c.k1_out, 0u32, nonce)
+        let poly_key = fixed32(block0, 0u64)
+        let tag_msg = std.bytes.Bytes.with_capacity(4u64 + pkt_len)
+        tag_msg.push_bytes(enc_len)
+        tag_msg.push_bytes(enc_block)
+        let tag = poly1305_tag(poly_key, tag_msg.view_of())
+        out.push_bytes(enc_len)
+        out.push_bytes(enc_block)
+        out.push_bytes(tag)
+    }
+    c.seq_out = seq_next(seq)
+    if !raw_send_all(c.fd, out.view_of()) {
+        fail SshFailure.Network("Connection lost while sending.")
+    }
+}
+
+fn conn_fill(mut c: SshConn, blocking: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let spins = 0u64
+    loop {
+        let r = raw_recv(c.fd)
+        match r {
+            .Data(v) => {
+                c.in_buf.push_bytes(v)
+                return true
+            }
+            .Eof => {
+                c.failed = true
+                return false
+            }
+            .Error => {
+                c.failed = true
+                return false
+            }
+            .WouldBlock => {
+                if !blocking {
+                    return false
+                }
+                if c.handshake_deadline_ns > 0u64 && std.perf.now_ns() >= c.handshake_deadline_ns {
+                    c.timed_out = true
+                    c.failed = true
+                    return false
+                }
+                spins += 1u64
+                if spins > 2u64 {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+            }
+        }
+    }
+}
+
+fn conn_ensure(mut c: SshConn, n: u64, blocking: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    while c.in_buf.len() < n {
+        if !conn_fill(mut c, blocking) {
+            if !blocking {
+                return false
+            }
+            if c.in_buf.len() < n {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn take_front(mut c: SshConn, n: u64) -> Vec<u8> {
+    let out = bytes_copy(c.in_buf[0u64..n])
+    let rest = c.in_buf[n..]
+    c.in_buf = bytes_copy(rest)
+    out
+}
+
+/// Blocking packet read (handshake). Returns payload.
+fn recv_packet(mut c: SshConn) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { SshFailure } {
+    let got4 = conn_ensure(mut c, 4u64, true)
+    if !got4 {
+        if c.timed_out {
+            fail SshFailure.Network("Timed out waiting for the SSH server.")
+        }
+        fail SshFailure.Network("Connection closed during handshake.")
+    }
+    if !c.enc_in {
+        let len_bytes = c.in_buf[0u64..4u64]
+        let pkt_len = ((len_bytes[0].to_u64() << 24u64)
+            | (len_bytes[1].to_u64() << 16u64)
+            | (len_bytes[2].to_u64() << 8u64)
+            | len_bytes[3].to_u64())
+        if pkt_len < 2u64 || pkt_len > 262144u64 {
+            fail SshFailure.Protocol("invalid packet length")
+        }
+        let total = 4u64 + pkt_len
+        if !conn_ensure(mut c, total, true) {
+            fail SshFailure.Network("Connection closed during handshake.")
+        }
+        let frame = take_front(mut c, total)
+        let pad = frame[4u64].to_u64()
+        if pad + 1u64 > pkt_len {
+            fail SshFailure.Protocol("invalid padding")
+        }
+        let payload_len = pkt_len - pad - 1u64
+        let payload = bytes_copy(frame[5u64..5u64 + payload_len])
+        c.seq_in = seq_next(c.seq_in)
+        return payload
+    }
+    // Encrypted: decrypt length first.
+    let enc_len4 = bytes_copy(c.in_buf[0u64..4u64])
+    let nonce = chacha_nonce(c.seq_in)
+    let len_plain = chacha20_xor_data(c.k2_in, 0u32, nonce, enc_len4)?
+    let pkt_len = ((len_plain[0].to_u64() << 24u64)
+        | (len_plain[1].to_u64() << 16u64)
+        | (len_plain[2].to_u64() << 8u64)
+        | len_plain[3].to_u64())
+    if pkt_len < 2u64 || pkt_len > 262144u64 {
+        fail SshFailure.Protocol("invalid packet length")
+    }
+    let total = 4u64 + pkt_len + 16u64
+    if !conn_ensure(mut c, total, true) {
+        fail SshFailure.Network("Connection closed.")
+    }
+    extract_encrypted(mut c, pkt_len)?
+}
+
+fn extract_encrypted(mut c: SshConn, pkt_len: u64) -> Vec<u8> fails { SshFailure } {
+    let frame_len = 4u64 + pkt_len + 16u64
+    let frame = take_front(mut c, frame_len)
+    let enc_len = frame[0u64..4u64]
+    let enc_block = frame[4u64..4u64 + pkt_len]
+    let tag = frame[4u64 + pkt_len..frame_len]
+    let nonce = chacha_nonce(c.seq_in)
+    let block0 = chacha20_block_bytes(c.k1_in, 0u32, nonce)
+    let poly_key = fixed32(block0, 0u64)
+    let tag_msg = std.bytes.Bytes.with_capacity(4u64 + pkt_len)
+    tag_msg.push_bytes(enc_len)
+    tag_msg.push_bytes(enc_block)
+    let expect = poly1305_tag(poly_key, tag_msg.view_of())
+    if !ct_eq(expect, tag) {
+        c.failed = true
+        fail SshFailure.Protocol("packet authentication failed")
+    }
+    let dec = chacha20_xor_data(c.k1_in, 1u32, nonce, enc_block)?
+    let pad = dec[0].to_u64()
+    if pad + 1u64 > pkt_len {
+        fail SshFailure.Protocol("invalid padding")
+    }
+    let payload_len = pkt_len - pad - 1u64
+    let payload = bytes_copy(dec[1u64..1u64 + payload_len])
+    c.seq_in = seq_next(c.seq_in)
+    payload
+}
+
+/// Non-blocking packet extraction from bytes already buffered. Returns None if incomplete.
+fn try_extract(mut c: SshConn) -> Option<Vec<u8>> fails { SshFailure } {
+    if !c.enc_in {
+        if c.in_buf.len() < 4u64 {
+            return .None
+        }
+        let pkt_len = ((c.in_buf[0].to_u64() << 24u64)
+            | (c.in_buf[1].to_u64() << 16u64)
+            | (c.in_buf[2].to_u64() << 8u64)
+            | c.in_buf[3].to_u64())
+        if pkt_len < 2u64 || pkt_len > 262144u64 {
+            c.failed = true
+            return .None
+        }
+        let total = 4u64 + pkt_len
+        if c.in_buf.len() < total {
+            return .None
+        }
+        let frame = take_front(mut c, total)
+        let pad = frame[4u64].to_u64()
+        if pad + 1u64 > pkt_len {
+            c.failed = true
+            return .None
+        }
+        let payload_len = pkt_len - pad - 1u64
+        c.seq_in = seq_next(c.seq_in)
+        return .Some(bytes_copy(frame[5u64..5u64 + payload_len]))
+    }
+    if c.in_buf.len() < 4u64 {
+        return .None
+    }
+    let enc_len4 = bytes_copy(c.in_buf[0u64..4u64])
+    let nonce = chacha_nonce(c.seq_in)
+    let len_plain = match (try chacha20_xor_data(
+        c.k2_in,
+        0u32,
+        nonce,
+        enc_len4,
+    )) { .Ok(v) => v, .Err(_) => {
+        c.failed = true
+        return .None
+    } }
+    let pkt_len = ((len_plain[0].to_u64() << 24u64)
+        | (len_plain[1].to_u64() << 16u64)
+        | (len_plain[2].to_u64() << 8u64)
+        | len_plain[3].to_u64())
+    if pkt_len < 2u64 || pkt_len > 262144u64 {
+        c.failed = true
+        return .None
+    }
+    if c.in_buf.len() < 4u64 + pkt_len + 16u64 {
+        return .None
+    }
+    match (try extract_encrypted(mut c, pkt_len)) {
+        .Ok(p) => .Some(p)
+        .Err(_) => {
+            c.failed = true
+            .None
+        }
+    }
+}

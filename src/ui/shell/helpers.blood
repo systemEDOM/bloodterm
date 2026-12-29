@@ -1,0 +1,130 @@
+/// Replica shell helpers (split from `shell.blood`): shared empty-state / launcher copy constants
+/// and the small pure helpers every shell part reuses (status colours, status words, focused-tab
+/// and forwarding lookups, RTT, status dots; mirrors CppTerm `src/ui/shell.cpp:28-73`).
+namespace bloodterm
+
+const REP_SB_EMPTY_BODY: str = "Add a host, or import an export to fill your sidebar."
+const REP_SB_FILTER_EMPTY_TITLE: str = "Nothing here yet"
+const REP_SB_FILTER_EMPTY_BODY: str = "No hosts match this filter."
+const REP_LAUNCH_TITLE: str = "Add your first host"
+const REP_LAUNCH_BODY: str = "No hosts yet. Add one by hand, or import an export from another BloodTerm device. Everything stays in your local vault."
+const REP_LAUNCH_NO_SESSION_TITLE: str = "No open session"
+const REP_LAUNCH_NO_SESSION_BODY: str = "Choose a host from the sidebar, or search with Ctrl K. Sessions open in tabs and keep running while you switch."
+
+// ---------------------------------------------------------------------------
+// Shared shell helpers (status colours / words / lookups / dots)
+// ---------------------------------------------------------------------------
+
+/// `statusColor` (`shell.cpp:28-41`).
+fn rep_status_color(t: theme.Palette, st: RepConnStatus) -> ui.Color {
+    match st {
+        .Connected => t.success
+        .Connecting => t.accent
+        .WaitingHostKey => t.accent
+        .Disconnected => t.muted
+        .Failed => t.danger
+    }
+}
+
+/// `paneStatusWord` (`shell.cpp:43-57`).
+fn rep_pane_word(st: RepConnStatus) -> str {
+    match st {
+        .Connected => "Connected"
+        .Connecting => "Connecting"
+        .WaitingHostKey => "Host key"
+        .Disconnected => "Disconnected"
+        .Failed => "Failed"
+    }
+}
+
+/// `statusBarWord` (`shell.cpp:59-73`).
+fn rep_status_word(st: RepConnStatus) -> str {
+    match st {
+        .Connected => "Connected"
+        .Connecting => "Connecting…"
+        .WaitingHostKey => "Waiting for host key…"
+        .Disconnected => "Disconnected"
+        .Failed => "Connection failed"
+    }
+}
+
+/// `App::focusedTab` (`app.cpp:378-384`): the split tab when pane 1 has focus and it resolves,
+/// else the active tab. Returns the index into `s.tabs`, or -1.
+fn rep_shell_focused_tab(s: RepState) -> i64 {
+    if s.focus_pane == 1u8 && s.split_tab >= 0i64 {
+        let si = rep_tab_index(s, s.split_tab)
+        if si >= 0i64 {
+            return si
+        }
+    }
+    rep_tab_index(s, s.active_tab)
+}
+
+/// `App::rttFor` (`app.cpp:398-403`): `11 + sum(bytes(label)) % 14`.
+fn rep_rtt_ms(label: str) -> i64 {
+    let sum = 0u64
+    let i = 0u64
+    while i < label.len {
+        sum += label.byte(i).to_u64()
+        i += 1u64
+    }
+    11i64 + (sum % 14u64).to_i64()
+}
+
+/// `App::fwdActiveCount` (`app.cpp:404-410`): forwards whose id is in `fwd_running`.
+fn rep_fwd_active_count(s: RepState) -> u64 {
+    let n = 0u64
+    for i in 0..s.forwards.len() {
+        let id = s.forwards[i].id
+        let k = 0u64
+        loop {
+            if k >= s.fwd_running.len() {
+                break
+            }
+            if s.fwd_running[k] == id {
+                n += 1u64
+                break
+            }
+            k += 1u64
+        }
+    }
+    n
+}
+
+/// Filled circle of radius `r` (`gfx.fillCircle`), drawn on a 2r x 2r canvas.
+fn rep_dot<M>(mut v: ui.View<M>, key: str, r: f32, ink: ui.Color) {
+    let size = r * 2.0
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let ctr = ui.canvas.Pt.new(r, r)
+        c.arc(ctr, r * 0.5, 0.0, 6.2832, ui.canvas.StrokeStyle {
+            width: r,
+            ink,
+            caps: ui.CAP_ROUND,
+        })
+    })
+}
+
+/// Host-row status dot (`shell.cpp:284-293`): connected -> filled success, connecting ->
+/// filled accent, else a filled sidebar-bg disc r4 with a faint 1.5 px ring at r3.25.
+fn rep_host_dot<M>(mut v: ui.View<M>, key: str, connected: bool, connecting: bool, tsb: theme.Palette) {
+    if connected {
+        rep_dot(mut v, key, 4.0, tsb.success)
+    } else if connecting {
+        rep_dot(mut v, key, 4.0, tsb.accent)
+    } else {
+        let ring = tsb.faint
+        v.canvas_static(key, ui.Size { w: 8.0, h: 8.0 }, |mut c| {
+            let ctr = ui.canvas.Pt.new(4.0, 4.0)
+            c.arc(ctr, 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle {
+                width: 4.0,
+                ink: tsb.bg,
+                caps: ui.CAP_ROUND,
+            })
+            c.arc(ctr, 3.25, 0.0, 6.2832, ui.canvas.StrokeStyle {
+                width: 1.5,
+                ink: ring,
+                caps: ui.CAP_ROUND,
+            })
+        })
+    }
+}

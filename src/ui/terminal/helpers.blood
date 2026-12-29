@@ -1,0 +1,207 @@
+/// Replica terminal — shared helpers (split from `terminal.blood`): demo tone colours, UTF-8
+/// code-point walking and the simulated-bold / run row layout for transcript and prompt lines.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Demo `toneColor` (`demo_terminal.cpp:6-30`).
+fn rep_tone_color(tone: u8, t: theme.Palette) -> ui.Color {
+    if tone == REP_TONE_DIM {
+        t.term_dim
+    } else if tone == REP_TONE_FAINT {
+        t.term_faint
+    } else if tone == REP_TONE_WHITE {
+        t.term_white
+    } else if tone == REP_TONE_GREEN {
+        t.term_green
+    } else if tone == REP_TONE_CYAN {
+        t.term_cyan
+    } else if tone == REP_TONE_BLUE {
+        t.term_blue
+    } else if tone == REP_TONE_YELLOW {
+        t.term_yellow
+    } else if tone == REP_TONE_RED {
+        t.term_red
+    } else if tone == REP_TONE_MAGENTA {
+        t.term_magenta
+    } else {
+        t.term_fg
+    }
+}
+
+/// Largest UTF-8 boundary `<= i` (clamped to `s.len`).
+fn rep_cp_boundary(s: str, i: u64) -> u64 {
+    let k = if i > s.len {
+        s.len
+    } else {
+        i
+    }
+    loop {
+        if k == 0u64 || s.is_char_boundary(k) {
+            break
+        }
+        k -= 1u64
+    }
+    k
+}
+
+/// `nextCodepoint` (`terminal_view.cpp:19-26`): the UTF-8 code point starting at byte `pos`, or a
+/// single space past the end.
+fn rep_next_cp(s: str, pos: u64) -> str {
+    if pos >= s.len {
+        return " "
+    }
+    let e = pos + 1u64
+    loop {
+        if e >= s.len {
+            break
+        }
+        let b = s.byte(e)
+        if (b & 0xC0u8) != 0x80u8 {
+            break
+        }
+        e += 1u64
+    }
+    s[pos..e]
+}
+
+/// Code point at byte `pos` and the byte offset just past it.
+fn rep_cp_at(s: str, pos: u64) -> (str, u64) {
+    let e = pos + 1u64
+    loop {
+        if e >= s.len {
+            break
+        }
+        let b = s.byte(e)
+        if (b & 0xC0u8) != 0x80u8 {
+            break
+        }
+        e += 1u64
+    }
+    (s[pos..e].clone(), e)
+}
+
+fn rep_cp_count(s: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len {
+        let (_, nb) = rep_cp_at(s, i)
+        i = nb
+        n += 1u64
+    }
+    n
+}
+
+/// Bold terminal runs in CppTerm's Qt build carry a simulated-bold pass on the Bold face: each
+/// glyph advances 0.60 em + 0.0202 em and a second copy is smeared right by that extra 0.0202 em
+/// (measured on the reference snapshots: 16.125 px per glyph at 13 px). The engine's Bold face
+/// advances a plain 0.60 em without the smear, so bold runs are drawn glyph by glyph in 0.6202 em
+/// cells, with a second layer shifted by 0.0202 em to match the weight.
+const REP_TERM_BOLD_EM: f32 = 0.6202
+const REP_TERM_BOLD_SMEAR_EM: f32 = 0.0202
+
+fn rep_term_bold_run(
+    key: str,
+    text: str,
+    bold: ui.Font,
+    ink: ui.Color,
+    px: f32,
+    lh: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let n = rep_cp_count(text)
+    let cell = px * REP_TERM_BOLD_EM
+    let smear = px * REP_TERM_BOLD_SMEAR_EM
+    let total_w = n.to_f32() * cell
+    let st_a = v.style(rep_text_style(bold, ink, .Left))
+    let st_b = v.style(ui.Style {
+        font: bold,
+        color: .Some(ink),
+        text_align: .Some(.Left),
+        pad: ui.Insets {
+            left: smear,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    })
+    v.stack(key, ui.Box {
+        w: .Fixed(total_w),
+        h: .Fixed(lh),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("a", ui.Box {
+            w: .Fixed(total_w),
+            h: .Fixed(lh),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+        }) { mut v =>
+            let b = 0u64
+            let i = 0u64
+            loop {
+                if b >= text.len {
+                    break
+                }
+                let (ch, nb) = rep_cp_at(text, b)
+                v.text_box("c${i}", ch, ui.Sizing.Fixed { pt: cell }, ui.Sizing.Hug, st_a)
+                b = nb
+                i += 1u64
+            }
+        }
+        v.row("b", ui.Box {
+            w: .Fixed(total_w),
+            h: .Fixed(lh),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+        }) { mut v =>
+            let b = 0u64
+            let i = 0u64
+            loop {
+                if b >= text.len {
+                    break
+                }
+                let (ch, nb) = rep_cp_at(text, b)
+                v.text_box("c${i}", ch, ui.Sizing.Fixed { pt: cell }, ui.Sizing.Hug, st_b)
+                b = nb
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// One pre-measured terminal row: `texts` drawn left to right in `bolds`/`inks` with fixed
+/// widths `ws`, advancing by each run's measured width like `drawTextAt`. Bold runs use the
+/// simulated-bold cell layout of `rep_term_bold_run`.
+fn rep_term_line_row(
+    key: str,
+    texts: Vec<str>,
+    bolds: Vec<bool>,
+    inks: Vec<ui.Color>,
+    ws: Vec<f32>,
+    total_w: f32,
+    lh: f32,
+    base: ui.Font,
+    bold: ui.Font,
+    px: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    v.row(key, ui.Box {
+        w: .Fixed(total_w),
+        h: .Fixed(lh),
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+    }) { mut v =>
+        for i in 0..texts.len() {
+            if bolds[i] {
+                rep_term_bold_run("r${i}", texts[i].clone(), bold, inks[i], px, lh, mut v)
+            } else {
+                rep_label_w(mut v, "r${i}", texts[i].clone(), base, inks[i], .Left, ws[i])
+            }
+        }
+    }
+}

@@ -1,0 +1,252 @@
+/// Replica terminal — status screens and surface entry (split from `terminal.blood`): the demo
+/// Connecting screen (`paintConnecting`), the live-status placeholder (`paintLiveStatus`) and
+/// `rep_terminal_surface`, the root that registers `terminal:<id>` and dispatches between them.
+/// The terminal canvas uses the official "Blood Dark" palette (`t.term_*`); `paintTerminalSurface`
+/// is `terminal_view.cpp:372-451`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Demo Connecting screen (terminal_view.cpp:41-60)
+// ---------------------------------------------------------------------------
+
+fn rep_connecting(tab: RepTab, h: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let target = rep_host_target_full(tab.hostname, tab.port, tab.username)
+    let cy = h * 0.5 - 50.0
+    let top = if cy > 0.0 {
+        cy
+    } else {
+        0.0
+    }
+    let bw = rep_btn_w(mut v, "Cancel", false, false)
+    v.col("term-conn", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_h(mut v, "conn-top", top)
+        rep_icon(mut v, "conn-ic", .Terminal, 30.0, t.term_dim)
+        // cy + 40 minus the icon bottom (cy + 30).
+        rep_gap_h(mut v, "conn-g1", 10.0)
+        v.row("conn-title", ui.Box {
+            w: .Hug,
+            h: .Hug,
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            rep_label_hug(mut v, "ct1", "Connecting to ", theme.body_medium(), t.term_white, .Left)
+            rep_label_hug(mut v, "ct2", target, theme.body_medium(), t.term_cyan, .Left)
+        }
+        // cy + 64 minus the title bottom (cy + 59).
+        rep_gap_h(mut v, "conn-g2", 5.0)
+        rep_label_hug(
+            mut v,
+            "conn-sub",
+            "Negotiating host keys and opening a remote shell…",
+            theme.small(),
+            t.term_dim,
+            .Center,
+        )
+        // cy + 98 minus the subtitle bottom (cy + 81).
+        rep_gap_h(mut v, "conn-g3", 17.0)
+        rep_btn(
+            mut v,
+            "cancel",
+            "Cancel",
+            .Subtle,
+            t,
+            false,
+            true,
+            .None,
+            15.0,
+            .Center,
+            t.term_bg,
+            bw,
+            .Some(.Cmd("tab-cancel:${tab.id}")),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live status placeholders (terminal_view.cpp:162-251; live grid is Phase 2)
+// ---------------------------------------------------------------------------
+
+fn rep_live_status(tab: RepTab, w: f32, h: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let cy = h * 0.5 - 70.0
+    let top = if cy > 0.0 {
+        cy
+    } else {
+        0.0
+    }
+    let st = tab.status
+    let icon: RepIcon = if st is .WaitingHostKey {
+        .Shield
+    } else if st is .Failed {
+        .Warning
+    } else {
+        .Terminal
+    }
+    let icon_col = if st is .Failed {
+        t.term_red
+    } else {
+        t.term_dim
+    }
+    let connected_wait = st is .Connected
+    let title = if st is .Connecting {
+        "Connecting"
+    } else if st is .WaitingHostKey {
+        "Waiting for host-key confirmation"
+    } else if st is .Failed {
+        "Connection failed"
+    } else if st is .Disconnected {
+        "Session not connected"
+    } else {
+        ""
+    }
+    let detail = if st is .Connected {
+        "Connected — waiting for the first screen from the remote shell…"
+    } else if st is .Connecting {
+        "Negotiating host keys and opening a remote shell…"
+    } else if st is .WaitingHostKey {
+        "Review the fingerprint in the host key dialog before this session continues."
+    } else if st is .Failed {
+        if tab.error.is_empty() {
+            "Couldn't open the session."
+        } else {
+            tab.error.clone()
+        }
+    } else {
+        "Restored from your saved workspace. Connect to open a fresh shell."
+    }
+    let max_w = if connected_wait {
+        520.0
+    } else if st is .Failed || st is .Disconnected {
+        std.num.min<f32>(560.0, w - 48.0)
+    } else {
+        std.num.min<f32>(520.0, w - 48.0)
+    }
+    let detail_lines = rep_wrap_split(mut v, detail, theme.small(), max_w)
+    let detail_h = if connected_wait {
+        0.0
+    } else {
+        detail_lines.len().to_f32() * 17.0
+    }
+    let show_cancel = st is .Connecting || st is .WaitingHostKey
+    let bw = rep_btn_w(mut v, "Cancel", false, false)
+    let target = rep_host_target_full(tab.hostname, tab.port, tab.username)
+    v.col("term-live", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_h(mut v, "lv-top", top)
+        rep_icon(mut v, "lv-ic", icon, 30.0, icon_col)
+        if connected_wait {
+            rep_gap_h(mut v, "lv-g0", 18.0)
+            rep_label_hug(
+                mut v,
+                "lv-msg",
+                detail,
+                theme.small(),
+                t.term_dim,
+                .Center,
+            )
+        } else {
+            rep_gap_h(mut v, "lv-g1", 12.0)
+            rep_label_hug(mut v, "lv-title", title, theme.body_medium(), t.term_white, .Center)
+            if st is .Connecting || st is .WaitingHostKey {
+                rep_gap_h(mut v, "lv-g2", 3.0)
+                rep_label_hug(mut v, "lv-target", target, theme.mono_medium(), t.term_cyan, .Center)
+                rep_gap_h(mut v, "lv-g3", 4.0)
+            } else {
+                rep_gap_h(mut v, "lv-g2", 7.0)
+            }
+            v.col("lv-detail", ui.Box {
+                w: .Fixed(max_w),
+                h: .Fixed(detail_h),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_text_lines(mut v, "dl", detail_lines, theme.small(), t.term_dim, .Center, max_w)
+            }
+            if show_cancel {
+                rep_gap_h(mut v, "lv-g4", 14.0)
+                rep_btn(
+                    mut v,
+                    "cancel",
+                    "Cancel",
+                    .Subtle,
+                    t,
+                    false,
+                    true,
+                    .None,
+                    15.0,
+                    .Center,
+                    t.term_bg,
+                    bw,
+                    .Some(.Cmd("tab-cancel:${tab.id}")),
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface root (terminal_view.cpp:372-389): registers `terminal:<id>` on the whole pane body.
+// ---------------------------------------------------------------------------
+
+pub fn rep_terminal_surface(
+    s: RepState,
+    tab: RepTab,
+    w: f32,
+    h: f32,
+    focused: bool,
+    px: f32,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    // A mounted surface fades in on `MOTION_PRESENCE` (no vertical travel: terminal text never
+    // slides). The root is the outermost new node when a tab opens or the active tab changes.
+    let term_st = v.style(ui.Style { bg: .Some(t.term_bg), ..m_fade_style() })
+    let tid = tab.id
+    v.col("term-${tab.id}", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: term_st,
+    }) { mut v =>
+        v.on_click(.Cmd("terminal:${tab.id}"))
+        if tab.live {
+            let si = rep_live_session_index(s, tab.id)
+            if (tab.status is .Connected) && si >= 0i64 {
+                rep_live_surface(
+                    s.live_sessions[si.to_u64()].term,
+                    tab,
+                    w,
+                    h,
+                    focused,
+                    px,
+                    t,
+                    mut v,
+                )
+            } else {
+                rep_live_status(tab, w, h, t, mut v)
+            }
+        } else if tab.status is .Connected {
+            rep_demo_surface(tab, w, h, focused, px, t, mut v)
+        } else {
+            rep_connecting(tab, h, t, mut v)
+        }
+    }
+    // Live keyboard capture: a `.Connected` live tab with a live vt session accepts keys/text.
+    // The reply only emits `TermInput`; `rep_update` routes it to the focused pane's tab.
+    if tab.live && (tab.status is .Connected) && rep_live_session_index(s, tid) >= 0i64 {
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<RepMsg> {
+            rep_term_input_reply(e, tid, focused)
+        })
+    }
+}

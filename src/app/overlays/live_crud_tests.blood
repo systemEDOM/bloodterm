@@ -1,0 +1,762 @@
+/// Phase 3 live CRUD tests: overlay handlers write through the real vault when `!s.demo` and
+/// reload state (host editor save/edit/key auth/save-connect/delete + inline groups, keychain
+/// generate/import guard/remove guard, known-hosts delete, snippets save/update/delete).
+/// Uses a temp vault per test; no network connections are attempted.
+namespace bloodterm
+
+fn rep_lc_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rep_lc_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+/// Host row with `id` from a `list_hosts_full` batch (default `Host {}` when absent).
+fn rep_lc_find_host(hosts: Vec<bloodterm.model.Host>, id: str) -> bloodterm.model.Host {
+    let i = 0u64
+    while i < hosts.len() {
+        if hosts[i].id == id {
+            return hosts[i].clone()
+        }
+        i += 1u64
+    }
+    bloodterm.model.Host {}
+}
+
+test "rep live crud host editor" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-host-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        rep_live_reload(mut s)
+        assert s.demo == false
+        assert s.hosts.len() == 0u64
+        assert s.groups.len() == 0u64
+
+        // Inline groups persist through the vault (button + Enter submit id).
+        rep_lc_cmd(mut s, "new-host")
+        assert s.overlay is .HostEditor
+        rep_edit(mut s, "host-editor:new-group", "Prod")
+        rep_lc_cmd(mut s, "host-editor:add-group")
+        assert s.groups.len() == 1u64
+        assert s.groups[0u64].name == "Prod"
+        assert s.groups[0u64].sort_order == 0i64
+        let gid_prod = s.groups[0u64].id.clone()
+        assert s.host_form.group_id == gid_prod
+        assert s.host_form.new_group == ""
+        assert s.host_form.group_error == ""
+        assert rep_lc_last_toast(s) == "Group added and selected"
+        rep_edit(mut s, "host-editor:new-group", "Staging")
+        rep_lc_cmd(mut s, "submit:host-editor:new-group")
+        assert s.groups.len() == 2u64
+        let gid_staging = s.groups[1u64].id.clone()
+        assert s.groups[1u64].name == "Staging"
+        assert s.groups[1u64].sort_order == 1i64
+        assert s.host_form.group_id == gid_staging
+        assert s.host_form.new_group == ""
+        // Duplicate group validation leaves the vault untouched.
+        rep_edit(mut s, "host-editor:new-group", "prod")
+        rep_lc_cmd(mut s, "host-editor:add-group")
+        assert s.host_form.group_error == "A group named \"prod\" already exists."
+        assert s.groups.len() == 2u64
+        let vs0 = rep_vault_session(s)
+        let vgroups = bloodterm.vault.list_groups(vs0)?
+        assert vgroups.len() == 2u64
+        assert vgroups[0u64].name == "Prod"
+        assert vgroups[0u64].sort_order == 0i64
+        assert vgroups[1u64].name == "Staging"
+        assert vgroups[1u64].sort_order == 1i64
+
+        // Save a new password host: vault row + sealed password round-trip.
+        rep_edit(mut s, "host-editor:label", "prod-web")
+        rep_edit(mut s, "host-editor:hostname", "10.0.0.5")
+        rep_edit(mut s, "host-editor:port", "2222")
+        rep_edit(mut s, "host-editor:username", "deploy")
+        rep_edit(mut s, "host-editor:password", "s3cret")
+        rep_edit(mut s, "host-editor:tags", "Prod, Web")
+        rep_edit(mut s, "host-editor:notes", "primary web")
+        rep_lc_cmd(mut s, "host-editor:favorite")
+        rep_lc_cmd(mut s, "host-editor:group:0")
+        rep_lc_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lc_last_toast(s) == "Host saved"
+        assert s.hosts.len() == 1u64
+        let h = s.hosts[0u64].clone()
+        assert h.label == "prod-web"
+        assert h.hostname == "10.0.0.5"
+        assert h.port == 2222u16
+        assert h.username == "deploy"
+        assert h.auth_method is .Password
+        assert h.key_id == ""
+        assert h.group_id == gid_prod
+        assert h.tags.len() == 2u64
+        assert h.tags[0u64] == "prod"
+        assert h.tags[1u64] == "web"
+        assert h.favorite
+        assert h.notes == "primary web"
+        assert h.id.len() == 36u64
+        let hid = h.id.clone()
+        let vs = rep_vault_session(s)
+        let vh = bloodterm.vault.list_hosts_full(vs)?
+        assert vh.len() == 1u64
+        assert vh[0u64].id == hid
+        assert vh[0u64].label == "prod-web"
+        assert vh[0u64].hostname == "10.0.0.5"
+        assert vh[0u64].port == 2222u16
+        assert vh[0u64].username == "deploy"
+        assert vh[0u64].auth_method is .Password
+        assert vh[0u64].group_id == gid_prod
+        assert vh[0u64].favorite
+        assert vh[0u64].tags.len() == 2u64
+        assert vh[0u64].tags[0u64] == "prod"
+        assert vh[0u64].notes == "primary web"
+        assert bloodterm.vault.host_password(vs, hid.clone())? == "s3cret"
+
+        // Edit existing host: empty password field keeps the stored vault password.
+        rep_lc_cmd(mut s, "host-edit:${hid}")
+        assert s.overlay is .HostEditor
+        assert s.host_form.editing_id == hid
+        assert s.host_form.label == "prod-web"
+        assert s.host_form.hostname == "10.0.0.5"
+        assert s.host_form.password == ""
+        rep_edit(mut s, "host-editor:label", "prod-web-2")
+        rep_edit(mut s, "host-editor:notes", "renamed")
+        rep_lc_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert rep_lc_last_toast(s) == "Host saved"
+        assert s.hosts.len() == 1u64
+        assert s.hosts[0u64].id == hid
+        assert s.hosts[0u64].label == "prod-web-2"
+        assert s.hosts[0u64].notes == "renamed"
+        let vs2 = rep_vault_session(s)
+        let vh2 = bloodterm.vault.list_hosts_full(vs2)?
+        assert vh2.len() == 1u64
+        assert vh2[0u64].id == hid
+        assert vh2[0u64].label == "prod-web-2"
+        assert bloodterm.vault.host_password(vs2, hid.clone())? == "s3cret"
+
+        // Duplicate natural key error (no vault write, overlay stays open).
+        rep_lc_cmd(mut s, "new-host")
+        assert s.overlay is .HostEditor
+        rep_edit(mut s, "host-editor:label", "dup")
+        rep_edit(mut s, "host-editor:hostname", "10.0.0.5")
+        rep_edit(mut s, "host-editor:port", "2222")
+        rep_edit(mut s, "host-editor:username", "deploy")
+        rep_edit(mut s, "host-editor:password", "x")
+        rep_lc_cmd(mut s, "host-editor:save")
+        assert s.overlay is .HostEditor
+        assert s.host_form.action_error == "A host with 10.0.0.5:2222 and user deploy already exists (prod-web-2)."
+        assert s.hosts.len() == 1u64
+        // Vault validation error (hostname with '@') lands in action_error, overlay stays open.
+        rep_edit(mut s, "host-editor:label", "bad-host")
+        rep_edit(mut s, "host-editor:hostname", "bad@host")
+        rep_lc_cmd(mut s, "host-editor:save")
+        assert s.overlay is .HostEditor
+        assert s.host_form.action_error == "hostname contains characters that are not allowed in a host name"
+        assert s.hosts.len() == 1u64
+        let vs_bad = rep_vault_session(s)
+        assert (bloodterm.vault.list_hosts_full(vs_bad)?).len() == 1u64
+
+        // Generate a real key, then switch the edited host to key auth: vault clears the
+        // stored password (CHECK (password_sealed IS NULL OR auth_method = 'password')).
+        let vs3 = rep_vault_session(s)
+        let gen = bloodterm.vault.generate_and_save_key(vs3, "deploy-key")?
+        rep_live_reload(mut s)
+        assert s.keys.len() == 1u64
+        assert s.keys[0u64].id == gen.id
+        rep_lc_cmd(mut s, "host-edit:${hid}")
+        rep_lc_cmd(mut s, "host-editor-auth:1")
+        assert s.host_form.auth == "key"
+        assert s.host_form.key_id == gen.id
+        rep_lc_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert s.hosts.len() == 1u64
+        assert s.hosts[0u64].auth_method is .Key
+        assert s.hosts[0u64].key_id == gen.id
+        let vs4 = rep_vault_session(s)
+        let vh4 = bloodterm.vault.list_hosts_full(vs4)?
+        assert vh4.len() == 1u64
+        assert vh4[0u64].auth_method is .Key
+        assert vh4[0u64].key_id == gen.id
+        assert bloodterm.vault.host_password(vs4, hid.clone())? == ""
+
+        // Forward bound to the host + Save & connect opens a live tab.
+        let vs5 = rep_vault_session(s)
+        let fw = bloodterm.vault.save_forward(
+            vs5,
+            "",
+            bloodterm.model.PortForwardInput {
+                host_id: hid.clone(),
+                name: "web",
+                kind: .Local,
+                bind_host: "127.0.0.1",
+                bind_port: 8080u16,
+                target_host: "10.0.0.9",
+                target_port: 80u16,
+                auto_start: false,
+            },
+        )?
+        rep_live_reload(mut s)
+        assert s.forwards.len() == 1u64
+        assert s.forwards[0u64].id == fw.id
+        s.fwd_running = [fw.id.clone()]
+        rep_lc_cmd(mut s, "host-edit:${hid}")
+        rep_lc_cmd(mut s, "host-editor:save-connect")
+        assert s.overlay is .None
+        assert rep_lc_last_toast(s) == "Host saved"
+        assert s.tabs.len() == 1u64
+        let tid = s.tabs[0u64].id
+        assert s.tabs[0u64].live
+        assert s.tabs[0u64].host_id == hid
+        assert s.tabs[0u64].status is .Connecting
+        assert s.active_tab == tid.to_i64()
+        assert s.live_opens.len() == 1u64
+
+        // Delete error path: an unreadable vault leaves the overlay open with action_error and
+        // removes nothing (mode Locked only stops the post-command persistence writes).
+        let real_dir = s.data_dir.clone()
+        rep_lc_cmd(mut s, "host-edit:${hid}")
+        s.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-missing-${bloodterm.model.now_millis()}"
+        let keep_mode = s.mode
+        s.mode = .Locked
+        rep_lc_cmd(mut s, "host-editor:delete-confirm")
+        assert s.overlay is .HostEditor
+        assert s.host_form.action_error == "Couldn't read or write the vault file."
+        assert s.hosts.len() == 1u64
+        assert s.tabs.len() == 1u64
+        s.data_dir = real_dir
+        s.mode = keep_mode
+
+        // Delete: vault host + bound forward gone, bound tab closed, running id pruned, reloaded.
+        rep_lc_cmd(mut s, "host-editor:delete-confirm")
+        assert s.overlay is .None
+        assert rep_lc_last_toast(s) == "Host deleted"
+        assert s.host_form.confirm_delete == false
+        assert s.hosts.len() == 0u64
+        assert s.forwards.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert s.tabs.len() == 0u64
+        assert s.live_opens.len() == 0u64
+        let vs6 = rep_vault_session(s)
+        assert (bloodterm.vault.list_hosts_full(vs6)?).len() == 0u64
+        assert (bloodterm.vault.list_forwards(vs6)?).len() == 0u64
+        assert (bloodterm.vault.list_groups(vs6)?).len() == 2u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+test "rep live crud keychain" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-keys-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        rep_live_reload(mut s)
+
+        rep_lc_cmd(mut s, "tool-keys")
+        assert s.overlay is .Keychain
+        // Empty name.
+        rep_lc_cmd(mut s, "key-form:generate")
+        assert s.keychain.form == 1u8
+        rep_lc_cmd(mut s, "keychain:submit-form")
+        assert s.keychain.name_error == "Give this key a name."
+        assert s.keychain.action_error == ""
+        assert s.keys.len() == 0u64
+        // Passphrase-protected generation is rejected with the reference copy.
+        rep_edit(mut s, "keychain:name", "deploy-key")
+        rep_edit(mut s, "keychain:passphrase", "secret")
+        rep_lc_cmd(mut s, "keychain:submit-form")
+        assert s.keychain.name_error == ""
+        assert s.keychain.action_error == "Passphrase-protected generated keys aren't supported in this build yet. Leave the passphrase blank."
+        assert s.keys.len() == 0u64
+        let vs0 = rep_vault_session(s)
+        assert (bloodterm.vault.list_keys(vs0)?).len() == 0u64
+        // Generate a real Ed25519 key in the vault.
+        rep_edit(mut s, "keychain:passphrase", "")
+        rep_lc_cmd(mut s, "submit:keychain:name")
+        assert s.keys.len() == 1u64
+        let k = s.keys[0u64].clone()
+        assert k.name == "deploy-key"
+        assert k.key_type == "ssh-ed25519"
+        assert k.has_passphrase == false
+        assert k.public_key.starts_with("ssh-ed25519 ")
+        assert k.public_key.ends_with(" deploy-key@cppterm")
+        assert k.fingerprint_sha256.starts_with("SHA256:")
+        assert s.keychain.selected == k.id
+        assert s.keychain.form == 0u8
+        assert s.keychain.name == ""
+        assert s.keychain.passphrase == ""
+        assert s.keychain.name_error == ""
+        assert s.keychain.action_error == ""
+        assert rep_lc_last_toast(s) == "Key generated"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        let vs = rep_vault_session(s)
+        let vkeys = bloodterm.vault.list_keys(vs)?
+        assert vkeys.len() == 1u64
+        assert vkeys[0u64].id == k.id
+        assert vkeys[0u64].name == "deploy-key"
+        assert vkeys[0u64].fingerprint_sha256 == k.fingerprint_sha256
+        assert vkeys[0u64].public_key == k.public_key
+        let mat = bloodterm.vault.key_private_material(vs, k.id.clone())?
+        assert mat.0.contains("OPENSSH PRIVATE KEY")
+        assert mat.1 == ""
+        // Duplicate name (case-insensitive) is rejected before the vault.
+        rep_lc_cmd(mut s, "key-form:generate")
+        rep_edit(mut s, "keychain:name", "DEPLOY-KEY")
+        rep_lc_cmd(mut s, "keychain:submit-form")
+        assert s.keychain.name_error == "A key with this name already exists."
+        assert s.keychain.action_error == ""
+        assert s.keys.len() == 1u64
+        // Import form is not available in live (reference copy).
+        rep_lc_cmd(mut s, "key-form:import")
+        rep_edit(mut s, "keychain:name", "imported-key")
+        rep_lc_cmd(mut s, "keychain:submit-form")
+        assert s.keychain.name_error == ""
+        assert s.keychain.action_error == "Importing existing key files isn't available in this build yet. Generate a new Ed25519 key instead."
+        assert s.keys.len() == 1u64
+        assert (bloodterm.vault.list_keys(vs)?).len() == 1u64
+        // Live vault-error path: an unreadable vault keeps the key and selection; the failure is
+        // a danger toast ("Couldn't remove the key: <mapped error>") and nothing is removed.
+        rep_lc_cmd(mut s, "key-select:${k.id}")
+        let real_dir = s.data_dir.clone()
+        s.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-missing-${bloodterm.model.now_millis()}"
+        let keep_mode = s.mode
+        s.mode = .Locked
+        rep_lc_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove
+        rep_lc_cmd(mut s, "keychain:remove-confirm")
+        assert s.keychain.confirm_remove == false
+        assert s.keys.len() == 1u64 && s.keys[0u64].id == k.id
+        assert s.keychain.selected == k.id
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lc_last_toast(s) == "Couldn't remove the key: Couldn't read or write the vault file."
+        assert (bloodterm.vault.list_keys(vs)?).len() == 1u64
+        s.data_dir = real_dir
+        s.mode = keep_mode
+
+        // Two keys: live remove deletes the selected unused key from the vault, reloads, selects
+        // the first remaining key (name order: deploy-key before zeta-key) and toasts "Key removed".
+        rep_lc_cmd(mut s, "key-form:generate")
+        rep_edit(mut s, "keychain:name", "zeta-key")
+        rep_lc_cmd(mut s, "keychain:submit-form")
+        assert s.keys.len() == 2u64
+        let kz = s.keys[1u64].clone()
+        assert kz.name == "zeta-key"
+        assert s.keychain.selected == kz.id
+        rep_lc_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove
+        assert s.keychain.action_error == ""
+        rep_lc_cmd(mut s, "keychain:remove-confirm")
+        assert s.keychain.confirm_remove == false
+        assert s.keychain.action_error == ""
+        assert s.keys.len() == 1u64
+        assert s.keys[0u64].id == k.id
+        assert s.keychain.selected == k.id
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lc_last_toast(s) == "Key removed"
+        let vk1 = bloodterm.vault.list_keys(vs)?
+        assert vk1.len() == 1u64 && vk1[0u64].id == k.id
+        // The deleted id is really gone (sealed material no longer unseals), and a stale
+        // `key-select` for it is ignored (selection stays on the remaining key).
+        let kz_gone = try {
+            let _ = bloodterm.vault.key_private_material(vs, kz.id.clone())?
+            2u8
+        } catch {
+            bloodterm.vault.VaultError.NotFound => 0u8
+            _ => 4u8
+        }
+        assert kz_gone == 0u8
+        rep_lc_cmd(mut s, "key-select:${kz.id}")
+        assert s.keychain.selected == k.id
+        // Deleting the last key leaves no selection and an empty vault.
+        rep_lc_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove
+        rep_lc_cmd(mut s, "keychain:remove-confirm")
+        assert s.keychain.confirm_remove == false
+        assert s.keys.is_empty()
+        assert s.keychain.selected == ""
+        assert rep_lc_last_toast(s) == "Key removed"
+        assert (bloodterm.vault.list_keys(vs)?).len() == 0u64
+
+        // In-use key removal is blocked with the reference destination-error copy.
+        let kg = bloodterm.vault.generate_and_save_key(vs, "deploy-key")?
+        rep_live_reload(mut s)
+        let h = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "web",
+                hostname: "10.0.0.7",
+                port: 22u16,
+                username: "deploy",
+                auth_method: .Key,
+                key_id: kg.id.clone(),
+            },
+            "",
+            false,
+        )?
+        rep_live_reload(mut s)
+        assert s.hosts.len() == 1u64
+        assert s.hosts[0u64].id == h.id
+        rep_lc_cmd(mut s, "key-select:${kg.id}")
+        rep_lc_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lc_last_toast(s) == "Can't remove deploy-key. It is used by 1 host: web. Change their authentication first."
+        rep_lc_cmd(mut s, "keychain:remove-confirm")
+        assert s.keychain.confirm_remove == false
+        assert s.keys.len() == 1u64
+        assert (bloodterm.vault.list_keys(vs)?).len() == 1u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+test "rep live host star persists favorite through the vault" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-star-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        rep_live_reload(mut s)
+        let vs = rep_vault_session(s)
+
+        // A password host with a stored secret and a key-auth host (no password).
+        let h = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "web",
+                hostname: "10.0.0.7",
+                port: 2222u16,
+                username: "deploy",
+                auth_method: .Password,
+                tags: ["prod", "web"],
+                notes: "primary web",
+            },
+            "s3cret",
+            false,
+        )?
+        let k = bloodterm.vault.generate_and_save_key(vs, "deploy-key")?
+        let hk = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "keybox",
+                hostname: "10.0.0.8",
+                port: 22u16,
+                username: "root",
+                auth_method: .Key,
+                key_id: k.id.clone(),
+                favorite: true,
+            },
+            "",
+            false,
+        )?
+        rep_live_reload(mut s)
+        assert s.hosts.len() == 2u64
+        let wi = rep_host_index(s, h.id.clone())
+        assert wi >= 0i64
+        let wix = wi.to_u64()
+        assert s.hosts[wix].favorite == false
+        assert s.hosts[wix].auth_method is .Password
+
+        // Toggle on: persists `favorite = true`, keeps every other field and the sealed password.
+        rep_lc_cmd(mut s, "host-star:${h.id}")
+        assert s.hosts[wix].favorite
+        let vw1 = rep_lc_find_host(bloodterm.vault.list_hosts_full(vs)?, h.id.clone())
+        assert vw1.id == h.id && vw1.favorite
+        assert vw1.label == "web" && vw1.hostname == "10.0.0.7"
+        assert vw1.port == 2222u16 && vw1.username == "deploy"
+        assert vw1.auth_method is .Password && vw1.key_id == ""
+        assert vw1.tags.len() == 2u64 && vw1.tags[0u64] == "prod" && vw1.tags[1u64] == "web"
+        assert vw1.notes == "primary web"
+        assert bloodterm.vault.host_password(vs, h.id.clone())? == "s3cret"
+
+        // Toggle off: persists `favorite = false`; the stored password is still intact.
+        rep_lc_cmd(mut s, "host-star:${h.id}")
+        assert s.hosts[wix].favorite == false
+        let vw2 = rep_lc_find_host(bloodterm.vault.list_hosts_full(vs)?, h.id.clone())
+        assert vw2.id == h.id && vw2.favorite == false
+        assert bloodterm.vault.host_password(vs, h.id.clone())? == "s3cret"
+
+        // Key-auth host: favorite persists and the key binding survives (no password is created).
+        let ki = rep_host_index(s, hk.id.clone())
+        assert ki >= 0i64
+        let kix = ki.to_u64()
+        assert s.hosts[kix].favorite
+        rep_lc_cmd(mut s, "host-star:${hk.id}")
+        assert s.hosts[kix].favorite == false
+        let vk = rep_lc_find_host(bloodterm.vault.list_hosts_full(vs)?, hk.id.clone())
+        assert vk.id == hk.id && vk.favorite == false
+        assert vk.auth_method is .Key && vk.key_id == k.id
+        assert bloodterm.vault.host_password(vs, hk.id.clone())? == ""
+
+        // Vault failure: an unreadable vault leaves memory and vault unchanged with a danger
+        // toast ("Couldn't save the host: <mapped error>").
+        assert s.hosts[wix].favorite == false
+        let real_dir = s.data_dir.clone()
+        s.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-missing-${bloodterm.model.now_millis()}"
+        let keep_mode = s.mode
+        s.mode = .Locked
+        rep_lc_cmd(mut s, "host-star:${h.id}")
+        assert s.hosts[wix].favorite == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lc_last_toast(s) == "Couldn't save the host: Couldn't read or write the vault file."
+        s.data_dir = real_dir
+        s.mode = keep_mode
+        let vw3 = rep_lc_find_host(bloodterm.vault.list_hosts_full(vs)?, h.id.clone())
+        assert vw3.id == h.id && vw3.favorite == false
+        assert bloodterm.vault.host_password(vs, h.id.clone())? == "s3cret"
+
+        // Unknown host id is a silent no-op (no new toast, no state change).
+        let nt = s.toasts.len()
+        rep_lc_cmd(mut s, "host-star:missing-host")
+        assert s.toasts.len() == nt
+        assert s.hosts.len() == 2u64
+
+        // Demo: the star stays an in-memory flip (no vault involved).
+        let d = new_rep_state()
+        apply_scene(mut d, "workspace")
+        let did = d.hosts[0u64].id.clone()
+        let fav0 = d.hosts[0u64].favorite
+        rep_lc_cmd(mut d, "host-star:${did}")
+        assert d.hosts[0u64].favorite == !fav0
+        rep_lc_cmd(mut d, "host-star:${did}")
+        assert d.hosts[0u64].favorite == fav0
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+test "rep live crud known hosts and snippets" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-ks-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        rep_live_reload(mut s)
+
+        // Known hosts: delete confirm persists through the vault and reloads.
+        let vs = rep_vault_session(s)
+        let kh = bloodterm.vault.remember_host_key(
+            vs,
+            bloodterm.model.HostKeyInfo {
+                hostname: "10.0.0.5",
+                port: 2222u16,
+                key_type: "ssh-ed25519",
+                public_key: "ssh-ed25519 AAAATEST",
+                fingerprint_sha256: "SHA256:test-fp",
+            },
+        )?
+        rep_live_reload(mut s)
+        assert s.known.len() == 1u64
+        let kid = kh.id.clone()
+        assert s.known[0u64].id == kid
+        assert s.known[0u64].fingerprint_sha256 == "SHA256:test-fp"
+        rep_lc_cmd(mut s, "tool-known-hosts")
+        assert s.overlay is .KnownHosts
+        rep_lc_cmd(mut s, "known-del-ask:${kid}")
+        assert s.known_del_ask == kid
+        rep_lc_cmd(mut s, "known-del-cancel")
+        assert s.known_del_ask == ""
+        rep_lc_cmd(mut s, "known-del-ask:missing")
+        assert s.known_del_ask == ""
+        rep_lc_cmd(mut s, "known-del-ask:${kid}")
+        rep_lc_cmd(mut s, "known-del-confirm")
+        assert s.known_del_ask == ""
+        assert s.known.len() == 0u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lc_last_toast(s) == "Trusted key removed"
+        let vs2 = rep_vault_session(s)
+        assert (bloodterm.vault.list_known_hosts(vs2)?).len() == 0u64
+
+        // Known host delete error path: unreadable vault keeps s.known, danger toast, ask cleared.
+        let kh2 = bloodterm.vault.remember_host_key(
+            rep_vault_session(s),
+            bloodterm.model.HostKeyInfo {
+                hostname: "10.0.0.6",
+                port: 2222u16,
+                key_type: "ssh-ed25519",
+                public_key: "ssh-ed25519 AAAA2",
+                fingerprint_sha256: "SHA256:fp2",
+            },
+        )?
+        rep_live_reload(mut s)
+        assert s.known.len() == 1u64
+        let kid2 = kh2.id.clone()
+        rep_lc_cmd(mut s, "known-del-ask:${kid2}")
+        assert s.known_del_ask == kid2
+        let real_dir = s.data_dir.clone()
+        s.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lc-missing-${bloodterm.model.now_millis()}"
+        let keep_mode = s.mode
+        s.mode = .Locked
+        rep_lc_cmd(mut s, "known-del-confirm")
+        assert s.known_del_ask == ""
+        assert s.known.len() == 1u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lc_last_toast(s) == "Couldn't remove the trusted key: Couldn't read or write the vault file."
+        s.data_dir = real_dir
+        s.mode = keep_mode
+
+        // Snippets: validation, vault save, duplicate, update, reload and delete.
+        rep_lc_cmd(mut s, "tool-snippets")
+        assert s.overlay is .Snippets
+        rep_lc_cmd(mut s, "snippet:new")
+        assert s.snippet.editing_id == ""
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "Give this snippet a name."
+        rep_edit(mut s, "snippets:name", "disk free")
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "Add the command this snippet should run."
+        assert s.snippets.len() == 0u64
+        // Vault-level validation error (name > 200 chars) lands in s.snippet.error.
+        let long_name = std.text.Builder.new()
+        let li = 0u64
+        while li < 201u64 {
+            long_name.push_byte(97u8)
+            li += 1u64
+        }
+        rep_edit(mut s, "snippets:name", long_name.finish())
+        rep_edit(mut s, "snippets:command", "df -h")
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "snippet name must be at most 200 characters"
+        assert s.snippet.action_error == ""
+        assert s.snippets.len() == 0u64
+        let vs3 = rep_vault_session(s)
+        assert (bloodterm.vault.list_snippets(vs3)?).len() == 0u64
+        // Save a valid snippet into the vault.
+        rep_edit(mut s, "snippets:name", "disk free")
+        rep_edit(mut s, "snippets:command", "df -h")
+        rep_edit(mut s, "snippets:description", "usage")
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippet.error == ""
+        assert s.snippet.action_error == ""
+        assert rep_lc_last_toast(s) == "Snippet saved"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert s.snippets.len() == 1u64
+        let sn = s.snippets[0u64].clone()
+        assert sn.name == "disk free"
+        assert sn.command == "df -h"
+        assert sn.description == "usage"
+        assert sn.id.len() == 36u64
+        assert s.snippet.editing_id == sn.id
+        assert s.snippet.name == "disk free"
+        let vs4 = rep_vault_session(s)
+        let vsn = bloodterm.vault.list_snippets(vs4)?
+        assert vsn.len() == 1u64
+        assert vsn[0u64].id == sn.id
+        assert vsn[0u64].name == "disk free"
+        assert vsn[0u64].command == "df -h"
+        assert vsn[0u64].description == "usage"
+        // Duplicate name (case-insensitive) rejected before the vault.
+        rep_lc_cmd(mut s, "snippet:new")
+        rep_edit(mut s, "snippets:name", "Disk Free")
+        rep_edit(mut s, "snippets:command", "uptime")
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "A snippet with this name already exists."
+        assert s.snippets.len() == 1u64
+        // Update existing row via snippet-row selection.
+        rep_lc_cmd(mut s, "snippet-row:${sn.id}")
+        assert s.snippet.editing_id == sn.id
+        assert s.snippet.name == "disk free"
+        rep_edit(mut s, "snippets:command", "df -h /")
+        rep_lc_cmd(mut s, "submit:snippets:command")
+        assert s.snippet.error == ""
+        assert rep_lc_last_toast(s) == "Snippet saved"
+        assert s.snippets.len() == 1u64
+        assert s.snippets[0u64].id == sn.id
+        assert s.snippets[0u64].command == "df -h /"
+        let vs5 = rep_vault_session(s)
+        let vsn2 = bloodterm.vault.list_snippets(vs5)?
+        assert vsn2.len() == 1u64
+        assert vsn2[0u64].id == sn.id
+        assert vsn2[0u64].command == "df -h /"
+        assert vsn2[0u64].description == "usage"
+        // Add a second snippet (sorted after "disk free"), then delete it: form loads the first.
+        rep_lc_cmd(mut s, "snippet:new")
+        rep_edit(mut s, "snippets:name", "z last")
+        rep_edit(mut s, "snippets:command", "uptime")
+        rep_lc_cmd(mut s, "snippet:save")
+        assert s.snippets.len() == 2u64
+        let sn2 = s.snippets[1u64].clone()
+        assert sn2.name == "z last"
+        assert s.snippet.editing_id == sn2.id
+        rep_lc_cmd(mut s, "snippet:delete-ask")
+        assert s.snippet.confirm_delete
+        rep_lc_cmd(mut s, "snippet:delete-confirm")
+        assert s.snippet.confirm_delete == false
+        assert rep_lc_last_toast(s) == "Snippet deleted"
+        assert s.snippets.len() == 1u64
+        assert s.snippet.editing_id == sn.id
+        assert s.snippet.name == "disk free"
+        assert s.snippet.command == "df -h /"
+        let vs6 = rep_vault_session(s)
+        let vsn3 = bloodterm.vault.list_snippets(vs6)?
+        assert vsn3.len() == 1u64
+        assert vsn3[0u64].id == sn.id
+        // Delete the last snippet: vault empty, form cleared.
+        rep_lc_cmd(mut s, "snippet:delete-ask")
+        rep_lc_cmd(mut s, "snippet:delete-confirm")
+        assert rep_lc_last_toast(s) == "Snippet deleted"
+        assert s.snippets.len() == 0u64
+        assert s.snippet.editing_id == ""
+        assert s.snippet.name == ""
+        assert s.snippet.command == ""
+        assert s.snippet.confirm_delete == false
+        let vs7 = rep_vault_session(s)
+        assert (bloodterm.vault.list_snippets(vs7)?).len() == 0u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}

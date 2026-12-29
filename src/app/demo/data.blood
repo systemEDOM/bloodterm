@@ -1,0 +1,786 @@
+/// Replica demo data, ported from CppTerm `src/app/model.cpp` (seed, synth helpers, demo SFTP
+/// trees, formatting), plus lookup helpers used by scenes and overlays.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Demo timestamps (ms) — model.cpp:11-16
+// ---------------------------------------------------------------------------
+const REP_T_NOV_18: i64 = 1794960000000i64
+const REP_T_DEC_02: i64 = 1796169600000i64
+const REP_T_DEC_08: i64 = 1796688000000i64
+const REP_T_DEC_14: i64 = 1797206400000i64
+const REP_T_DEC_20: i64 = 1797724800000i64
+const REP_T_DEC_23: i64 = 1797984000000i64
+
+const REP_BASE62: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// ---------------------------------------------------------------------------
+// Demo fingerprint constants — model.h:98-112 (exact values)
+// ---------------------------------------------------------------------------
+const REP_FP_PROD_WEB_01: str = "SHA256:9Yb3kQ2mXr7vNp4tLc8wZf1sHd6jFgEu0iAoK5nR2xB"
+const REP_FP_PROD_WEB_02: str = "SHA256:4Tg8mWq1sKz6xNc3vPb9rLf2yHd7jEuAa0iXoM5nR1qC"
+const REP_FP_DB_PRIMARY: str = "SHA256:Kp2vR7xN4mQ9tYb1cWz8sHd3jF6aGuE0iXoK5rM2nBvQ"
+const REP_FP_STAGING_API: str = "SHA256:2Wq9mXr4kTz7xNc1vPb6sLf3yHd8jEuAa0iXoM2nR5qD"
+const REP_FP_BASTION: str = "SHA256:Lc7vNp2xQr9mTb4tYw8sHd1jF3aGuE5iXoK6rM2nBzR"
+const REP_FP_CI_RUNNER: str = "SHA256:6Hz3mVq8sKz2xNc9vPb5rLf1yHd4jEuAa7iXoM9nR3qF"
+const REP_FP_CI_RUNNER_CHANGED: str = "SHA256:7hV1pQzR0mNc5xTg8kLb2yWs4dJf6aEu9iXoK3rM1nC"
+const REP_FP_KEY_PROD_DEPLOY: str = "SHA256:0dPq7xR2mVk9sTb4tYw1sHd8jF3aGuE6iXoK2rM5nLc"
+const REP_FP_KEY_STAGING_CI: str = "SHA256:8mWq3xNz6kTb1sYw9rHd4jF2aGuE7iXoK5rM3nPv"
+const REP_FP_KEY_OPS: str = "SHA256:5rVp8xQm2kTz4sNb7wHd9jF1aGuE3iXoK6rM8nLc"
+const REP_FP_KEY_LEGACY_RSA: str = "SHA256:1xKz6mVq9sTb3tYw5rHd2jF7aGuE8iXoK4rM1nPv"
+
+// ---------------------------------------------------------------------------
+// Fingerprint / key synthesis — model.cpp:19-45
+// ---------------------------------------------------------------------------
+/// FNV-1a -> LCG -> 43 base62 chars, prefixed `SHA256:` (model.cpp `synthFingerprint`).
+@overflow(wrap)
+fn rep_synth_fingerprint(seed: str) -> str {
+    let state: u64 = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < seed.len() {
+        state ^= seed.byte(i).to_u64()
+        state *= 0x00000100000001b3u64
+        i += 1u64
+    }
+    let b = std.text.Builder.new()
+    b.push_str("SHA256:")
+    let k = 0u64
+    while k < 43u64 {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let ix = (state >> 33u64) % 62u64
+        b.push_byte(REP_BASE62.byte(ix))
+        k += 1u64
+    }
+    b.finish()
+}
+
+/// `synthPublicKey`: `"<type> AAAAC3NzaC1lZDI1NTE5AAAAI<43-char blob from synthFingerprint(seed)> <comment>"`.
+fn rep_synth_public_key(key_type: str, seed: str, comment: str) -> str {
+    let fp = rep_synth_fingerprint(seed)
+    let blob = if fp.starts_with("SHA256:") {
+        let tail = fp[7u64..].clone()
+        tail
+    } else {
+        fp
+    }
+    if blob.len() > 43u64 {
+        let cut = blob[0u64..43u64].clone()
+        blob = cut
+    }
+    "${key_type} AAAAC3NzaC1lZDI1NTE5AAAAI${blob} ${comment}"
+}
+
+/// `keyPublic(blob, comment)` — ssh-ed25519 public line from a raw 43-char blob.
+fn rep_key_public(blob: str, comment: str) -> str {
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${blob} ${comment}"
+}
+
+/// Exact demo RSA public key from model.cpp:133-144 (prefix + 814 zeros + comment = 909 chars).
+fn rep_legacy_rsa_public() -> str {
+    let b = std.text.Builder.new()
+    b.push_str("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC7demoOnlySyntheticKeyMaterialForPrototype")
+    let z = 0u64
+    while z < 814u64 {
+        b.push_byte(48u8)
+        z += 1u64
+    }
+    b.push_str(" legacy@cppterm")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Target / hostname helpers — model.cpp:380-414
+// ---------------------------------------------------------------------------
+fn rep_normalize_hostname(h: str) -> str {
+    let s = h.trim().clone()
+    if s.len() >= 2u64 && s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8 {
+        let inner = s[1u64..s.len() - 1u64].clone()
+        s = inner
+    }
+    if !s.is_empty() && s.byte(s.len() - 1u64) == 46u8 {
+        let dropped = s[0u64..s.len() - 1u64].clone()
+        s = dropped
+    }
+    rep_ascii_lower(s)
+}
+
+fn rep_host_natural_key(hostname: str, port: u16, username: str) -> str {
+    "${rep_normalize_hostname(hostname)}|${port}|${rep_ascii_lower(username.trim())}"
+}
+
+fn rep_host_target_full(hostname: str, port: u16, username: str) -> str {
+    "${username}@${hostname}:${port}"
+}
+
+/// `hostTarget`: omits `:22`.
+fn rep_host_target(hostname: str, port: u16, username: str) -> str {
+    if port == 22u16 {
+        "${username}@${hostname}"
+    } else {
+        "${username}@${hostname}:${port}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File kind / size / date helpers — model.cpp:247-369
+// ---------------------------------------------------------------------------
+fn rep_ascii_lower(s: str) -> str {
+    bloodterm.model.lower_ascii(s)
+}
+
+fn rep_kind_for_name(name: str) -> u8 {
+    let n = rep_ascii_lower(name)
+    if n.ends_with(".sh") {
+        REP_FILE_SCRIPT
+    } else if n.ends_with(".conf") || n.ends_with(".yml") || n.ends_with(".yaml") || n.ends_with(".toml") || n.ends_with(".ini") {
+        REP_FILE_CONFIG
+    } else if n.ends_with(".md") || n.ends_with(".txt") || n.ends_with(".log") || n.ends_with(".csv") || n.ends_with(".sums") {
+        REP_FILE_MARKDOWN
+    } else if n.ends_with(".tar.gz") || n.ends_with(".tgz") || n.ends_with(".zip") {
+        REP_FILE_ARCHIVE
+    } else if n.ends_with(".png") || n.ends_with(".svg") || n.ends_with(".jpg") {
+        REP_FILE_IMAGE
+    } else {
+        REP_FILE_FILE
+    }
+}
+
+/// `formatSize`: 1 decimal KB/MB/GB (1024 base), bytes as `N B`.
+fn rep_format_size(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    let k = 1024.0
+    if b >= k * k * k {
+        "${std.text.fmt_f64_fixed(b / (k * k * k), 1u64)} GB"
+    } else if b >= k * k {
+        "${std.text.fmt_f64_fixed(b / (k * k), 1u64)} MB"
+    } else if b >= k {
+        "${std.text.fmt_f64_fixed(b / k, 1u64)} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+/// `formatDate(ms)`: `"D Mon YYYY"` (UTC, civil-from-days algorithm from model.cpp:350-369).
+fn rep_format_date(ms: i64) -> str {
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let days = if ms >= 0i64 {
+        ms / 86400000i64
+    } else {
+        -((-ms + 86399999i64) / 86400000i64)
+    }
+    let z = days + 719468i64
+    let era = (if z >= 0i64 {
+        z
+    } else {
+        z - 146096i64
+    }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let dd = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mm = mp + (if mp < 10i64 {
+        3i64
+    } else {
+        -9i64
+    })
+    let yy = if mm <= 2i64 {
+        y + 1i64
+    } else {
+        y
+    }
+    let mi = mm - 1i64
+    let mic = if mi < 0i64 {
+        0i64
+    } else if mi > 11i64 {
+        11i64
+    } else {
+        mi
+    }
+    let mon = months[mic.to_u64()].clone()
+    "${dd} ${mon} ${yy}"
+}
+
+// ---------------------------------------------------------------------------
+// Demo seed — model.cpp:112-245 (exact fixtures)
+// ---------------------------------------------------------------------------
+fn rep_seed_groups() -> Vec<bloodterm.model.Group> {
+    [
+        bloodterm.model.Group { id: "g-prod", name: "Production", sort_order: 0i64, created_at: REP_T_NOV_18, updated_at: REP_T_NOV_18 },
+        bloodterm.model.Group { id: "g-stage", name: "Staging", sort_order: 1i64, created_at: REP_T_NOV_18, updated_at: REP_T_NOV_18 },
+        bloodterm.model.Group { id: "g-infra", name: "Infrastructure", sort_order: 2i64, created_at: REP_T_NOV_18, updated_at: REP_T_NOV_18 },
+        bloodterm.model.Group { id: "g-data", name: "Data", sort_order: 3i64, created_at: REP_T_DEC_02, updated_at: REP_T_DEC_02 },
+        bloodterm.model.Group { id: "g-personal", name: "Personal", sort_order: 4i64, created_at: REP_T_DEC_08, updated_at: REP_T_DEC_08 },
+    ]
+}
+
+fn rep_seed_keys() -> Vec<bloodterm.model.SshKey> {
+    [
+        bloodterm.model.SshKey {
+            id: "k-prod",
+            name: "prod-deploy",
+            key_type: "ssh-ed25519",
+            fingerprint_sha256: REP_FP_KEY_PROD_DEPLOY.clone(),
+            public_key: rep_key_public("OMq7xR2mVk9sTb4tYw1sHd8jF3aGuE6iXoK2rM", "deploy@cppterm"),
+            has_passphrase: true,
+            created_at: REP_T_NOV_18,
+            updated_at: REP_T_NOV_18,
+        },
+        bloodterm.model.SshKey {
+            id: "k-staging",
+            name: "staging-ci",
+            key_type: "ssh-ed25519",
+            fingerprint_sha256: REP_FP_KEY_STAGING_CI.clone(),
+            public_key: rep_key_public("8mWq3xNz6kTb1sYw9rHd4jF2aGuE7iXoK5rM3n", "ci@staging"),
+            has_passphrase: false,
+            created_at: REP_T_DEC_02,
+            updated_at: REP_T_DEC_02,
+        },
+        bloodterm.model.SshKey {
+            id: "k-ops",
+            name: "ops-ed25519",
+            key_type: "ssh-ed25519",
+            fingerprint_sha256: REP_FP_KEY_OPS.clone(),
+            public_key: rep_key_public("5rVp8xQm2kTz4sNb7wHd9jF1aGuE3iXoK6rM8n", "ops@cppterm"),
+            has_passphrase: true,
+            created_at: REP_T_DEC_08,
+            updated_at: REP_T_DEC_08,
+        },
+        bloodterm.model.SshKey {
+            id: "k-legacy",
+            name: "legacy-rsa-4096",
+            key_type: "ssh-rsa",
+            fingerprint_sha256: REP_FP_KEY_LEGACY_RSA.clone(),
+            public_key: rep_legacy_rsa_public(),
+            has_passphrase: true,
+            created_at: REP_T_NOV_18,
+            updated_at: REP_T_NOV_18,
+        },
+    ]
+}
+
+fn rep_seed_hosts() -> Vec<bloodterm.model.Host> {
+    [
+        bloodterm.model.Host {
+            id: "h-prod-web-01",
+            label: "prod-web-01",
+            hostname: "10.24.8.11",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Key,
+            key_id: "k-prod",
+            group_id: "g-prod",
+            tags: ["web", "nginx", "eu-west"],
+            favorite: true,
+            notes: "Primary edge node behind the EU load balancer. nginx + api-blue/api-green containers.",
+            created_at: REP_T_NOV_18,
+            updated_at: REP_T_NOV_18,
+        },
+        bloodterm.model.Host {
+            id: "h-prod-web-02",
+            label: "prod-web-02",
+            hostname: "10.24.8.12",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Key,
+            key_id: "k-prod",
+            group_id: "g-prod",
+            tags: ["web", "nginx", "eu-west"],
+            favorite: true,
+            notes: "Secondary edge node. Drains traffic during deploys from prod-web-01.",
+            created_at: REP_T_DEC_02,
+            updated_at: REP_T_DEC_02,
+        },
+        bloodterm.model.Host {
+            id: "h-prod-db-primary",
+            label: "prod-db-primary",
+            hostname: "10.24.9.20",
+            port: 2222u16,
+            username: "dba",
+            auth_method: .Password,
+            key_id: "",
+            group_id: "g-prod",
+            tags: ["postgres", "primary"],
+            favorite: true,
+            notes: "PostgreSQL 16 primary. Reach through bastion-eu; never expose port 5432 publicly.",
+            created_at: REP_T_NOV_18,
+            updated_at: REP_T_NOV_18,
+        },
+        bloodterm.model.Host {
+            id: "h-staging-api",
+            label: "staging-api",
+            hostname: "staging.api.internal",
+            port: 22u16,
+            username: "ubuntu",
+            auth_method: .Key,
+            key_id: "k-staging",
+            group_id: "g-stage",
+            tags: ["api", "docker"],
+            favorite: false,
+            notes: "Staging runs the same compose stack as production, one release ahead.",
+            created_at: REP_T_DEC_08,
+            updated_at: REP_T_DEC_08,
+        },
+        bloodterm.model.Host {
+            id: "h-bastion-eu",
+            label: "bastion-eu",
+            hostname: "bastion.eu.cppterm.dev",
+            port: 22u16,
+            username: "ops",
+            auth_method: .Key,
+            key_id: "k-ops",
+            group_id: "g-infra",
+            tags: ["jump", "bastion"],
+            favorite: true,
+            notes: "Jump host for the 10.24.0.0/16 network. Audit log lives in /var/log/auth.log.",
+            created_at: REP_T_NOV_18,
+            updated_at: REP_T_NOV_18,
+        },
+        bloodterm.model.Host {
+            id: "h-metrics-01",
+            label: "metrics-01",
+            hostname: "10.24.30.5",
+            port: 22u16,
+            username: "monitoring",
+            auth_method: .Password,
+            key_id: "",
+            group_id: "g-infra",
+            tags: ["grafana", "prometheus"],
+            favorite: false,
+            notes: "Prometheus + Grafana. First connection needs host-key confirmation.",
+            created_at: REP_T_DEC_14,
+            updated_at: REP_T_DEC_14,
+        },
+        bloodterm.model.Host {
+            id: "h-ci-runner-03",
+            label: "ci-runner-03",
+            hostname: "10.30.4.3",
+            port: 22u16,
+            username: "runner",
+            auth_method: .Key,
+            key_id: "k-staging",
+            group_id: "g-stage",
+            tags: ["ci", "build"],
+            favorite: false,
+            notes: "Ephemeral build runner. Its host key was recently reinstalled.",
+            created_at: REP_T_DEC_14,
+            updated_at: REP_T_DEC_14,
+        },
+        bloodterm.model.Host {
+            id: "h-backup-vault",
+            label: "backup-vault",
+            hostname: "10.24.40.9",
+            port: 22u16,
+            username: "backup",
+            auth_method: .Key,
+            key_id: "k-ops",
+            group_id: "g-data",
+            tags: ["restic", "s3"],
+            favorite: false,
+            notes: "Restic repository host. Nightly snapshots start at 02:15 UTC.",
+            created_at: REP_T_DEC_20,
+            updated_at: REP_T_DEC_20,
+        },
+        bloodterm.model.Host {
+            id: "h-pi-lab",
+            label: "pi-lab",
+            hostname: "192.168.1.42",
+            port: 22u16,
+            username: "pi",
+            auth_method: .Password,
+            key_id: "",
+            group_id: "g-personal",
+            tags: ["homelab", "arm64"],
+            favorite: false,
+            notes: "Home lab node: Pi-hole and a tiny Gitea mirror.",
+            created_at: REP_T_DEC_23,
+            updated_at: REP_T_DEC_23,
+        },
+    ]
+}
+
+fn rep_seed_known() -> Vec<bloodterm.model.KnownHost> {
+    [
+        bloodterm.model.KnownHost {
+            id: "kh-prod-web-01",
+            hostname: "10.24.8.11",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_PROD_WEB_01, "10.24.8.11"),
+            fingerprint_sha256: REP_FP_PROD_WEB_01.clone(),
+            added_at: REP_T_NOV_18,
+        },
+        bloodterm.model.KnownHost {
+            id: "kh-prod-web-02",
+            hostname: "10.24.8.12",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_PROD_WEB_02, "10.24.8.12"),
+            fingerprint_sha256: REP_FP_PROD_WEB_02.clone(),
+            added_at: REP_T_DEC_02,
+        },
+        bloodterm.model.KnownHost {
+            id: "kh-db-primary",
+            hostname: "10.24.9.20",
+            port: 2222u16,
+            key_type: "ecdsa-sha2-nistp256",
+            public_key: rep_synth_public_key("ecdsa-sha2-nistp256", REP_FP_DB_PRIMARY, "10.24.9.20"),
+            fingerprint_sha256: REP_FP_DB_PRIMARY.clone(),
+            added_at: REP_T_NOV_18,
+        },
+        bloodterm.model.KnownHost {
+            id: "kh-staging-api",
+            hostname: "staging.api.internal",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_STAGING_API, "staging.api.internal"),
+            fingerprint_sha256: REP_FP_STAGING_API.clone(),
+            added_at: REP_T_DEC_08,
+        },
+        bloodterm.model.KnownHost {
+            id: "kh-bastion",
+            hostname: "bastion.eu.cppterm.dev",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_BASTION, "bastion.eu.cppterm.dev"),
+            fingerprint_sha256: REP_FP_BASTION.clone(),
+            added_at: REP_T_NOV_18,
+        },
+        bloodterm.model.KnownHost {
+            id: "kh-ci-runner",
+            hostname: "10.30.4.3",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_CI_RUNNER, "10.30.4.3"),
+            fingerprint_sha256: REP_FP_CI_RUNNER.clone(),
+            added_at: REP_T_DEC_14,
+        },
+    ]
+}
+
+fn rep_seed_snippets() -> Vec<bloodterm.model.Snippet> {
+    [
+        bloodterm.model.Snippet {
+            id: "sn-du",
+            name: "Disk usage by directory",
+            command: "du -xh --max-depth=1 / | sort -rh | head -20",
+            description: "Find the largest directories without leaving the filesystem.",
+            created_at: REP_T_DEC_08,
+            updated_at: REP_T_DEC_08,
+        },
+        bloodterm.model.Snippet {
+            id: "sn-docker",
+            name: "Docker container health",
+            command: "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
+            description: "List running containers with status and published ports.",
+            created_at: REP_T_DEC_08,
+            updated_at: REP_T_DEC_08,
+        },
+        bloodterm.model.Snippet {
+            id: "sn-api",
+            name: "API service journal",
+            command: "sudo journalctl -u cppterm-api -n 40 --no-pager",
+            description: "Last 40 log lines from the API unit.",
+            created_at: REP_T_DEC_14,
+            updated_at: REP_T_DEC_14,
+        },
+        bloodterm.model.Snippet {
+            id: "sn-who",
+            name: "Active SSH sessions",
+            command: "who; ss -tnp | grep ':22'",
+            description: "Who is logged in and which SSH sockets are open.",
+            created_at: REP_T_DEC_20,
+            updated_at: REP_T_DEC_20,
+        },
+        bloodterm.model.Snippet {
+            id: "sn-restart",
+            name: "Restart API service",
+            command: "sudo systemctl restart cppterm-api && systemctl is-active cppterm-api",
+            description: "Roll the API unit and confirm it came back.",
+            created_at: REP_T_DEC_20,
+            updated_at: REP_T_DEC_20,
+        },
+    ]
+}
+
+fn rep_seed_forwards() -> Vec<bloodterm.model.PortForward> {
+    [
+        bloodterm.model.PortForward {
+            id: "f-grafana",
+            host_id: "h-bastion-eu",
+            name: "Grafana dashboard",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 3000u16,
+            target_host: "10.24.30.5",
+            target_port: 3000u16,
+            auto_start: true,
+            created_at: REP_T_DEC_08,
+            updated_at: REP_T_DEC_08,
+        },
+        bloodterm.model.PortForward {
+            id: "f-postgres",
+            host_id: "h-bastion-eu",
+            name: "Postgres primary",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 5433u16,
+            target_host: "10.24.9.20",
+            target_port: 5432u16,
+            auto_start: false,
+            created_at: REP_T_DEC_02,
+            updated_at: REP_T_DEC_02,
+        },
+        bloodterm.model.PortForward {
+            id: "f-staging",
+            host_id: "h-staging-api",
+            name: "Staging API",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 8080u16,
+            target_host: "localhost",
+            target_port: 8080u16,
+            auto_start: true,
+            created_at: REP_T_DEC_14,
+            updated_at: REP_T_DEC_14,
+        },
+        bloodterm.model.PortForward {
+            id: "f-registry",
+            host_id: "h-ci-runner-03",
+            name: "Registry callback",
+            kind: .Remote,
+            bind_host: "127.0.0.1",
+            bind_port: 9000u16,
+            target_host: "localhost",
+            target_port: 5000u16,
+            auto_start: false,
+            created_at: REP_T_DEC_14,
+            updated_at: REP_T_DEC_14,
+        },
+        bloodterm.model.PortForward {
+            id: "f-socks",
+            host_id: "h-bastion-eu",
+            name: "SOCKS proxy",
+            kind: .Dynamic,
+            bind_host: "127.0.0.1",
+            bind_port: 1080u16,
+            target_host: "",
+            target_port: 0u16,
+            auto_start: false,
+            created_at: REP_T_DEC_20,
+            updated_at: REP_T_DEC_20,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Demo SFTP trees — model.cpp:267-333
+// ---------------------------------------------------------------------------
+fn rep_dir_entry(name: str, modified: str) -> RepFileEntry {
+    RepFileEntry { name: name.clone(), kind: REP_FILE_DIR, size: 0u64, modified: modified.clone() }
+}
+
+fn rep_file_entry(name: str, kind: u8, size: u64, modified: str) -> RepFileEntry {
+    RepFileEntry { name: name.clone(), kind, size, modified: modified.clone() }
+}
+
+fn rep_set_dir(mut m: std.Map<str, Vec<RepFileEntry>>, key: str, move entries: Vec<RepFileEntry>) {
+    m.insert(key.clone(), move entries)
+}
+
+fn rep_local_dirs() -> std.Map<str, Vec<RepFileEntry>> {
+    let m = std.Map.new<str, Vec<RepFileEntry>>()
+    rep_set_dir(mut m, "/", [rep_dir_entry("Users", "12 Nov 2026")])
+    rep_set_dir(mut m, "/Users", [rep_dir_entry("you", "12 Nov 2026")])
+    rep_set_dir(mut m, "/Users/you", [
+        rep_dir_entry("Desktop", "24 Dec 2026"),
+        rep_dir_entry("Documents", "24 Dec 2026"),
+        rep_dir_entry("Downloads", "25 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/Users/you/Desktop", [])
+    rep_set_dir(mut m, "/Users/you/Documents", [
+        rep_file_entry("runbook-ssh-keys.md", REP_FILE_MARKDOWN, 9420u64, "21 Dec 2026"),
+        rep_file_entry("cppterm-export-2026-12-25.bloodterm", REP_FILE_ARCHIVE, 42800u64, "25 Dec 2026"),
+        rep_file_entry("team-onboarding.md", REP_FILE_MARKDOWN, 14208u64, "14 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/Users/you/Downloads", [
+        rep_file_entry("prod-backup-2026-12-20.tar.gz", REP_FILE_ARCHIVE, 48200000u64, "20 Dec 2026"),
+        rep_file_entry("hosts-inventory.csv", REP_FILE_MARKDOWN, 2412u64, "22 Dec 2026"),
+        rep_file_entry("incident-2026-12-18.log", REP_FILE_MARKDOWN, 319488u64, "18 Dec 2026"),
+        rep_file_entry("logo-mark.svg", REP_FILE_IMAGE, 1840u64, "09 Dec 2026"),
+        rep_file_entry("cppterm-release-notes.md", REP_FILE_MARKDOWN, 6246u64, "24 Dec 2026"),
+    ])
+    m
+}
+
+fn rep_remote_dirs() -> std.Map<str, Vec<RepFileEntry>> {
+    let m = std.Map.new<str, Vec<RepFileEntry>>()
+    rep_set_dir(mut m, "/", [rep_dir_entry("home", "18 Nov 2026")])
+    rep_set_dir(mut m, "/home", [rep_dir_entry("deploy", "18 Nov 2026")])
+    rep_set_dir(mut m, "/home/deploy", [
+        rep_dir_entry("logs", "25 Dec 2026"),
+        rep_dir_entry("releases", "23 Dec 2026"),
+        rep_dir_entry("scripts", "20 Dec 2026"),
+        rep_dir_entry("tmp", "25 Dec 2026"),
+        rep_file_entry("backup-2026-12-24.tar.gz", REP_FILE_ARCHIVE, 212336640u64, "24 Dec 2026"),
+        rep_file_entry("deploy.sh", REP_FILE_SCRIPT, 4182u64, "20 Dec 2026"),
+        rep_file_entry("docker-compose.yml", REP_FILE_CONFIG, 2874u64, "23 Dec 2026"),
+        rep_file_entry("nginx.conf", REP_FILE_CONFIG, 5912u64, "18 Dec 2026"),
+        rep_file_entry("notes.md", REP_FILE_MARKDOWN, 3108u64, "23 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/home/deploy/releases", [
+        rep_dir_entry("v0.2.0", "23 Dec 2026"),
+        rep_dir_entry("v0.1.9", "02 Dec 2026"),
+        rep_file_entry("CHANGELOG.md", REP_FILE_MARKDOWN, 12640u64, "23 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/home/deploy/releases/v0.2.0", [
+        rep_file_entry("SHA256SUMS", REP_FILE_MARKDOWN, 1104u64, "23 Dec 2026"),
+        rep_file_entry("cppterm-api", REP_FILE_BINARY, 38240256u64, "23 Dec 2026"),
+        rep_file_entry("web-dist.tar.gz", REP_FILE_ARCHIVE, 8912000u64, "23 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/home/deploy/scripts", [
+        rep_file_entry("deploy.sh", REP_FILE_SCRIPT, 5632u64, "20 Dec 2026"),
+        rep_file_entry("healthcheck.sh", REP_FILE_SCRIPT, 1946u64, "14 Dec 2026"),
+        rep_file_entry("rotate-logs.sh", REP_FILE_SCRIPT, 2208u64, "08 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/home/deploy/logs", [
+        rep_file_entry("access.log", REP_FILE_MARKDOWN, 19084288u64, "25 Dec 2026"),
+        rep_file_entry("deploy.log", REP_FILE_MARKDOWN, 45875u64, "23 Dec 2026"),
+        rep_file_entry("error.log", REP_FILE_MARKDOWN, 2203648u64, "25 Dec 2026"),
+    ])
+    rep_set_dir(mut m, "/home/deploy/tmp", [])
+    m
+}
+
+/// `SftpState::demo()` (app.cpp:23-44).
+fn rep_sftp_demo_state() -> RepSftpState {
+    let local_path: Vec<str> = ["Users", "you", "Downloads"]
+    let remote_path: Vec<str> = ["home", "deploy"]
+    let transfers: Vec<RepTransfer> = [
+        RepTransfer {
+            id: 1u64,
+            name: "cppterm-release-notes.md",
+            dir: REP_XFER_UPLOAD,
+            dest_side: REP_SIDE_REMOTE,
+            dest_path: "/home/deploy",
+            dest_label: "/home/deploy",
+            entry: rep_file_entry("cppterm-release-notes.md", REP_FILE_MARKDOWN, 6246u64, "25 Dec 2026"),
+            total: 6246u64,
+            done: 6246.0,
+            speed: 2082.0,
+            status: REP_XFER_DONE,
+            error: "",
+        },
+        RepTransfer {
+            id: 2u64,
+            name: "backup-2026-12-24.tar.gz",
+            dir: REP_XFER_DOWNLOAD,
+            dest_side: REP_SIDE_LOCAL,
+            dest_path: "/Users/you/Downloads",
+            dest_label: "Downloads",
+            entry: rep_file_entry("backup-2026-12-24.tar.gz", REP_FILE_ARCHIVE, 212336640u64, "25 Dec 2026"),
+            total: 212336640u64,
+            done: 131648716.8,
+            speed: 6200000.0,
+            status: REP_XFER_ACTIVE,
+            error: "",
+        },
+    ]
+    RepSftpState {
+        local_path,
+        remote_path,
+        local_dirs: rep_local_dirs(),
+        remote_dirs: rep_remote_dirs(),
+        local_sel: "prod-backup-2026-12-20.tar.gz",
+        remote_sel: "deploy.sh",
+        active_side: REP_SIDE_REMOTE,
+        transfers,
+        next_transfer_id: 3u64,
+        connected: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup helpers
+// ---------------------------------------------------------------------------
+fn rep_host_index(s: RepState, id: str) -> i64 {
+    let i = 0u64
+    while i < s.hosts.len() {
+        if s.hosts[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_host_index_by_label(s: RepState, label: str) -> i64 {
+    let i = 0u64
+    while i < s.hosts.len() {
+        if s.hosts[i].label == label {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_tab_index(s: RepState, id: i64) -> i64 {
+    let i = 0u64
+    while i < s.tabs.len() {
+        if s.tabs[i].id == id.to_u64() {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_known_for_index(s: RepState, hostname: str, port: u16) -> i64 {
+    let hn = rep_ascii_lower(hostname)
+    let i = 0u64
+    while i < s.known.len() {
+        if s.known[i].port == port && rep_ascii_lower(s.known[i].hostname) == hn {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_is_mismatch_host(s: RepState, label: str) -> bool {
+    for m in s.mismatch_hosts {
+        if m == label {
+            return true
+        }
+    }
+    false
+}
+
+/// `DemoData::presentedKey` (model.cpp:101-110): mismatch override, then known host, then synth.
+fn rep_presented_key(s: RepState, label: str, hostname: str, port: u16) -> RepPresentedKey {
+    if rep_is_mismatch_host(s, label) {
+        return RepPresentedKey {
+            key_type: "ssh-ed25519",
+            fingerprint: REP_FP_CI_RUNNER_CHANGED.clone(),
+            public_key: rep_synth_public_key("ssh-ed25519", REP_FP_CI_RUNNER_CHANGED, hostname),
+        }
+    }
+    let ki = rep_known_for_index(s, hostname, port)
+    if ki >= 0i64 {
+        let ix = ki.to_u64()
+        return RepPresentedKey {
+            key_type: s.known[ix].key_type.clone(),
+            fingerprint: s.known[ix].fingerprint_sha256.clone(),
+            public_key: s.known[ix].public_key.clone(),
+        }
+    }
+    let seed = "${hostname}:${port}"
+    let fp = rep_synth_fingerprint(seed)
+    RepPresentedKey {
+        key_type: "ssh-ed25519",
+        fingerprint: fp.clone(),
+        public_key: rep_synth_public_key("ssh-ed25519", fp, seed),
+    }
+}

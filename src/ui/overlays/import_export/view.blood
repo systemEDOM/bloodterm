@@ -1,0 +1,198 @@
+/// Replica Import / export wizard (CppTerm `src/ui/ie.cpp`, overlays-b §2): 900x664 centred dialog
+/// (`min(900, w-32) x min(664, h-32)`) with scrim, header, Export vault / Import file segmented
+/// tabs, a scrolling body (Export form, Export ready, Import pick, Import preview, Import done)
+/// and a fixed 61 px footer for the form/pick/preview stages. Emits `overlay:scrim` (close),
+/// `ie:dialog` (swallow), `overlay:close`, `ie:tab:0|1`, `ie:mode-encrypted|plain`,
+/// `ie:export-ack`, `ie:export-submit`, `ie:export-another`, `ie:file-encrypted|plain`,
+/// `ie:import-preview`, `ie:import-back`, `ie:conflict-keep`, `ie:import-confirm` and the field
+/// edits `ie:export-pw`, `ie:export-pw2`, `ie:export-name`, `ie:import-pw`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Overlay layer (`paintImportExport`, ie.cpp:1186-1285)
+// ---------------------------------------------------------------------------
+
+/// Import / export overlay layer. Call inside the root stack while `s.overlay` is
+/// `.ImportExport`; draws the scrim plus the centred 900x664 dialog and emits the wizard ids.
+pub fn rep_import_export_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(REP_IEV_DW, vw - 32.0)
+    let dh = std.num.min<f32>(REP_IEV_DH, vh - 32.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    let _ = dx
+    let import_tab = s.ie.tab == 1u8
+    let has_footer = if import_tab {
+        !s.ie.import_has_done
+    } else {
+        !s.ie.export_done
+    }
+    let footer_h = if has_footer {
+        REP_IEV_FOOTER_H
+    } else {
+        0.0
+    }
+    let viewport_h = std.num.max<f32>(0.0, dh - REP_IEV_BODY_TOP - footer_h)
+    // 0 ExportForm, 1 ExportDone, 2 ImportPick, 3 ImportPreview, 4 ImportDone.
+    let body_kind = 0u8
+    let pad_top: f32 = 18.0
+    let pad_bottom: f32 = 18.0
+    let body_gap: f32 = 14.0
+    let scroll_id = "ie:import-pick-scroll"
+    if !import_tab {
+        if s.ie.export_done {
+            body_kind = 1u8
+            scroll_id = "ie:export-done-scroll"
+        } else {
+            body_kind = 0u8
+            pad_top = 14.0
+            pad_bottom = 14.0
+            body_gap = 11.0
+            scroll_id = "ie:export-scroll"
+        }
+    } else if s.ie.import_has_done {
+        body_kind = 4u8
+        scroll_id = "ie:import-done-scroll"
+    } else if s.ie.import_stage == 1u8 {
+        body_kind = 3u8
+        scroll_id = "ie:import-preview-scroll"
+    } else {
+        body_kind = 2u8
+        scroll_id = "ie:import-pick-scroll"
+    }
+    let tab_note = if import_tab {
+        "Preview every change before anything is written."
+    } else {
+        "A portable .bloodterm file of this vault's data."
+    }
+    let cw = dw - 48.0
+    let tabs_note_w = std.num.max<f32>(0.0, dw - 48.0 - 252.0 - 10.0)
+    let dlg_st = v.style(rep_dialog_box_style(t, false))
+    let sid = scroll_id.clone()
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-ie-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "ie-scrim", t, .Some(.Cmd("overlay:scrim")))
+        v.col("ie-pos", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: dy,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.col("ie-dlg", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                gap: 0.0,
+                align: .Start,
+                style: dlg_st,
+            }) { mut v =>
+                // Header via dialogHeader (title H1 + wrapped subtitle + X + divider).
+                let _ = rep_dialog_header(
+                    mut v,
+                    "ie-hdr",
+                    "Import & export",
+                    "Move your vault between devices with a portable .bloodterm file. Nothing is uploaded anywhere.",
+                    dw,
+                    t,
+                    .Some(.Cmd("overlay:close")),
+                )
+                // Tabs band: segmented 252 px at x+24, note at +10, divider at tabsY + 50.
+                // The header helper returns 80 (divider included); CppTerm draws the tabs at
+                // headerBottom + 10 = 89, i.e. 9 px below the helper's bottom edge.
+                rep_gap_h(mut v, "tg0", 9.0)
+                v.row("ie-tabs", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(30.0),
+                    gap: 0.0,
+                    align: .Center,
+                    justify: .Start,
+                    pad: ui.Insets {
+                        left: 24.0,
+                        top: 0.0,
+                        right: 24.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    let sel_tab: u64 = if import_tab {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                    let tab_opts: Vec<str> = ["Export vault", "Import file"]
+                    rep_segmented(mut v, "ie:tab", 252.0, tab_opts, sel_tab, t)
+                    rep_gap_w(mut v, "g0", 10.0)
+                    rep_label_w(mut v, "note", tab_note, theme.small(), t.muted, .Left, tabs_note_w)
+                }
+                rep_gap_h(mut v, "tg1", 10.0)
+                v.rect("ie-tabs-rule", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                })
+                // Scrolling body: viewport from bodyTop to footerTop (or dialog bottom).
+                v.scroll(sid.clone(), ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(viewport_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    v.col("ie-body", ui.Box {
+                        w: .Fixed(dw),
+                        h: .Hug,
+                        gap: body_gap,
+                        align: .Start,
+                        pad: ui.Insets {
+                            left: 24.0,
+                            top: pad_top,
+                            right: 24.0,
+                            bottom: pad_bottom,
+                        },
+                    }) { mut v =>
+                        if body_kind == 0u8 {
+                            rep_iev_export_form(s, t, cw, mut v)
+                        } else if body_kind == 1u8 {
+                            rep_iev_export_done(s, t, cw, mut v)
+                        } else if body_kind == 2u8 {
+                            rep_iev_import_pick(s, t, cw, mut v)
+                        } else if body_kind == 3u8 {
+                            rep_iev_import_preview(s, t, cw, mut v)
+                        } else {
+                            rep_iev_import_done(s, t, cw, mut v)
+                        }
+                    }
+                }
+                // Fixed footer (form / pick / preview stages only).
+                if has_footer {
+                    if !import_tab {
+                        rep_iev_export_footer(s, t, dw, mut v)
+                    } else if s.ie.import_stage == 1u8 {
+                        rep_iev_import_preview_footer(s, t, dw, mut v)
+                    } else {
+                        rep_iev_import_pick_footer(t, dw, mut v)
+                    }
+                }
+            }
+            v.on_click(.Cmd("ie:dialog"))
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    if body_kind == 0u8 {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("ie:export-submit"))
+    } else if body_kind == 2u8 {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("ie:import-preview"))
+    } else if body_kind == 3u8 {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("ie:import-confirm"))
+    }
+}

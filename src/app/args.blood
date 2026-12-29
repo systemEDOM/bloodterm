@@ -1,0 +1,129 @@
+/// Replica CLI args + window spec: pre-window argument parsing (`--scene`, `--snap`, `--size`,
+/// `--list-scenes`, ...), scene setup and the Runner window spec (`rep_shell`).
+namespace bloodterm
+
+fn rep_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn rep_apply_size(mut s: RepState, text: str) {
+    let parts = text.split("x")
+    if parts.len() != 2u64 {
+        return
+    }
+    let w = std.num.parse_f64(parts[0u64]) ?? 0.0
+    let h = std.num.parse_f64(parts[1u64]) ?? 0.0
+    if w > 0.0 && h > 0.0 {
+        s.width = w.to_f32()
+        s.height = h.to_f32()
+    }
+}
+
+/// Parses an argument list into `s`: `--scene NAME`, `--snap PATH` / `--headless-render PATH` (`snap = true`, engine still capture; `--frames` value skipped), `--size WxH`,
+/// `--scale N` (accepted; headless scale stays 2x), `--demo`, `--replica-live` / `--live`,
+/// `--list-scenes`, `--replica`. Returns `true` when `--list-scenes` was requested
+/// (the caller prints the names and quits).
+///
+/// Mode selection: the app boots LIVE by default (including with no arguments, `--snap` /
+/// `--headless-render` without a scene, or explicit `--replica-live` / `--live`). `--scene NAME`,
+/// `--demo` or `--replica` select the demo backend (`s.demo = true`); a scene always wins.
+/// `--replica` keeps the demo workspace default for scene-less demos/captures.
+fn rep_parse_arg_list(mut s: RepState, args: Vec<str>) -> bool {
+    let demo_flag = false
+    let replica_flag = false
+    let list_scenes = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--scene" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                s.scene = args[i].clone()
+            }
+        } else if a == "--snap" || a == "--headless-render" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+            }
+            s.snap = true
+        } else if a == "--frames" || a == "--scale" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+            }
+        } else if a == "--size" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                rep_apply_size(mut s, args[i].clone())
+            }
+        } else if a == "--demo" {
+            demo_flag = true
+        } else if a == "--replica" {
+            replica_flag = true
+        } else if a == "--replica-live" || a == "--live" {
+            // Live is the default; flags kept for compatibility.
+        } else if a == "--list-scenes" {
+            list_scenes = true
+        }
+        i += 1u64
+    }
+    let demo_requested = !s.scene.is_empty() || demo_flag || replica_flag
+    s.demo = demo_requested
+    list_scenes
+}
+
+/// Parses `std.os.args()` (`args()[0]` is the first user arg in Blood). `--list-scenes` prints the
+/// 33 scene names (reference order) and sets `quit`.
+fn rep_parse_args(mut s: RepState) needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let list_scenes = rep_parse_arg_list(mut s, args)
+    if list_scenes {
+        let names = rep_scene_names()
+        let b = std.text.Builder.new()
+        for n in names {
+            b.push_str(n.clone())
+            b.push_byte(10u8)
+        }
+        let _ = rep_write_stdout(b.finish())
+        s.quit = true
+    }
+}
+
+/// Boots the selected backend before the window opens: demo (`--scene NAME` runs initDemo +
+/// applyScene(NAME); `--demo` / `--replica` / `--snap` keep initDemo workspace defaults) or live
+/// (`--replica-live` / `--live` → `rep_live_boot`).
+fn rep_setup_scene(mut s: RepState) needs { std.sys.Env, std.sys.Fs } {
+    if !s.demo {
+        rep_live_boot(mut s)
+        return
+    }
+    // Demo state never carries a vault session.
+    s.data_dir = ""
+    s.vault_id = ""
+    s.dek = [0u8; 32]
+    s.keychain_available = false
+    if !s.scene.is_empty() {
+        let name = s.scene.clone()
+        apply_scene(mut s, name)
+    } else {
+        rep_init_demo(mut s)
+    }
+}
+
+fn rep_shell(s: RepState, mut sh: ui.app.Shell<ui.app.Main, RepMsg>) {
+    sh.window_with(ui.app.MAIN, "BloodTerm", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size.new(s.width, s.height),
+            min: .Some(ui.Size.new(960.0, 600.0)),
+        },
+        // Dark-only: Blood Charcoal is the single appearance.
+        theme: .Dark,
+        // Engine-native motion; Reduce motion (session setting) and every snapshot run snap
+        // all tracks, springs and enter/exit fades (settled end-state on frame 1).
+        motion: if s.settings.reduce_motion || s.snap {
+            ui.MotionPref.Instant
+        } else {
+            ui.MotionPref.Full
+        },
+        capacity: 128u64,
+    })
+    sh.on_change { w => .WinSize(w.w, w.h) }
+}

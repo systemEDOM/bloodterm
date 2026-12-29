@@ -1,0 +1,222 @@
+/// Replica SFTP / Files lane — entry views (split from `sftp.blood`): `rep_files_dock_width`,
+/// the full-window SFTP view (`paintSftp`, `sftp.cpp:979-999`) and the docked Files panel
+/// (`paintFilesDock`, `sftp.cpp:1005-1042`).
+namespace bloodterm
+
+/// Horizontal dock width: `round(clamp(windowW * 0.42, 480, 600))` (538 at 1280).
+pub fn rep_files_dock_width(win_w: f32) -> f32 {
+    let raw = win_w * 0.42
+    let clamped = if raw < 480.0 {
+        480.0
+    } else if raw > 600.0 {
+        600.0
+    } else {
+        raw
+    }
+    (clamped + 0.5).to_i64().to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// Full-window SFTP view (`paintSftp`, `sftp.cpp:979-999`)
+// ---------------------------------------------------------------------------
+
+pub fn rep_sftp_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let side_w = if s.sidebar_collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let ox = side_w
+    let oy = theme.TAB_STRIP_H
+    let sw = v.width() - side_w
+    let sh = v.height() - theme.STATUS_H - theme.TAB_STRIP_H
+    if sw <= 0.0 || sh <= 0.0 {
+        return
+    }
+    let inline_h = rep_sf_inline_h(s, false)
+    let err_h = rep_sf_error_h(s)
+    let top_after = 54.0 + 44.0 + inline_h + err_h
+    let queue_h = std.num.min<f32>(168.0, std.num.max<f32>(0.0, sh - top_after))
+    let panes_top = oy + top_after
+    let panes_h = std.num.max<f32>(0.0, (oy + sh - queue_h) - panes_top)
+    let left_w = ((sw - 1.0) * 0.5).to_i64().to_f32()
+    let right_w = std.num.max<f32>(0.0, sw - left_w - 1.0)
+    let local_rect = RepSfRect {
+        x: ox,
+        y: panes_top,
+        w: left_w,
+        h: panes_h,
+    }
+    let remote_rect = RepSfRect {
+        x: ox + left_w + 1.0,
+        y: panes_top,
+        w: right_w,
+        h: panes_h,
+    }
+    v.stack("sftp-full", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        v.col("sftp-flow", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            rep_sftp_header(s, t, sw, mut v)
+            rep_sftp_toolbar(s, t, sw, false, mut v)
+            rep_sftp_error_bar(s, t, sw, false, mut v)
+            if rep_sf_inline_open(s) {
+                rep_sftp_inline_bar(s, t, sw, false, mut v)
+                if s.sftp.folder_open {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("submit:sftp:folder-input"))
+                } else {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("submit:sftp:rename-input"))
+                }
+                // Esc closes the inline new-folder / rename bar without applying it.
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("sftp:inline-cancel"))
+            }
+            v.row("sftp-panes", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                v.col("wrap-local", ui.Box {
+                    w: .Fixed(left_w),
+                    h: .Fill,
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_sftp_pane(s, REP_SIDE_LOCAL, left_w, panes_h, false, local_rect, remote_rect, t, mut v)
+                }
+                if sw > left_w + 1.0 {
+                    v.rect("pane-div", ui.Box {
+                        w: .Fixed(1.0),
+                        h: .Fill,
+                        style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.bg)) }),
+                    })
+                }
+                v.col("wrap-remote", ui.Box {
+                    w: .Fixed(right_w),
+                    h: .Fill,
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_sftp_pane(s, REP_SIDE_REMOTE, right_w, panes_h, false, local_rect, remote_rect, t, mut v)
+                }
+            }
+            if queue_h > 0.0 {
+                rep_sftp_queue(s, t, sw, queue_h, false, mut v)
+            }
+        }
+        rep_sftp_drop_overlay(s, t, ox, oy, sw, sh, local_rect, remote_rect, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Docked Files panel (`paintFilesDock`, `sftp.cpp:1005-1042`)
+// ---------------------------------------------------------------------------
+
+pub fn rep_files_dock_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let side_w = if s.sidebar_collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let win_w = v.width()
+    let win_h = v.height()
+    let main_w = win_w - side_w
+    let dock_w = rep_files_dock_width(win_w)
+    let term_w = main_w - dock_w - 1.0
+    let ox = side_w + term_w + 1.0
+    let oy = theme.TAB_STRIP_H
+    let sw = dock_w
+    let sh = win_h - theme.STATUS_H - theme.TAB_STRIP_H
+    if sw <= 0.0 || sh <= 0.0 {
+        return
+    }
+    let inline_h = rep_sf_inline_h(s, true)
+    let err_h = rep_sf_error_h(s)
+    let top_after = 48.0 + 71.0 + inline_h + err_h
+    let queue_h = if s.sftp.transfers.is_empty() {
+        0.0
+    } else {
+        std.num.min<f32>(136.0, std.num.max<f32>(0.0, sh - top_after))
+    }
+    let panes_top = oy + top_after
+    let panes_h = std.num.max<f32>(0.0, sh - top_after - queue_h)
+    let remote_h = std.num.max<f32>(0.0, ((panes_h - 1.0) * 0.5).to_i64().to_f32())
+    let local_h = std.num.max<f32>(0.0, panes_h - remote_h - 1.0)
+    let remote_rect = RepSfRect {
+        x: ox,
+        y: panes_top,
+        w: sw,
+        h: remote_h,
+    }
+    let local_rect = RepSfRect {
+        x: ox,
+        y: panes_top + remote_h + 1.0,
+        w: sw,
+        h: local_h,
+    }
+    v.stack("files-dock", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        v.col("dock-flow", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            rep_sftp_dock_header(s, t, sw, mut v)
+            rep_sftp_toolbar(s, t, sw, true, mut v)
+            rep_sftp_error_bar(s, t, sw, true, mut v)
+            if rep_sf_inline_open(s) {
+                rep_sftp_inline_bar(s, t, sw, true, mut v)
+                if s.sftp.folder_open {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("submit:sftp:folder-input"))
+                } else {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("submit:sftp:rename-input"))
+                }
+                // Esc closes the inline new-folder / rename bar without applying it.
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("sftp:inline-cancel"))
+            }
+            v.col("dock-panes", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                if remote_h > 0.0 {
+                    v.col("wrap-remote", ui.Box {
+                        w: .Fixed(sw),
+                        h: .Fixed(remote_h),
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_sftp_pane(s, REP_SIDE_REMOTE, sw, remote_h, true, local_rect, remote_rect, t, mut v)
+                    }
+                }
+                if panes_h > remote_h + 1.0 {
+                    v.rect("dock-div", ui.Box {
+                        w: .Fixed(sw),
+                        h: .Fixed(1.0),
+                        style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.bg)) }),
+                    })
+                }
+                if local_h > 0.0 {
+                    v.col("wrap-local", ui.Box {
+                        w: .Fixed(sw),
+                        h: .Fixed(local_h),
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_sftp_pane(s, REP_SIDE_LOCAL, sw, local_h, true, local_rect, remote_rect, t, mut v)
+                    }
+                }
+            }
+            if queue_h > 0.0 {
+                rep_sftp_queue(s, t, sw, queue_h, true, mut v)
+            }
+        }
+        rep_sftp_drop_overlay(s, t, ox, oy, sw, sh, local_rect, remote_rect, mut v)
+    }
+}

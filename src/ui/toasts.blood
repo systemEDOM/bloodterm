@@ -1,0 +1,46 @@
+/// Replica toast stack (`shell.cpp paintToasts`, lines 706-744): bottom-right, newest at the
+/// bottom, 8 px gaps, 16 px inset, 300 px max text width. Drawn above the shell (and overlays)
+/// by `root.blood`.
+namespace bloodterm
+
+fn rep_toast_kind(kind: u8) -> RepToastKind {
+    if kind == REP_TOAST_SUCCESS {
+        .Success
+    } else if kind == REP_TOAST_DANGER {
+        .Danger
+    } else {
+        .Info
+    }
+}
+
+/// Bottom-right toast column (oldest on top, newest at the bottom) covering the whole window;
+/// the column itself is not interactive so pointer input passes through to the shell below.
+pub fn rep_toasts_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    if s.toasts.is_empty() {
+        return
+    }
+    v.col("rep-toasts", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 8.0,
+        align: .End,
+        justify: .End,
+        pad: ui.Insets {
+            left: 0.0,
+            top: 0.0,
+            right: 16.0,
+            bottom: 16.0,
+        },
+    }) { mut v =>
+        for i in 0..s.toasts.len() {
+            let toast = s.toasts[i]
+            rep_toast(
+                mut v,
+                "toast-${toast.id}",
+                toast.text.clone(),
+                rep_toast_kind(toast.kind),
+                t,
+            )
+        }
+    }
+}

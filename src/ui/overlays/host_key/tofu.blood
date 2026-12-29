@@ -1,0 +1,140 @@
+/// Replica host-key dialogs - trust on first use (split from host_key.blood): 560 px
+/// dialog with fingerprint card, warning note and Cancel / Trust and connect actions.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Trust on first use (`hostkey.cpp:106-144`)
+// ---------------------------------------------------------------------------
+
+fn rep_hk_tofu(
+    fingerprint: str,
+    key_type: str,
+    sub: str,
+    head_h: f32,
+    vw: f32,
+    vh: f32,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let dlg_w = 560.0
+    let inner_w = dlg_w - REP_HK_PAD * 2.0
+    let title = "Unknown host key"
+    let body = "BloodTerm has not connected to this server before, so it can't confirm the key yet. Check the fingerprint before sending a password or opening a shell."
+    let card_label = "Fingerprint presented by the server"
+    let note_title = "Trust only what you can verify"
+    let note_body = "Compare this fingerprint with the server administrator or a known-good record. If it doesn't match, cancel and investigate."
+    let body_h = rep_wrap_h(mut v, body, theme.body(), inner_w)
+    let card = rep_hk_measure_fp_card(mut v, inner_w, fingerprint, true)
+    let note_h = rep_note_h(mut v, note_title, note_body, inner_w)
+    let btn_h = 32.0
+    let dlg_h = REP_HK_PAD + head_h + REP_HK_GAP + body_h + REP_HK_GAP + card.height + REP_HK_GAP + note_h
+        + REP_HK_GAP + btn_h + REP_HK_PAD
+    let dlg_x = (vw - dlg_w) * 0.5
+    let dlg_y = std.num.max<f32>(20.0, (vh - dlg_h) * 0.5)
+    v.col("rep-hk-anchor", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        pad: ui.Insets {
+            left: dlg_x,
+            top: dlg_y,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        rep_dialog_box(mut v, "hostkey:dialog", dlg_w, dlg_h, t, false) { mut v =>
+            v.on_click(.Cmd("hostkey:dialog"))
+            v.col("hk-body-col", ui.Box {
+                w: .Fixed(dlg_w),
+                h: .Fixed(dlg_h),
+                gap: 0.0,
+                pad: ui.Insets.all(REP_HK_PAD),
+            }) { mut v =>
+                rep_hk_header_row(
+                    mut v,
+                    t,
+                    inner_w,
+                    head_h,
+                    false,
+                    title,
+                    sub,
+                    "First connection",
+                    .Accent,
+                )
+                rep_gap_h(mut v, "g1", REP_HK_GAP)
+                let body_lines = rep_wrap_split(mut v, body, theme.body(), inner_w)
+                rep_text_lines(mut v, "body", body_lines, theme.body(), t.text_soft, .Left, inner_w)
+                rep_gap_h(mut v, "g2", REP_HK_GAP)
+                rep_hk_fp_card(
+                    mut v,
+                    t,
+                    card,
+                    card_label,
+                    t.muted,
+                    key_type.clone(),
+                    .Neutral,
+                    fingerprint.clone(),
+                    t.text,
+                    false,
+                    true,
+                )
+                rep_gap_h(mut v, "g3", REP_HK_GAP)
+                let _ = rep_note(
+                    mut v,
+                    "note",
+                    .Warning,
+                    .Warning,
+                    note_title,
+                    note_body,
+                    inner_w,
+                    t,
+                    t.panel,
+                )
+                rep_gap_h(mut v, "g4", REP_HK_GAP)
+                let cancel_label = "Cancel"
+                let trust_label = "Trust and connect"
+                let cancel_w = rep_btn_w(mut v, cancel_label, false, false)
+                let trust_w = rep_btn_w(mut v, trust_label, false, false)
+                v.row("hk-actions", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(btn_h),
+                    gap: 0.0,
+                    align: .Start,
+                }) { mut v =>
+                    v.space()
+                    rep_btn(
+                        mut v,
+                        "hostkey:cancel",
+                        cancel_label,
+                        .Secondary,
+                        t,
+                        false,
+                        true,
+                        .None,
+                        15.0,
+                        .Center,
+                        t.panel,
+                        cancel_w,
+                        .Some(.Cmd("hostkey:cancel")),
+                    )
+                    rep_gap_w(mut v, "g", 8.0)
+                    rep_btn(
+                        mut v,
+                        "hostkey:trust",
+                        trust_label,
+                        .Primary,
+                        t,
+                        false,
+                        true,
+                        .None,
+                        15.0,
+                        .Center,
+                        t.panel,
+                        trust_w,
+                        .Some(.Cmd("hostkey:trust")),
+                    )
+                }
+            }
+        }
+    }
+}

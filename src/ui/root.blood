@@ -1,0 +1,87 @@
+/// Replica root draw: renders auth or shell with the single Blood Charcoal palette, then the
+/// active overlay (if any) and the toast stack on top (reference paint order).
+namespace bloodterm
+
+fn draw_rep_main(_w: ui.app.Main, s: RepState, mut v: ui.View<RepMsg>) {
+    let t = theme.dark()
+    v.stack("rep-frame", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        if s.mode is .Onboarding || s.mode is .Locked {
+            rep_auth_view(s, t, mut v)
+        } else {
+            rep_shell_view(s, t, mut v)
+            if !(s.overlay is .None) {
+                // Modal overlay layer. `overlay: true` + `blocks_input: true` (the `Style` default)
+                // turns the full-window wrapper into a modal backdrop: base shell keys, typing and
+                // Tab traversal behind it are gated, and every `View.key` declared by the active
+                // overlay view (its scope is this wrapper) is an overlay binding that wins over
+                // base bindings (`ui` routing: `top_modal` / `best_ov`). The enter fade/rise lives
+                // here for the first overlay opened from the shell (the inner layer's own
+                // `m_layer_style` takes over when one overlay swaps directly for another).
+                // `m_layer_style` also sets `fade_exit`, so closing leaves a fading ghost on the
+                // overlay paint layer. Ghost rows are outside `decl`: the engine builds hits,
+                // focus, `blocks_input` backdrops and overlay hit records from live rows only, so
+                // the shell is clickable/typable again the moment the overlay closes while the
+                // ghost finishes fading. `MotionPref.Instant` (snapshots, Reduce motion) spawns
+                // no ghost.
+                v.stack("rep-ov-host", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 0.0,
+                    style: v.style(ui.Style { overlay: true, ..m_layer_style() }),
+                }) { mut v =>
+                    if s.overlay is .HostEditor {
+                        rep_host_editor_view(s, t, mut v)
+                    } else if s.overlay is .Keychain {
+                        rep_keychain_view(s, t, mut v)
+                    } else if s.overlay is .KnownHosts {
+                        rep_known_hosts_view(s, t, mut v)
+                    } else if s.overlay is .HostKey {
+                        rep_host_key_view(s, t, mut v)
+                    } else if s.overlay is .Settings {
+                        rep_settings_view(s, t, mut v)
+                    } else if s.overlay is .Snippets {
+                        rep_snippets_view(s, t, mut v)
+                    } else if s.overlay is .Forwarding {
+                        rep_forwarding_view(s, t, mut v)
+                    } else if s.overlay is .ImportExport {
+                        rep_import_export_view(s, t, mut v)
+                    } else if s.overlay is .Palette {
+                        rep_palette_view(s, t, mut v)
+                    } else if s.overlay is .SplitMenu {
+                        rep_split_menu_view(s, t, mut v)
+                    }
+                }
+            }
+            // Updater restart confirmation: live unlocked only, painted after any overlay and
+            // below the toast layer (C++ app.cpp:893-895). `overlay: true` makes the wrapper a
+            // modal backdrop so base shell keys/shortcuts behind it are gated. `m_layer_style`
+            // gives it the same enter/exit fade as the other overlays (dismissal ghosts out
+            // without blocking input).
+            if s.updater.restart_confirm && !s.demo && s.mode is .Unlocked {
+                v.stack("rep-upd-confirm-host", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 0.0,
+                    style: v.style(ui.Style { overlay: true, ..m_layer_style() }),
+                }) { mut v =>
+                    rep_update_confirm_view(s, t, mut v)
+                }
+            }
+        }
+        // Toasts paint on the overlay layer above both the shell and any overlay. The layer itself
+        // never blocks input (`blocks_input: false`), so clicks pass through to what is underneath.
+        v.stack("rep-toast-layer", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            style: v.style(ui.Style { overlay: true, blocks_input: false }),
+        }) { mut v =>
+            rep_toasts_view(s, t, mut v)
+        }
+    }
+}

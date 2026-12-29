@@ -1,0 +1,401 @@
+/// Release metadata JSON parsing and SHA256SUMS.txt parsing/lookup tests (offline, pure).
+namespace bloodterm.updater
+
+priv fn mt_asset_json_url(name: str, url: str, size_json: str) -> str {
+    "{\"name\":\"${name}\",\"browser_download_url\":\"${url}\",\"size\":${size_json}}"
+}
+
+priv fn mt_asset_json(name: str, size_json: str) -> str {
+    mt_asset_json_url(name.clone(), "${RELEASE_DOWNLOAD_PREFIX}v0.2.2/${name}", size_json)
+}
+
+priv fn mt_assets_full() -> str {
+    let p = mt_asset_json("bloodterm-0.2.2-windows-x64-updater-payload.bin", "3")
+    let c = mt_asset_json("SHA256SUMS.txt", "100")
+    let g = mt_asset_json("SHA256SUMS.txt.sig", "64")
+    "${p},${c},${g}"
+}
+
+priv fn mt_release_json_with(
+    tag: str,
+    html_url: str,
+    draft: bool,
+    prerelease: bool,
+    assets_json: str,
+    body_json: str,
+) -> str {
+    let dt = if draft {
+        "true"
+    } else {
+        "false"
+    }
+    let pt = if prerelease {
+        "true"
+    } else {
+        "false"
+    }
+    "{\"tag_name\":\"${tag}\",\"body\":${body_json},\"html_url\":\"${html_url}\",\"draft\":${dt},\"prerelease\":${pt},\"assets\":[${assets_json}]}"
+}
+
+priv fn mt_release_json(tag: str, draft: bool, prerelease: bool, assets_json: str, body_json: str) -> str {
+    let html = "https://github.com/systemEDOM/bloodterm/releases/tag/${tag}"
+    mt_release_json_with(tag.clone(), html, draft, prerelease, assets_json, body_json)
+}
+
+priv fn mt_no_body_json(tag: str, assets_json: str) -> str {
+    "{\"tag_name\":\"${tag}\",\"html_url\":\"https://github.com/systemEDOM/bloodterm/releases/tag/${tag}\",\"assets\":[${assets_json}]}"
+}
+
+/// Calls `check_release_metadata` with raw JSON text; `.None` on success, `.Some(kind)` on failure.
+priv fn mt_err_kind(current: str, body_json: str) -> Option<ErrorKind> {
+    let bytes = std.bytes.of_str(body_json.clone())
+    match (try check_release_metadata(current.clone(), bytes.view_of())) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.kind.clone())
+    }
+}
+
+priv fn mt_err_kind_raw(current: str, body_bytes: [u8]) -> Option<ErrorKind> {
+    match (try check_release_metadata(current.clone(), body_bytes)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.kind.clone())
+    }
+}
+
+test "updater meta: newer stable release becomes a candidate" {
+    let body = mt_release_json("v0.2.2", false, false, mt_assets_full(), "\"line1\\r\\nline2\\u0007\\tend\"")
+    let bytes = std.bytes.of_str(body)
+    let outcome = check_release_metadata("0.2.1", bytes.view_of())?
+    match outcome.candidate {
+        .Some(c) => {
+            assert c.version == "0.2.2"
+            assert c.tag == "v0.2.2"
+            assert c.notes == "line1\nline2\tend"
+            assert c.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+            assert c.asset_name == "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+            assert c.asset_url == "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/bloodterm-0.2.2-windows-x64-updater-payload.bin"
+            assert c.checksums_url == "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/SHA256SUMS.txt"
+            assert c.checksums_signature_url == "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/SHA256SUMS.txt.sig"
+            let size_ok = match c.size {
+                .Some(sz) => sz == 3u64
+                .None => false
+            }
+            assert size_ok
+        }
+        .None => assert false
+    }
+    // v-prefixed current version is accepted; 0.2.0 is older than the release.
+    let older_current = check_release_metadata("v0.2.0", bytes.view_of())?
+    assert older_current.candidate.is_some()
+}
+
+test "updater meta: draft, prerelease, same and older releases are not candidates" {
+    let full = mt_assets_full()
+    let body = "\"notes\"".clone()
+    let draft_json = mt_release_json("v0.2.2", true, false, full.clone(), body.clone())
+    let draft_bytes = std.bytes.of_str(draft_json)
+    let draft = check_release_metadata("0.2.1", draft_bytes.view_of())?
+    assert draft.candidate.is_none()
+
+    let pre_json = mt_release_json("v0.2.2", false, true, full.clone(), body.clone())
+    let pre_bytes = std.bytes.of_str(pre_json)
+    let pre = check_release_metadata("0.2.1", pre_bytes.view_of())?
+    assert pre.candidate.is_none()
+
+    let full_json = mt_release_json("v0.2.2", false, false, full.clone(), body.clone())
+    let full_bytes = std.bytes.of_str(full_json.clone())
+    let same = check_release_metadata("0.2.2", full_bytes.view_of())?
+    assert same.candidate.is_none()
+    let same_v = check_release_metadata("v0.2.2", full_bytes.view_of())?
+    assert same_v.candidate.is_none()
+
+    let newer_current = check_release_metadata("0.2.3", full_bytes.view_of())?
+    assert newer_current.candidate.is_none()
+    let much_newer = check_release_metadata("0.10.0", full_bytes.view_of())?
+    assert much_newer.candidate.is_none()
+
+    // Pre-release current version is older than the same core stable release.
+    let pre_current = check_release_metadata("0.2.2-rc.1", full_bytes.view_of())?
+    assert pre_current.candidate.is_some()
+
+    // Non-boolean draft value is ignored (C++ `toBool(false)`).
+    let weird_draft = "{\"tag_name\":\"v0.2.2\",\"draft\":\"yes\",\"html_url\":\"https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2\",\"assets\":[${full}]}"
+    let wd = check_release_metadata("0.2.1", std.bytes.of_str(weird_draft).view_of())?
+    assert wd.candidate.is_some()
+}
+
+test "updater meta: malformed release metadata fails with typed errors" {
+    let full = mt_assets_full()
+    let tag = "v0.2.2"
+    let good_html = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+    let body = "\"notes\"".clone()
+
+    // Not JSON / not an object.
+    assert mt_err_kind("0.2.1", "{not json") == Option.Some(ErrorKind.InvalidRelease)
+    assert mt_err_kind("0.2.1", "[1,2]") == Option.Some(ErrorKind.InvalidRelease)
+    assert mt_err_kind_raw("0.2.1", b"") == Option.Some(ErrorKind.InvalidRelease)
+    assert mt_err_kind_raw("0.2.1", b"{}") == Option.Some(ErrorKind.InvalidRelease)
+
+    // Bad current version.
+    assert mt_err_kind("garbage", mt_release_json(tag, false, false, full.clone(), body.clone())) == Option.Some(ErrorKind.InvalidRelease)
+
+    // Missing or non-string tag_name.
+    let no_tag = "{\"html_url\":\"${good_html}\",\"assets\":[${full}]}"
+    assert mt_err_kind("0.2.1", no_tag) == Option.Some(ErrorKind.InvalidRelease)
+    let num_tag = "{\"tag_name\":5,\"html_url\":\"${good_html}\",\"assets\":[${full}]}"
+    assert mt_err_kind("0.2.1", num_tag) == Option.Some(ErrorKind.InvalidRelease)
+
+    // Stable tag shape and version parse.
+    assert mt_err_kind("0.2.1", mt_release_json("0.2.2", false, false, full.clone(), body.clone())) == Option.Some(ErrorKind.InvalidRelease)
+    assert mt_err_kind("0.2.1", mt_release_json("v0.2.2-rc.1", false, false, full.clone(), body.clone())) == Option.Some(ErrorKind.InvalidRelease)
+    assert mt_err_kind("0.2.1", mt_release_json("v0.02.2", false, false, full.clone(), body.clone())) == Option.Some(ErrorKind.InvalidRelease)
+
+    // Missing or disallowed html_url.
+    assert mt_err_kind("0.2.1", "{\"tag_name\":\"${tag}\",\"assets\":[${full}]}") == Option.Some(ErrorKind.InvalidRelease)
+    let bad_host = mt_release_json_with(tag, "https://evil.example/systemEDOM/bloodterm/releases/tag/v0.2.2", false, false, full.clone(), body.clone())
+    assert mt_err_kind("0.2.1", bad_host) == Option.Some(ErrorKind.InvalidRelease)
+    let other_repo = mt_release_json_with(tag, "https://github.com/systemEDOM/cppterm/releases/tag/v0.2.2", false, false, full.clone(), body.clone())
+    assert mt_err_kind("0.2.1", other_repo) == Option.Some(ErrorKind.InvalidRelease)
+    let http_html = mt_release_json_with(tag, "http://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2", false, false, full.clone(), body.clone())
+    assert mt_err_kind("0.2.1", http_html) == Option.Some(ErrorKind.InvalidRelease)
+
+    // Missing required assets.
+    let p_name = "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+    let no_payload = "${mt_asset_json("SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, no_payload, body.clone())) == Option.Some(ErrorKind.AssetNotFound)
+    let no_checksums = "${mt_asset_json(p_name, "3")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, no_checksums, body.clone())) == Option.Some(ErrorKind.AssetNotFound)
+    let no_sig = "${mt_asset_json(p_name, "3")},${mt_asset_json("SHA256SUMS.txt", "100")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, no_sig, body.clone())) == Option.Some(ErrorKind.AssetNotFound)
+    assert mt_err_kind("0.2.1", mt_no_body_json(tag, "")) == Option.Some(ErrorKind.AssetNotFound)
+
+    // Disallowed or missing asset download URLs.
+    let bad_payload_url = "${mt_asset_json_url(p_name, "http://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/${p_name}", "3")},${mt_asset_json("SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, bad_payload_url, body.clone())) == Option.Some(ErrorKind.InvalidUrl)
+    let other_repo_url = "${mt_asset_json_url(p_name, "https://github.com/systemEDOM/cppterm/releases/download/v0.2.2/${p_name}", "3")},${mt_asset_json("SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, other_repo_url, body.clone())) == Option.Some(ErrorKind.InvalidUrl)
+    let no_payload_url = "{\"name\":\"${p_name}\",\"size\":3},${mt_asset_json("SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, no_payload_url, body.clone())) == Option.Some(ErrorKind.InvalidUrl)
+    let bad_sums_url = "${mt_asset_json(p_name, "3")},${mt_asset_json_url("SHA256SUMS.txt", "https://evil.example/SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, bad_sums_url, body.clone())) == Option.Some(ErrorKind.InvalidUrl)
+    let num_sig_url = "${mt_asset_json(p_name, "3")},${mt_asset_json("SHA256SUMS.txt", "100")},{\"name\":\"SHA256SUMS.txt.sig\",\"browser_download_url\":7,\"size\":64}"
+    assert mt_err_kind("0.2.1", mt_release_json(tag, false, false, num_sig_url, body.clone())) == Option.Some(ErrorKind.InvalidUrl)
+}
+
+test "updater meta: asset size, missing body and notes cap" {
+    let full = mt_assets_full()
+    let tag = "v0.2.2"
+    let body = "\"notes\"".clone()
+
+    // Missing body -> empty notes.
+    let no_body = mt_no_body_json(tag, full.clone())
+    let nb = check_release_metadata("0.2.1", std.bytes.of_str(no_body).view_of())?
+    match nb.candidate {
+        .Some(c) => assert c.notes == ""
+        .None => assert false
+    }
+    // Non-string body -> empty notes.
+    let num_body_json = mt_release_json(tag, false, false, full.clone(), "42")
+    let num_body = check_release_metadata("0.2.1", std.bytes.of_str(num_body_json).view_of())?
+    match num_body.candidate {
+        .Some(c) => assert c.notes == ""
+        .None => assert false
+    }
+
+    // Long body is capped at NOTES_MAX_BYTES (4096) bytes with keep_whitespace.
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = std.text.Builder.new()
+    b.push_str("{\"tag_name\":\"v0.2.2\",\"html_url\":\"https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2\",\"body\":\"")
+    for _ in 0..79u64 {
+        b.push_str(chunk.clone())
+    }
+    b.push_str("\",\"assets\":[")
+    b.push_str(full.clone())
+    b.push_str("]}")
+    let long_body = check_release_metadata("0.2.1", std.bytes.of_str(b.finish()).view_of())?
+    match long_body.candidate {
+        .Some(c) => {
+            assert c.notes.len() == NOTES_MAX_BYTES
+            assert c.notes == clean_text(c.notes.clone(), NOTES_MAX_BYTES, true)
+        }
+        .None => assert false
+    }
+
+    // Asset size parsing: absent/non-integer/negative sizes are ignored; 0 is kept.
+    let p_name = "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+    let rest = "${mt_asset_json("SHA256SUMS.txt", "100")},${mt_asset_json("SHA256SUMS.txt.sig", "64")}"
+    let size_none = check_release_metadata("0.2.1", std.bytes.of_str(mt_release_json(tag, false, false, "{\"name\":\"${p_name}\",\"browser_download_url\":\"${RELEASE_DOWNLOAD_PREFIX}v0.2.2/${p_name}\"},${rest.clone()}", body.clone())).view_of())?
+    match size_none.candidate {
+        .Some(c) => {
+            let is_none = match c.size {
+                .None => true
+                .Some(_) => false
+            }
+            assert is_none
+        }
+        .None => assert false
+    }
+    let size_zero = check_release_metadata("0.2.1", std.bytes.of_str(mt_release_json(tag, false, false, "${mt_asset_json(p_name, "0")},${rest.clone()}", body.clone())).view_of())?
+    match size_zero.candidate {
+        .Some(c) => {
+            let is_zero = match c.size {
+                .Some(sz) => sz == 0u64
+                .None => false
+            }
+            assert is_zero
+        }
+        .None => assert false
+    }
+    let size_string = check_release_metadata("0.2.1", std.bytes.of_str(mt_release_json(tag, false, false, "${mt_asset_json(p_name, "\"3\"")},${rest.clone()}", body.clone())).view_of())?
+    match size_string.candidate {
+        .Some(c) => {
+            let is_none = match c.size {
+                .None => true
+                .Some(_) => false
+            }
+            assert is_none
+        }
+        .None => assert false
+    }
+    let size_negative = check_release_metadata("0.2.1", std.bytes.of_str(mt_release_json(tag, false, false, "${mt_asset_json(p_name, "-1")},${rest.clone()}", body.clone())).view_of())?
+    match size_negative.candidate {
+        .Some(c) => {
+            let is_none = match c.size {
+                .None => true
+                .Some(_) => false
+            }
+            assert is_none
+        }
+        .None => assert false
+    }
+    let size_fraction = check_release_metadata("0.2.1", std.bytes.of_str(mt_release_json(tag, false, false, "${mt_asset_json(p_name, "1.5")},${rest.clone()}", body.clone())).view_of())?
+    match size_fraction.candidate {
+        .Some(c) => {
+            let is_none = match c.size {
+                .None => true
+                .Some(_) => false
+            }
+            assert is_none
+        }
+        .None => assert false
+    }
+}
+
+test "updater checksums: parse valid manifest lines and lookup" {
+    let line_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let line_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert line_a.len() == 64u64
+    assert line_b.len() == 64u64
+
+    // CRLF line, `*` binary marker line, LF trailing newline.
+    let text = "${line_a}  file.exe\r\n${line_b} *other.bin\n"
+    let entries = parse_checksums(text)?
+    assert entries.len() == 2u64
+    assert entries[0u64].filename == "file.exe"
+    assert entries[0u64].digest_hex == line_a
+    assert entries[1u64].filename == "other.bin"
+    assert entries[1u64].digest_hex == line_b
+    let found_a = match checksum_lookup(entries.view_of(), "file.exe") {
+        .Some(d) => d
+        .None => "".clone()
+    }
+    assert found_a == line_a
+    let found_b = match checksum_lookup(entries.view_of(), "other.bin") {
+        .Some(d) => d
+        .None => "".clone()
+    }
+    assert found_b == line_b
+    assert checksum_lookup(entries.view_of(), "missing.bin").is_none()
+    assert checksum_lookup(entries.view_of(), "file").is_none()
+    assert checksum_lookup(entries.view_of(), "file.exe ").is_none()
+    assert checksum_lookup(entries.view_of(), "").is_none()
+    let d_a = match checksum_lookup(entries.view_of(), "file.exe") {
+        .Some(d) => d
+        .None => "".clone()
+    }
+    assert d_a == line_a
+
+    // No trailing newline, blank lines and CRLF blank lines are handled.
+    let no_nl = parse_checksums("${line_b}  only.bin")?
+    assert no_nl.len() == 1u64
+    assert no_nl[0u64].filename == "only.bin"
+    let blanks = parse_checksums("\n${line_a}  x.bin\n\n\r\n${line_b}  y.bin\n")?
+    assert blanks.len() == 2u64
+    assert blanks[0u64].filename == "x.bin"
+    assert blanks[1u64].filename == "y.bin"
+    assert parse_checksums("")?.len() == 0u64
+    assert parse_checksums("\n\r\n")?.len() == 0u64
+
+    // Names with spaces and UTF-8 are allowed (no control chars).
+    let spaced = parse_checksums("${line_a}  BloodTerm 0.2.2 x64.exe\n")?
+    assert spaced.len() == 1u64
+    assert spaced[0u64].filename == "BloodTerm 0.2.2 x64.exe"
+    let utf8_name = parse_checksums("${line_a}  blöd.bin\n")?
+    assert utf8_name[0u64].filename == "blöd.bin"
+}
+
+test "updater checksums: malformed manifests fail InvalidChecksumFormat" {
+    let line_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let line_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let short = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bad_hex = "gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bad_cases = [
+        "${upper}  file.exe\n",
+        "${short}  file.exe\n",
+        "${bad_hex}  file.exe\n",
+        "${line_a} file.exe\n",
+        "${line_a} -file.exe\n",
+        "${line_a}  \n",
+        "${line_a}  file.exe\n${line_a}  file.exe\n",
+        "${line_a}  a\tb\n",
+        "${line_a}  file\r.exe\n",
+    ]
+    for text0 in bad_cases {
+        let rejected = try {
+            let _ = parse_checksums(text0.clone())?
+            false
+        } catch {
+            e => e.kind is .InvalidChecksumFormat
+        }
+        assert rejected
+    }
+    // Same filename twice (even with different digests) is rejected.
+    let dup = try {
+        let _ = parse_checksums("${line_a}  same.bin\n${line_b}  same.bin\n")?
+        false
+    } catch {
+        e => e.kind is .InvalidChecksumFormat
+    }
+    assert dup
+    // Line over 512 bytes is rejected.
+    let long_name = std.text.Builder.new()
+    for _ in 0..500u64 {
+        long_name.push_str("n")
+    }
+    let too_long = "${line_a}  ${long_name.finish()}\n"
+    let rejected_long = try {
+        let _ = parse_checksums(too_long)?
+        false
+    } catch {
+        e => e.kind is .InvalidChecksumFormat
+    }
+    assert rejected_long
+
+    // Raw bytes: non-UTF-8 fails before parsing; valid UTF-8 bytes parse.
+    let raw: Vec<u8> = []
+    raw.push(0xFFu8)
+    raw.push(0xFEu8)
+    let non_utf8 = try {
+        let _ = parse_checksums_bytes(raw.view_of())?
+        false
+    } catch {
+        e => e.kind is .InvalidChecksumFormat
+    }
+    assert non_utf8
+    let ok_bytes = std.bytes.of_str("${line_a}  file.exe\n")
+    let parsed = parse_checksums_bytes(ok_bytes.view_of())?
+    assert parsed.len() == 1u64
+    assert parsed[0u64].filename == "file.exe"
+    assert parsed[0u64].digest_hex == line_a
+}

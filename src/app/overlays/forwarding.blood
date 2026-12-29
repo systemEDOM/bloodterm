@@ -1,0 +1,499 @@
+/// Replica overlay command handlers: port forwarding (route/save/cmd; forwarding.cpp:41-157, 549-669).
+namespace bloodterm
+
+// ===========================================================================
+// 5. PORT FORWARDING (forwarding.cpp:41-157, 549-669)
+// ===========================================================================
+fn rep_fwd_kind_index(kind: str) -> i64 {
+    if kind == "remote" {
+        1i64
+    } else if kind == "dynamic" {
+        2i64
+    } else {
+        0i64
+    }
+}
+
+fn rep_fwd_kind_from_index(i: i64) -> str {
+    if i == 1i64 {
+        "remote"
+    } else if i == 2i64 {
+        "dynamic"
+    } else {
+        "local"
+    }
+}
+
+/// `forwardRoute` (app.cpp:411-416): `bind_host:bind_port  →  target:port` or `→  SOCKS5`.
+fn rep_forward_route(fw: bloodterm.model.PortForward) -> str {
+    let left = "${fw.bind_host}:${fw.bind_port}"
+    if fw.kind is .Dynamic {
+        "${left}  →  SOCKS5"
+    } else {
+        "${left}  →  ${fw.target_host}:${fw.target_port}"
+    }
+}
+
+/// True when `host` would be rejected by the vault's forward-host validator (empty, over 253
+/// bytes, or containing spaces, control characters, `/`, `\`, `@`).
+fn rep_fwd_host_invalid(host: str) -> bool {
+    let bad = try {
+        let _ = bloodterm.model.validate_forward_host(host)?
+        false
+    } catch {
+        _ => true
+    }
+    bad
+}
+
+/// Reports a vault failure from saving a forwarding rule. `InvalidInput`/`Conflict` messages that
+/// clearly name one form field land on that field's error line; everything else (and any field
+/// that cannot be identified) becomes a danger toast with the mapped message. The form stays
+/// open and `s.forwards` is never modified here.
+fn rep_fwd_vault_error(mut s: RepState, e: bloodterm.vault.VaultError) {
+    let info = rep_overlay_vault_error(e)
+    let msg = info.1
+    if info.0 {
+        if msg.starts_with("forward name") {
+            s.fwd.err_name = msg.clone()
+            return
+        }
+        if msg.starts_with("binding/target host") {
+            if rep_fwd_host_invalid(s.fwd.bind_host.trim()) {
+                s.fwd.err_bind_host = msg.clone()
+                return
+            }
+            if s.fwd.kind != "dynamic" && rep_fwd_host_invalid(s.fwd.target_host.trim()) {
+                s.fwd.err_target_host = msg.clone()
+                return
+            }
+        } else if msg.contains("target host") {
+            s.fwd.err_target_host = msg.clone()
+            return
+        } else if msg.contains("target port") {
+            s.fwd.err_target_port = msg.clone()
+            return
+        }
+    }
+    rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save the forward rule: ${msg}")
+}
+
+/// `fwdSave` (forwarding.cpp:88-157). Demo: validates, upserts `s.forwards` in memory, closes the
+/// form, toasts "Forward rule saved". Live (`!s.demo`): writes through `vault.save_forward`
+/// (create when `editing_id` is empty, update otherwise), reloads the forward list, resets the
+/// form and toasts the same copy; on failure the form stays open and `s.forwards` is untouched.
+/// Running listeners for an edited rule are reconciled by phase 2 (live listeners).
+fn rep_fwd_save(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    s.fwd.err_name = ""
+    s.fwd.err_bind_host = ""
+    s.fwd.err_bind_port = ""
+    s.fwd.err_target_host = ""
+    s.fwd.err_target_port = ""
+    s.fwd.err_host = ""
+    let dyn = s.fwd.kind == "dynamic"
+    let name_in = s.fwd.name.trim().clone()
+    let bind_host = s.fwd.bind_host.trim().clone()
+    let target_host = s.fwd.target_host.trim().clone()
+    let bind_port = rep_parse_port(s.fwd.bind_port.clone())
+    let target_port = rep_parse_port(s.fwd.target_port.clone())
+    if bind_host.is_empty() {
+        s.fwd.err_bind_host = "Enter a bind address."
+    }
+    if bind_port < 0i64 {
+        s.fwd.err_bind_port = "Use a port between 1 and 65535."
+    }
+    if !dyn {
+        if target_host.is_empty() {
+            s.fwd.err_target_host = "Enter the destination host."
+        }
+        if target_port < 0i64 {
+            s.fwd.err_target_port = "Use a port between 1 and 65535."
+        }
+    }
+    let host_id = s.fwd.host_id.clone()
+    if host_id.is_empty() || rep_host_index(s, host_id.clone()) < 0i64 {
+        s.fwd.err_host = "Choose the host that carries this tunnel."
+    }
+    let mut_name = name_in.clone()
+    if mut_name.len() > 200u64 {
+        s.fwd.err_name = "Keep the rule name under 200 characters."
+    } else if mut_name.is_empty() {
+        let bp = s.fwd.bind_port.trim().clone()
+        mut_name = "${bind_host}:${bp}"
+    }
+    if !s.fwd.err_name.is_empty()
+        || !s.fwd.err_bind_host.is_empty()
+        || !s.fwd.err_bind_port.is_empty()
+        || !s.fwd.err_target_host.is_empty()
+        || !s.fwd.err_target_port.is_empty()
+        || !s.fwd.err_host.is_empty() {
+        return
+    }
+    let kind_str = rep_fwd_kind_from_index(rep_fwd_kind_index(s.fwd.kind.clone()))
+    let kind = bloodterm.model.ForwardKind.from_str(kind_str.clone())
+    let th = if dyn {
+        "".clone()
+    } else {
+        target_host.clone()
+    }
+    let tp: u16 = if dyn {
+        0u16
+    } else {
+        target_port.to_u16()
+    }
+    let bport = bind_port.to_u16()
+    let auto_start = s.fwd.auto_start
+    let editing = s.fwd.editing_id.clone()
+    if !s.demo {
+        // Live: persist through the vault (`save_forward` normalizes and assigns the id), then
+        // reload the lists and close the form. A reconcile intent lets the forward pump restart
+        // a running listener whose bind/target/host changed (or stop it when no longer valid);
+        // it also clears the user-stop / auto-fail latches for the edited rule.
+        let vs = rep_vault_session(s)
+        let input = bloodterm.model.PortForwardInput {
+            host_id: host_id.clone(),
+            name: mut_name.clone(),
+            kind,
+            bind_host: bind_host.clone(),
+            bind_port: bport,
+            target_host: th.clone(),
+            target_port: tp,
+            auto_start,
+        }
+        let saved = match (try bloodterm.vault.save_forward(vs, editing.clone(), input)) {
+            .Ok(v) => v
+            .Err(e) => {
+                rep_fwd_vault_error(mut s, e)
+                return
+            }
+        }
+        let saved_id = saved.id.clone()
+        rep_live_reload(mut s)
+        s.fwd.form_open = false
+        s.fwd.editing_id = ""
+        s.fwd.confirm_delete = false
+        s.live_forward.intents.push(RepLiveFwdIntent {
+            kind: REP_LFWD_INTENT_RECONCILE,
+            rule_id: saved_id,
+        })
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward rule saved")
+        return
+    }
+    let stamp = rep_now_ms()
+    let existing = rep_fwd_index(s, editing.clone())
+    if existing >= 0i64 {
+        let ix = existing.to_u64()
+        s.forwards[ix].host_id = host_id.clone()
+        s.forwards[ix].name = mut_name.clone()
+        s.forwards[ix].kind = kind
+        s.forwards[ix].bind_host = bind_host.clone()
+        s.forwards[ix].bind_port = bport
+        s.forwards[ix].target_host = th.clone()
+        s.forwards[ix].target_port = tp
+        s.forwards[ix].auto_start = auto_start
+        s.forwards[ix].updated_at = stamp
+    } else {
+        let fid = rep_new_id()
+        s.forwards.push(bloodterm.model.PortForward {
+            id: fid,
+            host_id: host_id.clone(),
+            name: mut_name.clone(),
+            kind,
+            bind_host: bind_host.clone(),
+            bind_port: bport,
+            target_host: th.clone(),
+            target_port: tp,
+            auto_start,
+            created_at: stamp,
+            updated_at: stamp,
+        })
+    }
+    s.fwd.form_open = false
+    s.fwd.editing_id = ""
+    s.fwd.confirm_delete = false
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward rule saved")
+}
+
+fn rep_cmd_forwarding(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "fwd:dialog" {
+        return true
+    }
+    if id == "fwd:new" || id == "fwd:new-empty" {
+        s.fwd = RepForwardState {}
+        s.fwd.form_open = true
+        if !s.hosts.is_empty() {
+            s.fwd.host_id = s.hosts[0u64].id.clone()
+        }
+        return true
+    }
+    if id.starts_with("fwd:edit:") {
+        let fid = id[9u64..].clone()
+        let idx = rep_fwd_index(s, fid.clone())
+        if idx >= 0i64 {
+            let ix = idx.to_u64()
+            let fw_name = s.forwards[ix].name.clone()
+            let fw_kind = rep_fwd_kind_from_index(rep_fwd_kind_index(rep_fw_kind_string(s, ix)))
+            let fw_bind_host = s.forwards[ix].bind_host.clone()
+            let fw_bind_port = "${s.forwards[ix].bind_port}"
+            let fw_target_host = s.forwards[ix].target_host.clone()
+            let fw_target_port = if s.forwards[ix].target_port != 0u16 {
+                "${s.forwards[ix].target_port}"
+            } else {
+                ""
+            }
+            let fw_host_id = s.forwards[ix].host_id.clone()
+            let fw_auto = s.forwards[ix].auto_start
+            s.fwd = RepForwardState {}
+            s.fwd.form_open = true
+            s.fwd.editing_id = fid.clone()
+            s.fwd.name = fw_name
+            s.fwd.kind = fw_kind
+            s.fwd.bind_host = fw_bind_host
+            s.fwd.bind_port = fw_bind_port
+            s.fwd.target_host = fw_target_host
+            s.fwd.target_port = fw_target_port
+            s.fwd.host_id = fw_host_id
+            s.fwd.auto_start = fw_auto
+        }
+        return true
+    }
+    if id == "fwd:form-close" || id == "fwd:cancel" {
+        s.fwd.form_open = false
+        s.fwd.editing_id = ""
+        s.fwd.confirm_delete = false
+        s.fwd.err_name = ""
+        s.fwd.err_bind_host = ""
+        s.fwd.err_bind_port = ""
+        s.fwd.err_target_host = ""
+        s.fwd.err_target_port = ""
+        s.fwd.err_host = ""
+        return true
+    }
+    if id == "fwd:delete-ask" {
+        if !s.fwd.editing_id.is_empty() {
+            s.fwd.confirm_delete = true
+        }
+        return true
+    }
+    if id == "fwd:delete-cancel" {
+        s.fwd.confirm_delete = false
+        return true
+    }
+    if id == "fwd:delete-confirm" {
+        if !s.fwd.editing_id.is_empty() {
+            let idx = rep_fwd_index(s, s.fwd.editing_id.clone())
+            if idx >= 0i64 {
+                let ix = idx.to_u64()
+                let rid = s.forwards[ix].id.clone()
+                if !s.demo {
+                    // Live: delete the rule in the vault, reload the list, prune its running id
+                    // and reset the form ("Forward rule deleted"). A quiet STOP intent closes the
+                    // rule's listener/tunnels on the next pump tick (no extra toast). On failure
+                    // the rule, the form and `fwd_running` stay as they were; the confirm prompt
+                    // closes and a danger toast reports the mapped error.
+                    let vs = rep_vault_session(s)
+                    match (try bloodterm.vault.delete_forward(vs, rid.clone())) {
+                        .Ok(_) => {
+                            rep_live_reload(mut s)
+                            rep_list_remove(mut s.fwd_running, rid.clone())
+                            s.live_forward.intents.push(RepLiveFwdIntent {
+                                kind: REP_LFWD_INTENT_STOP,
+                                rule_id: rid.clone(),
+                                quiet: true,
+                            })
+                            s.fwd.form_open = false
+                            s.fwd.editing_id = ""
+                            s.fwd.confirm_delete = false
+                            s.fwd.err_name = ""
+                            s.fwd.err_bind_host = ""
+                            s.fwd.err_bind_port = ""
+                            s.fwd.err_target_host = ""
+                            s.fwd.err_target_port = ""
+                            s.fwd.err_host = ""
+                            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward rule deleted")
+                        }
+                        .Err(e) => {
+                            s.fwd.confirm_delete = false
+                            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't delete the forward rule: ${rep_vault_error_text(e)}")
+                        }
+                    }
+                    return true
+                }
+                let keep: Vec<bloodterm.model.PortForward> = []
+                let k = 0u64
+                while k < s.forwards.len() {
+                    if k != ix {
+                        keep.push(s.forwards[k].clone())
+                    }
+                    k += 1u64
+                }
+                s.forwards = keep
+                rep_list_remove(mut s.fwd_running, rid)
+                s.fwd.form_open = false
+                s.fwd.editing_id = ""
+                s.fwd.confirm_delete = false
+                s.fwd.err_name = ""
+                s.fwd.err_bind_host = ""
+                s.fwd.err_bind_port = ""
+                s.fwd.err_target_host = ""
+                s.fwd.err_target_port = ""
+                s.fwd.err_host = ""
+                rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward rule deleted")
+            }
+        }
+        return true
+    }
+    if id == "fwd:save" || id.starts_with("submit:fwd:") {
+        if s.fwd.form_open {
+            rep_fwd_save(mut s)
+        }
+        return true
+    }
+    if id.starts_with("fwd:kind:") {
+        let idx = rep_clamp_i64(rep_parse_int_or(id[9u64..].clone(), 0i64), 0i64, 2i64)
+        s.fwd.kind = rep_fwd_kind_from_index(idx)
+        s.fwd.err_target_host = ""
+        s.fwd.err_target_port = ""
+        return true
+    }
+    if id.starts_with("fwd:host:") {
+        let idx = rep_parse_int_or(id[9u64..].clone(), -1i64)
+        if idx >= 0i64 && idx.to_u64() < s.hosts.len() {
+            let hix = idx.to_u64()
+            s.fwd.host_id = s.hosts[hix].id.clone()
+            s.fwd.err_host = ""
+        }
+        return true
+    }
+    if id == "fwd:auto-form" {
+        // Form-only toggle; `fwd:save` persists it (demo and live alike).
+        s.fwd.auto_start = !s.fwd.auto_start
+        return true
+    }
+    if id.starts_with("fwd:auto:") {
+        let fid = id[9u64..].clone()
+        let idx = rep_fwd_index(s, fid)
+        if idx >= 0i64 {
+            let ix = idx.to_u64()
+            if !s.demo {
+                // Live: persist the toggled rule through the vault (all fields, flipped
+                // auto_start) and reload. On failure the row keeps its old flag (no memory
+                // change) and a danger toast reports the mapped error; no toast on success,
+                // matching the reference toggle.
+                let fw = s.forwards[ix].clone()
+                let input = bloodterm.model.PortForwardInput {
+                    host_id: fw.host_id.clone(),
+                    name: fw.name.clone(),
+                    kind: fw.kind,
+                    bind_host: fw.bind_host.clone(),
+                    bind_port: fw.bind_port,
+                    target_host: fw.target_host.clone(),
+                    target_port: fw.target_port,
+                    auto_start: !fw.auto_start,
+                }
+                let vs = rep_vault_session(s)
+                let fw_id = fw.id.clone()
+                match (try bloodterm.vault.save_forward(vs, fw_id.clone(), input)) {
+                    .Ok(_) => {
+                        rep_live_reload(mut s)
+                        // Auto toggle clears the user-stop / auto-fail latches: toggling on while
+                        // the host is connected lets the pump auto-start it on the next tick; a
+                        // running listener is left running either way.
+                        rep_list_remove(mut s.live_forward.auto_blocked, fw_id.clone())
+                        rep_list_remove(mut s.live_forward.auto_failed, fw_id)
+                    }
+                    .Err(e) => {
+                        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't update the forward rule: ${rep_vault_error_text(e)}")
+                    }
+                }
+                return true
+            }
+            s.forwards[ix].auto_start = !s.forwards[ix].auto_start
+        }
+        return true
+    }
+    if id.starts_with("fwd:start:") {
+        let fid = id[10u64..].clone()
+        let idx = rep_fwd_index(s, fid.clone())
+        if idx < 0i64 {
+            return true
+        }
+        if !s.demo {
+            // Live: `fwd:start:` is a toggle (the Start and Stop buttons both send it). Running
+            // rule -> queue a manual stop; otherwise validate cheaply here (non-local kind,
+            // host not connected) and queue a start intent; the pump owns listeners,
+            // `fwd_running` and the started/stopped toasts. No Net in the handler.
+            if rep_list_has(s.fwd_running, fid.clone()) {
+                s.live_forward.intents.push(RepLiveFwdIntent {
+                    kind: REP_LFWD_INTENT_STOP,
+                    rule_id: fid,
+                })
+                return true
+            }
+            let rule = s.forwards[idx.to_u64()].clone()
+            if !(rule.kind is .Local) {
+                rep_push_toast(mut s, REP_TOAST_INFO, "Only local (-L) forwarding is available in this build.")
+                return true
+            }
+            let hi = rep_host_index(s, rule.host_id.clone())
+            if hi < 0i64 || !rep_live_fwd_host_connected(s, rule.host_id.clone()) {
+                let label = if hi >= 0i64 {
+                    s.hosts[hi.to_u64()].label.clone()
+                } else {
+                    "the host".clone()
+                }
+                rep_push_toast(mut s, REP_TOAST_INFO, "Connect to ${label} first to start this forward.")
+                return true
+            }
+            s.live_forward.intents.push(RepLiveFwdIntent {
+                kind: REP_LFWD_INTENT_START,
+                rule_id: fid,
+            })
+            return true
+        }
+        // Demo: in-memory running toggle + toast (unchanged).
+        let route = rep_forward_route(s.forwards[idx.to_u64()].clone())
+        if rep_list_has(s.fwd_running, fid.clone()) {
+            rep_list_remove(mut s.fwd_running, fid)
+            rep_push_toast(mut s, REP_TOAST_INFO, "Forward stopped: ${route}")
+        } else {
+            s.fwd_running.push(fid)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward started: ${route}")
+        }
+        return true
+    }
+    if id.starts_with("fwd:stop:") {
+        let fid = id[9u64..].clone()
+        let idx = rep_fwd_index(s, fid.clone())
+        if idx < 0i64 {
+            return true
+        }
+        if !s.demo {
+            // Live: explicit stop intent when running; the pump closes the listener/tunnels,
+            // prunes `fwd_running` and toasts "Forward stopped: …". Stopped rules are a no-op.
+            if rep_list_has(s.fwd_running, fid.clone()) {
+                s.live_forward.intents.push(RepLiveFwdIntent {
+                    kind: REP_LFWD_INTENT_STOP,
+                    rule_id: fid,
+                })
+            }
+            return true
+        }
+        if rep_list_has(s.fwd_running, fid.clone()) {
+            let route = rep_forward_route(s.forwards[idx.to_u64()].clone())
+            rep_list_remove(mut s.fwd_running, fid)
+            rep_push_toast(mut s, REP_TOAST_INFO, "Forward stopped: ${route}")
+        }
+        return true
+    }
+    false
+}

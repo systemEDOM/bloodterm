@@ -1,0 +1,88 @@
+/// Export v1 envelope build (`liveDoExport` envelope assembly; file naming / dialogs stay in the
+/// UI): `rep_export_build` (plain or encrypted with fresh salt/nonce, Argon2id + XChaCha20-Poly1305
+/// over the `data` JSON with the exact AAD) and `rep_export_build_session`. Collects via
+/// `collect.blood`, serializes via `json.blood`, uses `rep_export_aad` / `ex_fixed24` from
+/// `data.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Build envelope (`liveDoExport` envelope assembly; file naming / dialogs stay in the UI)
+// ---------------------------------------------------------------------------
+/// Builds the export v1 envelope for the vault at `dir` (read from SQLite, secrets decrypted
+/// with `dek` / `vault_id`) and returns the compact JSON text.
+///
+/// - `plain == true`: `{"data":{...},"encrypted":false,"format":"rustyterm-export","version":1}`
+///   with plaintext secrets (`password`, `private_key_openssh`, `passphrase`); `password` ignored.
+/// - `plain == false`: fresh random 16-byte salt + 24-byte nonce, Argon2id (65536 KiB / 3 / 1),
+///   XChaCha20-Poly1305 over the `data` JSON with AAD `rep_export_aad(...)`:
+///   `{"cipher":{...},"ciphertext":"...","encrypted":true,"format":"rustyterm-export","kdf":{...},"nonce":"...","version":1}`.
+///
+/// Password policy (>= 10 characters, confirmation, `.rustyterm` file naming) is enforced by the
+/// UI export form (`liveDoExport`), not here.
+pub fn rep_export_build(
+    dir: str,
+    vault_id: str,
+    dek: [u8; 32],
+    plain: bool,
+    password: str,
+) -> str needs { std.sys.Random, std.sys.Fs } fails { VaultError } {
+    let data = rep_export_collect(dir, vault_id, dek)?
+    let data_json = rep_export_data_json(data)
+    if plain {
+        return "{\"data\":${data_json},\"encrypted\":false,\"format\":\"${EXPORT_FORMAT}\",\"version\":${EXPORT_VERSION}}"
+    }
+    let salt = match (try bloodterm.crypto.random_bytes(EXPORT_SALT_LEN)) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+    let nonce_vec = match (try bloodterm.crypto.random_bytes(EXPORT_NONCE_LEN)) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+    let nonce = ex_fixed24(nonce_vec)
+    let salt_b64 = bloodterm.crypto.b64_encode(salt.view_of())
+    let nonce_b64 = bloodterm.crypto.b64_encode(nonce)
+    let key = match (try bloodterm.crypto.derive_key(
+        password,
+        salt.view_of(),
+        EXPORT_MEMORY_KIB,
+        EXPORT_ITERATIONS,
+        EXPORT_PARALLELISM,
+    )) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Kdf)
+    }
+    let aad = rep_export_aad(
+        EXPORT_MEMORY_KIB,
+        EXPORT_ITERATIONS,
+        EXPORT_PARALLELISM,
+        salt_b64,
+        nonce_b64,
+    )
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain_bytes = std.bytes.of_str(data_json)
+    let ct = match (try bloodterm.crypto.xseal(
+        key,
+        nonce,
+        aad_bytes.view_of(),
+        plain_bytes.view_of(),
+    )) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+    }
+    let ct_b64 = bloodterm.crypto.b64_encode(ct.view_of())
+    "{\"cipher\":{\"algorithm\":\"${EXPORT_CIPHER_ALGORITHM}\"},\"ciphertext\":\"${ct_b64}\",\"encrypted\":true,\"format\":\"${EXPORT_FORMAT}\",\"kdf\":{\"algorithm\":\"${EXPORT_KDF_ALGORITHM}\",\"iterations\":${EXPORT_ITERATIONS},\"memory_kib\":${EXPORT_MEMORY_KIB},\"parallelism\":${EXPORT_PARALLELISM},\"salt\":\"${salt_b64}\"},\"nonce\":\"${nonce_b64}\",\"version\":${EXPORT_VERSION}}"
+}
+
+/// Session-handle variant of `rep_export_build` (`VaultSession` from `unlock_vault` /
+/// `create_vault`). Fails with `VaultError.Locked` when the session is not unlocked.
+pub fn rep_export_build_session(
+    s: VaultSession,
+    plain: bool,
+    password: str,
+) -> str needs { std.sys.Random, std.sys.Fs } fails { VaultError } {
+    if !s.unlocked {
+        fail VaultError.Locked
+    }
+    rep_export_build(s.data_dir.clone(), s.vault_id.clone(), s.dek, plain, password)?
+}

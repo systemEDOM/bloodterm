@@ -1,0 +1,119 @@
+/// Typed updater failures shared by every updater module (mirrors CppTerm
+/// `updater::ErrorKind`/`Error`/`Result`). Every fallible updater operation fails `UpdateError`.
+namespace bloodterm.updater
+
+/// What went wrong in an updater operation.
+@derive(Copy, Eq, Show) pub enum ErrorKind {
+    /// curl/process/network failure that is not a rate limit or size cap (offline, DNS, TLS, HTTP 5xx, ...).
+    Transport
+    /// GitHub answered 403/429 (`returned error: 403`/`429`) or the API rate limit was hit.
+    RateLimited
+    /// A URL failed the HTTPS + GitHub host allow-list or release prefix check.
+    InvalidUrl
+    /// Release JSON/version text was malformed, or a payload disagreed with release metadata.
+    InvalidRelease
+    /// `SHA256SUMS.txt` is not in the `<64 lowercase hex>  <filename>` format.
+    InvalidChecksumFormat
+    /// The manifest signature is missing, has the wrong length, or did not verify with the release key.
+    InvalidSignature
+    /// The downloaded payload or staged file does not match its expected SHA-256.
+    ChecksumMismatch
+    /// A required release asset (payload, `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`) is not in the release.
+    AssetNotFound
+    /// The payload exceeds the size cap or curl reported exit 63 (`--max-filesize`).
+    TooLarge
+    /// Self-update is not supported on this platform (only Windows builds update themselves).
+    UnsupportedPlatform
+    /// The install directory next to the executable is not writable; download the release manually.
+    NotWritable
+    /// Local filesystem or process I/O failed while staging, applying, launching or persisting state.
+    Io
+}
+
+/// A typed updater failure: machine-readable `kind` plus a user-displayable `message`.
+@derive(Eq, Show) pub struct UpdateError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Short lowercase token for logs and tests (`"transport"`, `"invalid_signature"`, ...).
+pub fn ErrorKind.as_str(kind: ErrorKind) -> str {
+    match kind {
+        .Transport => "transport"
+        .RateLimited => "rate_limited"
+        .InvalidUrl => "invalid_url"
+        .InvalidRelease => "invalid_release"
+        .InvalidChecksumFormat => "invalid_checksum_format"
+        .InvalidSignature => "invalid_signature"
+        .ChecksumMismatch => "checksum_mismatch"
+        .AssetNotFound => "asset_not_found"
+        .TooLarge => "too_large"
+        .UnsupportedPlatform => "unsupported_platform"
+        .NotWritable => "not_writable"
+        .Io => "io"
+    }
+}
+
+/// Human-readable text for a host `std.sys.IoError` (`kind` plus the named path/program when present).
+pub fn io_error_text(e: std.sys.IoError) -> str {
+    let kind_text = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .NotPermitted => "operation not permitted"
+        .Other { code } => "OS error ${code}"
+    }
+    if e.path.is_empty() {
+        kind_text
+    } else {
+        "${kind_text} (`${e.path}`)"
+    }
+}
+
+priv fn err(kind: ErrorKind, message: str) -> UpdateError {
+    UpdateError { kind, message: message.clone() }
+}
+
+priv fn transport_err(message: str) -> UpdateError {
+    err(.Transport, message)
+}
+
+priv fn invalid_url() -> UpdateError {
+    err(.InvalidUrl, "URL is not an allowed HTTPS GitHub URL")
+}
+
+priv fn invalid_release(detail: str) -> UpdateError {
+    err(.InvalidRelease, "invalid release metadata: $detail")
+}
+
+priv fn invalid_checksum() -> UpdateError {
+    err(.InvalidChecksumFormat, "invalid checksum file format")
+}
+
+priv fn invalid_signature() -> UpdateError {
+    err(.InvalidSignature, "release checksum signature verification failed")
+}
+
+priv fn too_large() -> UpdateError {
+    err(.TooLarge, "update payload exceeds the allowed size limit")
+}
+
+priv fn rate_limited() -> UpdateError {
+    err(.RateLimited, "GitHub rate limit reached; try again later")
+}
+
+priv fn unsupported_platform() -> UpdateError {
+    err(.UnsupportedPlatform, "self-update is not supported on this platform; download the release manually")
+}
+
+priv fn io_err(detail: str) -> UpdateError {
+    err(.Io, "update I/O error: $detail")
+}

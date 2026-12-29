@@ -1,0 +1,122 @@
+/// Crypto unit tests (HChaCha20 vector, seal/open, Argon2id, base64).
+namespace bloodterm.crypto
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "hchacha20 draft vector" {
+    let key: [u8; 32] = [
+        0u8,
+        1u8,
+        2u8,
+        3u8,
+        4u8,
+        5u8,
+        6u8,
+        7u8,
+        8u8,
+        9u8,
+        10u8,
+        11u8,
+        12u8,
+        13u8,
+        14u8,
+        15u8,
+        16u8,
+        17u8,
+        18u8,
+        19u8,
+        20u8,
+        21u8,
+        22u8,
+        23u8,
+        24u8,
+        25u8,
+        26u8,
+        27u8,
+        28u8,
+        29u8,
+        30u8,
+        31u8,
+    ]
+    let nonce: [u8; 16] = [
+        0u8,
+        0u8,
+        0u8,
+        9u8,
+        0u8,
+        0u8,
+        0u8,
+        74u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        49u8,
+        65u8,
+        89u8,
+        39u8,
+    ]
+    let sub = hchacha20(key, nonce)
+    let b = std.bytes.Bytes.new()
+    for x in sub {
+        b.push_hex(x.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    assert (b.to_str() ?? "") == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+}
+
+test "seal and open roundtrip with aad binding" {
+  provide { std.sys.Random.Live } {
+    let key: [u8; 32] = [
+        7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+        7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+        7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+        7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    ]
+    let vid = "0195f2c1-0000-7000-8000-000000000001"
+    let blob = seal_record(key, vid, "hosts", "rec-1", "password", b"hunter2")?
+    assert blob.len() == 41u64 + 7u64
+    assert blob[0] == 1u8
+    let opened = open_record(key, vid, "hosts", "rec-1", "password", blob)?
+    assert opened.len() == 7u64
+    // Wrong field / record must fail.
+    let bad = try {
+        open_record(key, vid, "hosts", "rec-1", "passphrase", blob)?
+    } catch {
+        _ => []
+    }
+    assert bad.len() == 0u64
+    // Every single bit flip must be rejected.
+    let i: u64 = 0u64
+    while i < blob.len() {
+        let t = blob.clone()
+        t[i] = t[i] ^ 1u8
+        let r = try {
+            open_record(key, vid, "hosts", "rec-1", "password", t)?
+        } catch {
+            _ => []
+        }
+        assert r.len() == 0u64
+        i += 1u64
+    }
+  }
+}
+
+test "argon2id derives a deterministic 32-byte key" {
+    let salt: [u8; 16] = [
+        1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+        1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    ]
+    let k1 = derive_key("correct horse battery", salt, 64u32, 1u32, 1u32)?
+    let k2 = derive_key("correct horse battery", salt, 64u32, 1u32, 1u32)?
+    let k3 = derive_key("wrong horse battery", salt, 64u32, 1u32, 1u32)?
+    assert k1 == k2
+    assert k1 != k3
+}
+
+test "base64 roundtrip" {
+    let enc = b64_encode(b"hello world")
+    assert enc == "aGVsbG8gd29ybGQ="
+    let dec = b64_decode(enc)?
+    assert dec.len() == 11u64
+}

@@ -1,0 +1,101 @@
+/// Key deletion tests: `delete_key` removes the row and its sealed private material, is
+/// idempotent for a missing id, keeps other keys intact, and is refused by the schema's
+/// `ON DELETE RESTRICT` while a host still references the key.
+namespace bloodterm.vault
+
+fn kt_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+test "delete_key removes the key, is idempotent for missing ids, and keeps other keys" {
+    provide { std.sys.Host } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-keys-del-${bloodterm.model.now_millis()}"
+        defer kt_cleanup(dir.clone())
+        let s = create_vault(dir.clone(), "correct-horse-12345")?
+        // Empty vault: deleting a missing id is a no-op without error.
+        delete_key(s, "missing-id")?
+        assert (list_keys(s)?).len() == 0u64
+
+        // Two keys: delete one, the other stays readable with its private material intact.
+        let k1 = generate_and_save_key(s, "alpha-key")?
+        let k2 = generate_and_save_key(s, "beta-key")?
+        assert (list_keys(s)?).len() == 2u64
+        let (pem2, pass2) = key_private_material(s, k2.id.clone())?
+        assert pem2.contains("OPENSSH PRIVATE KEY") && pass2 == ""
+
+        delete_key(s, k1.id.clone())?
+        let after = list_keys(s)?
+        assert after.len() == 1u64
+        assert after[0u64].id == k2.id
+        assert after[0u64].name == "beta-key"
+        // Deleted id: private material lookup fails NotFound; deleting it again is a no-op.
+        let gone = try {
+            let _ = key_private_material(s, k1.id.clone())?
+            2u8
+        } catch {
+            VaultError.NotFound => 0u8
+            _ => 4u8
+        }
+        assert gone == 0u8
+        delete_key(s, k1.id.clone())?
+        assert (list_keys(s)?).len() == 1u64
+        // Remaining key still unseals to the same PEM.
+        let (pem2b, pass2b) = key_private_material(s, k2.id.clone())?
+        assert pem2b == pem2 && pass2b == ""
+
+        // Delete the last key: the list is empty, and a fresh session reopened from disk agrees.
+        delete_key(s, k2.id.clone())?
+        assert (list_keys(s)?).len() == 0u64
+        s.close()
+        let s2 = unlock_vault(dir.clone(), "correct-horse-12345")?
+        assert (list_keys(s2)?).len() == 0u64
+        s2.close()
+    }
+}
+
+test "delete_key refuses a key still referenced by a host (FK RESTRICT)" {
+    provide { std.sys.Host } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-keys-fk-${bloodterm.model.now_millis()}"
+        defer kt_cleanup(dir.clone())
+        let s = create_vault(dir.clone(), "correct-horse-12345")?
+        let k = generate_and_save_key(s, "in-use-key")?
+        let h = save_host(
+            s,
+            "",
+            bloodterm.model.HostInput {
+                label: "web",
+                hostname: "10.0.0.7",
+                port: 22u16,
+                username: "deploy",
+                auth_method: .Key,
+                key_id: k.id.clone(),
+            },
+            "",
+            false,
+        )?
+        // In use: the row delete is refused by `hosts.key_id ... ON DELETE RESTRICT`
+        // (VaultError.Db) and the key stays in the vault. The keychain UI guards this path with
+        // `rep_used_by_message` before calling `delete_key`.
+        let refused = try {
+            delete_key(s, k.id.clone())?
+            2u8
+        } catch {
+            VaultError.Db => 0u8
+            _ => 4u8
+        }
+        assert refused == 0u8
+        let keys = list_keys(s)?
+        assert keys.len() == 1u64 && keys[0u64].id == k.id
+        assert key_private_material(s, k.id.clone())?.0.contains("OPENSSH PRIVATE KEY")
+        // Once the host is gone the key deletes cleanly.
+        delete_host(s, h.id.clone())?
+        delete_key(s, k.id.clone())?
+        assert (list_keys(s)?).len() == 0u64
+        s.close()
+    }
+}

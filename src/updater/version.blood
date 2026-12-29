@@ -1,0 +1,339 @@
+/// Semantic version parsing, ordering and release asset names (ported from CppTerm
+/// `updater.cpp` `Version`, `isStableReleaseTagShape`, `assetName`).
+///
+/// Accepted version text: optional leading `v`, exactly `MAJOR.MINOR.PATCH` (each a canonical
+/// unsigned decimal without leading zeros), optional `-prerelease` (dot-separated nonempty
+/// ASCII alnum/hyphen identifiers; all-digit identifiers are numeric, canonical, and compare
+/// numerically), optional `+build` (dot-separated nonempty ASCII alnum/hyphen identifiers,
+/// leading zeros allowed, ignored for ordering). ASCII only, at most 128 bytes.
+namespace bloodterm.updater
+
+/// One dot-separated prerelease identifier: numeric identifiers compare by value, others as ASCII.
+@derive(Eq, Show) pub struct PreId {
+    pub numeric: bool
+    pub number: u64
+    pub text: str
+}
+
+/// A parsed semantic version (`MAJOR.MINOR.PATCH[-prerelease][+build]`, build metadata dropped).
+@derive(Eq, Show) pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: Vec<PreId>
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-'
+}
+
+priv fn is_ascii_text(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// All-digits canonical u64 (`""`, non-digits and overflow -> `.None`; leading zeros allowed by caller).
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_digit_byte(b) {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+/// `parseCoreNumber`: nonempty canonical decimal, no leading zero unless the number is `0`.
+priv fn parse_core_number(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == '0' {
+        return .None
+    }
+    parse_u64_digits(s)
+}
+
+/// Dot-separated nonempty ASCII alnum/hyphen identifiers (SemVer build/prerelease shape).
+priv fn validate_identifiers(text: str, allow_leading_zeros: bool) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let pos = 0u64
+    while pos <= text.len() {
+        let dot = match (try text.find_from(".", pos)) {
+            .Ok(i) => i
+            .Err(_) => text.len()
+        }
+        if dot == pos {
+            return false
+        }
+        let part = text[pos..dot].clone()
+        if is_all_digits(part.clone()) {
+            // All-digit identifier: canonical (no leading zeros) unless leading zeros are allowed.
+            // Overflowing digit runs stay valid here; numeric prerelease parsing rejects them later.
+            if !allow_leading_zeros && part.len() > 1u64 && part.byte(0u64) == '0' {
+                return false
+            }
+        } else {
+            for i in 0..part.len() {
+                if !is_ident_byte(part.byte(i)) {
+                    return false
+                }
+            }
+        }
+        if dot == text.len() {
+            break
+        }
+        pos = dot + 1u64
+    }
+    true
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if !is_digit_byte(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a release tag or version string (`0.2.2`, `v0.2.2`, `0.2.2-rc.1+build.5`).
+/// Fails `InvalidRelease` on malformed text.
+pub fn parse_version(tag: str) -> Version fails { UpdateError } {
+    if tag.is_empty() || tag.len() > 128u64 || !is_ascii_text(tag) {
+        fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+    }
+    let rest = if tag.starts_with("v") {
+        tag[1u64..].clone()
+    } else {
+        tag.clone()
+    }
+    let rest_no_build = match (try rest.find("+")) {
+        .Ok(plus) => {
+            let build = rest[(plus + 1u64)..].clone()
+            if !validate_identifiers(build, true) {
+                fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+            }
+            rest[0u64..plus].clone()
+        }
+        .Err(_) => rest.clone()
+    }
+    let core = match (try rest_no_build.find("-")) {
+        .Ok(dash) => rest_no_build[0u64..dash].clone()
+        .Err(_) => rest_no_build.clone()
+    }
+    let pre: Option<str> = match (try rest_no_build.find("-")) {
+        .Ok(dash) => .Some(rest_no_build[(dash + 1u64)..].clone())
+        .Err(_) => .None
+    }
+    let parts = core.split(".")
+    if parts.len() != 3u64 {
+        fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+    }
+    let major = match parse_core_number(parts[0u64].clone()) {
+        .Some(v) => v
+        .None => fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+    }
+    let minor = match parse_core_number(parts[1u64].clone()) {
+        .Some(v) => v
+        .None => fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+    }
+    let patch = match parse_core_number(parts[2u64].clone()) {
+        .Some(v) => v
+        .None => fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+    }
+    let prerelease: Vec<PreId> = []
+    if pre is .Some(pre_text) {
+        if pre_text.is_empty() {
+            fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+        }
+        let ids = pre_text.split(".")
+        for id0 in ids {
+            let id = id0.clone()
+            if id.is_empty() {
+                fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+            }
+            for i in 0..id.len() {
+                if !is_ident_byte(id.byte(i)) {
+                    fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+                }
+            }
+            if is_all_digits(id.clone()) {
+                if id.len() > 1u64 && id.byte(0u64) == '0' {
+                    fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+                }
+                match parse_u64_digits(id.clone()) {
+                    .Some(n) => prerelease.push(PreId { numeric: true, number: n, text: "" })
+                    .None => fail invalid_release("invalid version tag `${truncate_utf8(tag, 64u64)}`")
+                }
+            } else {
+                prerelease.push(PreId { numeric: false, number: 0u64, text: id.clone() })
+            }
+        }
+    }
+    Version { major, minor, patch, prerelease }
+}
+
+/// Normalized text: `MAJOR.MINOR.PATCH` plus `-prerelease` when present (no `v`, no build metadata).
+pub fn Version.to_string(v: Version) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(v.major)
+    b.push_str(".")
+    b.push_u64(v.minor)
+    b.push_str(".")
+    b.push_u64(v.patch)
+    if v.prerelease.len() > 0u64 {
+        b.push_str("-")
+        for i in 0..v.prerelease.len() {
+            if i > 0u64 {
+                b.push_str(".")
+            }
+            let p = v.prerelease[i]
+            if p.numeric {
+                b.push_u64(p.number)
+            } else {
+                b.push_str(p.text.clone())
+            }
+        }
+    }
+    b.finish()
+}
+
+/// `true` when the version carries prerelease identifiers (lower than the same core release).
+pub fn Version.is_prerelease(v: Version) -> bool {
+    v.prerelease.len() > 0u64
+}
+
+/// SemVer precedence: core numbers first, then prerelease (`1.0.0-alpha < 1.0.0`; numeric
+/// identifiers compare numerically and rank below alphanumeric ones; shorter list ranks lower
+/// when prefixes match). Build metadata is ignored.
+pub fn compare_versions(a: Version, b: Version) -> std.Ordering {
+    if a.major != b.major {
+        return if a.major < b.major { .Less } else { .Greater }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { .Less } else { .Greater }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { .Less } else { .Greater }
+    }
+    let an = a.prerelease.len()
+    let bn = b.prerelease.len()
+    if an == 0u64 && bn == 0u64 {
+        return .Equal
+    }
+    if an == 0u64 {
+        return .Greater
+    }
+    if bn == 0u64 {
+        return .Less
+    }
+    let n = if an < bn { an } else { bn }
+    for i in 0..n {
+        let x = a.prerelease[i]
+        let y = b.prerelease[i]
+        if x.numeric && y.numeric {
+            if x.number != y.number {
+                return if x.number < y.number { .Less } else { .Greater }
+            }
+        } else if x.numeric != y.numeric {
+            return if x.numeric { .Less } else { .Greater }
+        } else if x.text != y.text {
+            return if x.text < y.text { .Less } else { .Greater }
+        }
+    }
+    if an == bn {
+        .Equal
+    } else if an < bn {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// Parses `tag` when possible (`.None` when malformed); never fails.
+pub fn try_parse_version(tag: str) -> Option<Version> {
+    match (try parse_version(tag.clone())) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// `versionsMatch`: semantic equality of two version strings (`"0.2.2"` matches `"v0.2.2"`);
+/// unparseable inputs only match textually.
+pub fn versions_match(a: str, b: str) -> bool {
+    if try_parse_version(a.clone()) is .Some(va) {
+        if try_parse_version(b.clone()) is .Some(vb) {
+            return compare_versions(va, vb) is .Equal
+        }
+    }
+    a == b
+}
+
+/// `isStableReleaseTagShape`: `v` followed by exactly three nonempty all-digit dot-separated parts.
+pub fn is_stable_tag_shape(tag: str) -> bool {
+    if tag.len() < 6u64 || tag.byte(0u64) != 'v' {
+        return false
+    }
+    let rest = tag[1u64..].clone()
+    let parts = rest.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    for part0 in parts {
+        let part = part0.clone()
+        if part.is_empty() {
+            return false
+        }
+        for i in 0..part.len() {
+            if !is_digit_byte(part.byte(i)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `assetName`: the Windows x64 updater payload asset name for `version`
+/// (`bloodterm-<version>-windows-x64-updater-payload.bin`).
+pub fn payload_asset_name(version: Version) -> str {
+    "${PAYLOAD_PREFIX}${version.to_string()}-${PAYLOAD_SUFFIX}"
+}
+
+/// Manual-download single-file asset name for `version` (`BloodTerm-<version>-x64.exe`).
+pub fn manual_asset_name(version: Version) -> str {
+    "${MANUAL_PREFIX}${version.to_string()}${MANUAL_SUFFIX}"
+}
+
+/// `currentPlatformSupported`: in-app self-update is offered on Windows builds only.
+pub fn platform_supported() -> bool {
+    std.os.target() is .Windows
+}

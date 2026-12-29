@@ -1,0 +1,184 @@
+/// Phase 2 overlay command tests (demo mode): port forwarding save/validate/edit/delete/start.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Forwarding
+// ---------------------------------------------------------------------------
+test "rep forwarding save validation edit delete start" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "forwarding")
+        assert s.overlay is .Forwarding
+        assert s.fwd.form_open == false
+        rep_o_cmd(mut s, "fwd:dialog")
+        // New rule defaults.
+        rep_o_cmd(mut s, "fwd:new")
+        assert s.fwd.form_open
+        assert s.fwd.name == ""
+        assert s.fwd.kind == "local"
+        assert s.fwd.bind_host == "127.0.0.1"
+        assert s.fwd.bind_port == "8080"
+        assert s.fwd.target_host == "localhost"
+        assert s.fwd.target_port == "80"
+        assert s.fwd.host_id == "h-prod-web-01"
+        assert s.fwd.auto_start == false
+        assert s.fwd.editing_id == ""
+        rep_o_cmd(mut s, "fwd:form-close")
+        assert s.fwd.form_open == false
+        rep_o_cmd(mut s, "fwd:new-empty")
+        assert s.fwd.form_open
+        // Validation.
+        rep_edit(mut s, "fwd:bind-host", "  ")
+        rep_edit(mut s, "fwd:bind-port", "99999")
+        rep_edit(mut s, "fwd:target-host", "")
+        rep_edit(mut s, "fwd:target-port", "0")
+        s.fwd.host_id = ""
+        let long_rule = std.text.Builder.new()
+        let li = 0u64
+        while li < 201u64 {
+            long_rule.push_byte(120u8)
+            li += 1u64
+        }
+        rep_edit(mut s, "fwd:name", long_rule.finish())
+        rep_o_cmd(mut s, "fwd:save")
+        assert s.fwd.form_open
+        assert s.fwd.err_bind_host == "Enter a bind address."
+        assert s.fwd.err_bind_port == "Use a port between 1 and 65535."
+        assert s.fwd.err_target_host == "Enter the destination host."
+        assert s.fwd.err_target_port == "Use a port between 1 and 65535."
+        assert s.fwd.err_host == "Choose the host that carries this tunnel."
+        assert s.fwd.err_name == "Keep the rule name under 200 characters."
+        assert s.forwards.len() == 5u64
+        // Saving with errors stays in the form and does not toast.
+        // Valid new rule (name, bind port, target) via submit id.
+        rep_o_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Grafana local")
+        rep_edit(mut s, "fwd:bind-host", "127.0.0.1")
+        rep_edit(mut s, "fwd:bind-port", "3001")
+        rep_edit(mut s, "fwd:target-host", "10.24.30.5")
+        rep_edit(mut s, "fwd:target-port", "3000")
+        rep_o_cmd(mut s, "submit:fwd:name")
+        assert s.forwards.len() == 6u64
+        let nf = s.forwards[5u64].clone()
+        assert nf.id.len() == 36u64
+        assert nf.host_id == "h-prod-web-01"
+        assert nf.name == "Grafana local"
+        assert nf.kind is .Local
+        assert nf.bind_host == "127.0.0.1"
+        assert nf.bind_port == 3001u16
+        assert nf.target_host == "10.24.30.5"
+        assert nf.target_port == 3000u16
+        assert nf.auto_start == false
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert s.fwd.err_name == ""
+        assert rep_o_last_toast(s) == "Forward rule saved"
+        // Auto name when empty: bindHost:bindPort; host index + auto-start toggle.
+        rep_o_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:bind-port", "9001")
+        rep_o_cmd(mut s, "fwd:host:3")
+        assert s.fwd.host_id == s.hosts[3u64].id
+        rep_o_cmd(mut s, "fwd:host:99")
+        assert s.fwd.host_id == s.hosts[3u64].id
+        rep_o_cmd(mut s, "fwd:auto-form")
+        assert s.fwd.auto_start
+        rep_o_cmd(mut s, "fwd:save")
+        assert s.forwards.len() == 7u64
+        assert s.forwards[6u64].name == "127.0.0.1:9001"
+        assert s.forwards[6u64].host_id == "h-staging-api"
+        assert s.forwards[6u64].auto_start
+        // Dynamic rule stores no target; kind change clears target errors.
+        rep_o_cmd(mut s, "fwd:new")
+        rep_edit(mut s, "fwd:name", "Dynamic test")
+        rep_edit(mut s, "fwd:target-host", "")
+        rep_o_cmd(mut s, "fwd:save")
+        assert s.fwd.err_target_host == "Enter the destination host."
+        rep_o_cmd(mut s, "fwd:kind:2")
+        assert s.fwd.kind == "dynamic"
+        assert s.fwd.err_target_host == ""
+        assert s.fwd.err_target_port == ""
+        rep_edit(mut s, "fwd:target-host", "ignored")
+        rep_edit(mut s, "fwd:target-port", "bogus")
+        rep_o_cmd(mut s, "fwd:save")
+        assert s.forwards.len() == 8u64
+        let df = s.forwards[7u64].clone()
+        assert df.name == "Dynamic test"
+        assert df.kind is .Dynamic
+        assert df.target_host == ""
+        assert df.target_port == 0u16
+        rep_o_cmd(mut s, "fwd:kind:1")
+        assert s.fwd.kind == "remote"
+        rep_o_cmd(mut s, "fwd:kind:9")
+        assert s.fwd.kind == "dynamic"
+        // Edit existing rule loads the form; save updates in place.
+        rep_o_cmd(mut s, "fwd:edit:f-postgres")
+        assert s.fwd.form_open
+        assert s.fwd.editing_id == "f-postgres"
+        assert s.fwd.name == "Postgres primary"
+        assert s.fwd.kind == "local"
+        assert s.fwd.bind_host == "127.0.0.1"
+        assert s.fwd.bind_port == "5433"
+        assert s.fwd.target_host == "10.24.9.20"
+        assert s.fwd.target_port == "5432"
+        assert s.fwd.host_id == "h-bastion-eu"
+        assert s.fwd.auto_start == false
+        rep_edit(mut s, "fwd:name", "Postgres read")
+        rep_edit(mut s, "fwd:bind-port", "5434")
+        rep_o_cmd(mut s, "fwd:save")
+        assert s.forwards.len() == 8u64
+        let pf = rep_fwd_index(s, "f-postgres").to_u64()
+        assert s.forwards[pf].name == "Postgres read"
+        assert s.forwards[pf].bind_port == 5434u16
+        assert s.fwd.form_open == false
+        // Edit dynamic rule: empty target fields.
+        rep_o_cmd(mut s, "fwd:edit:f-socks")
+        assert s.fwd.kind == "dynamic"
+        assert s.fwd.target_host == ""
+        assert s.fwd.target_port == ""
+        assert s.fwd.bind_port == "1080"
+        rep_o_cmd(mut s, "fwd:cancel")
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        // Auto-start toggle on a rule row.
+        let pfi = rep_fwd_index(s, "f-postgres").to_u64()
+        assert s.forwards[pfi].auto_start == false
+        rep_o_cmd(mut s, "fwd:auto:f-postgres")
+        assert s.forwards[pfi].auto_start
+        rep_o_cmd(mut s, "fwd:auto:f-postgres")
+        assert s.forwards[pfi].auto_start == false
+        // Start/stop toggles + route toasts.
+        apply_scene(mut s, "workspace")
+        assert s.fwd_running.len() == 3u64
+        rep_o_cmd(mut s, "fwd:start:f-postgres")
+        assert s.fwd_running.len() == 4u64
+        assert rep_list_has(s.fwd_running, "f-postgres")
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_o_last_toast(s) == "Forward started: 127.0.0.1:5433  →  10.24.9.20:5432"
+        rep_o_cmd(mut s, "fwd:start:f-socks")
+        assert !rep_list_has(s.fwd_running, "f-socks")
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_o_last_toast(s) == "Forward stopped: 127.0.0.1:1080  →  SOCKS5"
+        let ntoast = s.toasts.len()
+        rep_o_cmd(mut s, "fwd:start:nope")
+        assert s.toasts.len() == ntoast
+        rep_o_cmd(mut s, "fwd:start:f-postgres")
+        assert !rep_list_has(s.fwd_running, "f-postgres")
+        assert rep_o_last_toast(s) == "Forward stopped: 127.0.0.1:5433  →  10.24.9.20:5432"
+        // Delete a running rule removes it from fwd_running too.
+        rep_o_cmd(mut s, "fwd:start:f-grafana")
+        assert !rep_list_has(s.fwd_running, "f-grafana")
+        rep_o_cmd(mut s, "fwd:edit:f-grafana")
+        rep_o_cmd(mut s, "fwd:delete-ask")
+        assert s.fwd.confirm_delete
+        rep_o_cmd(mut s, "fwd:delete-cancel")
+        assert s.fwd.confirm_delete == false
+        rep_o_cmd(mut s, "fwd:delete-ask")
+        rep_o_cmd(mut s, "fwd:delete-confirm")
+        assert rep_fwd_index(s, "f-grafana") == -1i64
+        assert s.forwards.len() == 4u64
+        assert s.fwd.form_open == false
+        assert s.fwd.editing_id == ""
+        assert s.fwd.confirm_delete == false
+        assert rep_o_last_toast(s) == "Forward rule deleted"
+    }
+}

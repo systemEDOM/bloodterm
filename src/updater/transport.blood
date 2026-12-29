@@ -1,0 +1,356 @@
+/// Hardened HTTPS transport for updater requests: URL allow-list, curl argument vector,
+/// curl exit mapping, and the `HttpTransport` service with its live curl layer
+/// (ported from CppTerm `validatedHost`, `isAllowedGithubUrl`, `isAllowedReleaseUrl`,
+/// `validateApiUrl`, `validateDownloadUrl`, `validateReleaseHtmlUrl`, `curlArguments`,
+/// `CurlTransport::get`).
+///
+/// No shell is involved: argument vectors go straight to `curl.exe` with `-q`, HTTPS-only
+/// (`--proto =https`, `--proto-redir =https`), a redirect limit, connect/max timeouts, a size
+/// cap, and the URL passed after `--`. `SystemRoot%\System32\curl.exe` is preferred, falling
+/// back to `C:\Windows\System32\curl.exe`.
+namespace bloodterm.updater
+
+/// Transport seam for updater GET requests: returns at most `max_bytes` response bytes,
+/// with `timeout_secs` as the total transfer budget. The default layer is the hardened system
+/// curl transport ([`HttpTransport.Curl`]).
+pub service HttpTransport default HttpTransport.Curl {
+    fn get(url: str, accept: str, max_bytes: u64, timeout_secs: u64) -> Vec<u8> fails { UpdateError }
+}
+
+/// How a finished curl run maps to an updater outcome (pure; see [`classify_curl_exit`]).
+@derive(Copy, Eq, Show) pub enum CurlOutcome {
+    /// Exit code 0.
+    Ok
+    /// Exit code 63 (`--max-filesize` refused the transfer) or a capture overflow.
+    TooLarge
+    /// Exit code 22 with `returned error: 403` or `returned error: 429` in stderr.
+    RateLimited
+    /// Any other non-zero exit, signal or spawn failure.
+    Transport
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b = std.text.Builder.new()
+    for cp in s.chars() {
+        if cp >= 65u32 && cp <= 90u32 {
+            b.push_scalar(cp + 32u32)
+        } else {
+            b.push_scalar(cp)
+        }
+    }
+    b.finish()
+}
+
+priv fn allowed_github_host(host: str) -> bool {
+    host == "api.github.com" || host == "github.com" || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+}
+
+priv fn find_url_terminator(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `validatedHost`: lowercase host of an allowed HTTPS GitHub URL, or `.None` when the URL is
+/// empty/over 2048 bytes, contains `<= 0x20`, `0x7F` or `\`, is not `https://`, carries userinfo
+/// or a non-443 port, or names a host outside the allow-list.
+priv fn validated_host(url: str) -> Option<str> {
+    if url.is_empty() || url.len() > 2048u64 {
+        return .None
+    }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 92u8 {
+            return .None
+        }
+    }
+    if !url.starts_with("https://") {
+        return .None
+    }
+    let rest = url[8u64..].clone()
+    let authority = match find_url_terminator(rest.clone(), 0u64) {
+        .Some(i) => rest[0u64..i].clone()
+        .None => rest.clone()
+    }
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    let host_raw = match rfind_byte(authority.clone(), ':') {
+        .Some(colon) => {
+            let port = authority[(colon + 1u64)..].clone()
+            if port.is_empty() || port.len() > 5u64 {
+                return .None
+            }
+            let port_num = match parse_u64_digits(port.clone()) {
+                .Some(p) => p
+                .None => return .None
+            }
+            if port_num != 443u64 {
+                return .None
+            }
+            authority[0u64..colon].clone()
+        }
+        .None => authority.clone()
+    }
+    let host = lower_ascii(host_raw)
+    if allowed_github_host(host.clone()) {
+        .Some(host)
+    } else {
+        .None
+    }
+}
+
+/// `isAllowedGithubUrl`: HTTPS URL whose host is one of `api.github.com`, `github.com`,
+/// `objects.githubusercontent.com`, `release-assets.githubusercontent.com` (port 443 or none).
+pub fn is_allowed_github_url(url: str) -> bool {
+    match validated_host(url.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// `isAllowedReleaseUrl`: HTTPS GitHub URL under the BloodTerm releases page prefix
+/// (`https://github.com/systemEDOM/bloodterm/releases/...`).
+pub fn is_allowed_release_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 92u8 {
+            return false
+        }
+    }
+    if !url.starts_with(RELEASE_HTML_PREFIX) {
+        return false
+    }
+    let rest = url[RELEASE_HTML_PREFIX.len()..].clone()
+    if rest.is_empty() || rest.starts_with("/") {
+        return false
+    }
+    match validated_host(url.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// `validateApiUrl`: allowed GitHub URL whose host is `api.github.com`.
+pub fn is_valid_api_url(url: str) -> bool {
+    match validated_host(url.clone()) {
+        .Some(host) => host == "api.github.com"
+        .None => false
+    }
+}
+
+/// `validateDownloadUrl`: allowed GitHub URL under the release download prefix with a nonempty
+/// path after it (not starting with another `/`).
+pub fn is_valid_download_url(url: str) -> bool {
+    match validated_host(url.clone()) {
+        .Some(_) => ()
+        .None => return false
+    }
+    if !url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
+        return false
+    }
+    let rest = url[RELEASE_DOWNLOAD_PREFIX.len()..].clone()
+    !rest.is_empty() && !rest.starts_with("/")
+}
+
+/// `validateReleaseHtmlUrl`: allowed GitHub URL under the release page prefix with a nonempty
+/// path after it (not starting with another `/`).
+pub fn is_valid_release_html_url(url: str) -> bool {
+    match validated_host(url.clone()) {
+        .Some(_) => ()
+        .None => return false
+    }
+    if !url.starts_with(RELEASE_HTML_PREFIX) {
+        return false
+    }
+    let rest = url[RELEASE_HTML_PREFIX.len()..].clone()
+    !rest.is_empty() && !rest.starts_with("/")
+}
+
+/// Exact curl argument vector (without the program path) for one updater GET (pure; expose for
+/// tests). Order matches CppTerm `curlArguments`:
+/// `-q --fail --silent --show-error --location --globoff --proto =https --proto-redir =https
+/// --connect-timeout 10 --max-time <timeout_secs> --max-redirs 5 [--speed-limit 1024
+/// --speed-time 30] --max-filesize <max_bytes> -A <user_agent> -H "Accept: <accept>" -- <url>`.
+/// The low-speed guard is added only when `timeout_secs >= ASSET_TIMEOUT_SECS` (payload downloads).
+pub fn curl_arguments(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+    timeout_secs: u64,
+    user_agent: str,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("-q".clone())
+    args.push("--fail".clone())
+    args.push("--silent".clone())
+    args.push("--show-error".clone())
+    args.push("--location".clone())
+    args.push("--globoff".clone())
+    args.push("--proto".clone())
+    args.push("=https".clone())
+    args.push("--proto-redir".clone())
+    args.push("=https".clone())
+    args.push("--connect-timeout".clone())
+    args.push("${CONNECT_TIMEOUT_SECS}")
+    args.push("--max-time".clone())
+    args.push("${timeout_secs}")
+    args.push("--max-redirs".clone())
+    args.push("${MAX_REDIRECTS}")
+    if timeout_secs >= ASSET_TIMEOUT_SECS {
+        args.push("--speed-limit".clone())
+        args.push("1024".clone())
+        args.push("--speed-time".clone())
+        args.push("30".clone())
+    }
+    args.push("--max-filesize".clone())
+    args.push("${max_bytes}")
+    args.push("-A".clone())
+    args.push(user_agent.clone())
+    args.push("-H".clone())
+    args.push("Accept: ${accept}")
+    args.push("--".clone())
+    args.push(url.clone())
+    args
+}
+
+/// Pure curl result mapping: exit 63 -> `TooLarge`; exit 22 with `returned error: 403` or
+/// `returned error: 429` in stderr -> `RateLimited`; exit 0 -> `Ok`; anything else -> `Transport`.
+pub fn classify_curl_exit(exit_code: i32, stderr_text: str) -> CurlOutcome {
+    if exit_code == 63 {
+        return .TooLarge
+    }
+    if exit_code == 22 && (stderr_text.contains("returned error: 403") || stderr_text.contains("returned error: 429")) {
+        return .RateLimited
+    }
+    if exit_code == 0 {
+        return .Ok
+    }
+    .Transport
+}
+
+/// Resolved system curl path: `%SystemRoot%\System32\curl.exe`, or `C:\Windows\System32\curl.exe`
+/// when `SystemRoot` is unset/empty.
+pub fn curl_executable() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SystemRoot") is .Some(root) {
+        let trimmed = root.trim().clone()
+        if !trimmed.is_empty() {
+            return "${trimmed}\\System32\\curl.exe"
+        }
+    }
+    "C:\\Windows\\System32\\curl.exe".clone()
+}
+
+priv fn valid_header_value(value: str) -> bool {
+    if value.is_empty() || value.len() > 256u64 {
+        return false
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exit_code_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -1i32 - number.to_u32().to_i32()
+        .Unknown => -1i32
+    }
+}
+
+/// Runs hardened system curl for one GET: validates the URL/headers, builds [`curl_arguments`],
+/// runs `curl.exe` without a shell (`std.sys.run_bytes`, stdout capped at `max_bytes`, run budget
+/// `timeout_secs`), maps capture overflow and curl exit codes with [`classify_curl_exit`], and
+/// returns the response bytes.
+///
+/// Errors: `InvalidUrl` (URL outside the allow-list), `Transport` (spawn failure, timeout,
+/// non-zero exit; message carries a cleaned stderr excerpt), `TooLarge`, `RateLimited`.
+pub fn curl_get(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+    timeout_secs: u64,
+    user_agent: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Env } fails { UpdateError } {
+    if !is_allowed_github_url(url.clone()) {
+        fail invalid_url()
+    }
+    if !valid_header_value(accept.clone()) || !valid_header_value(user_agent.clone()) {
+        fail transport_err("invalid curl header value")
+    }
+    let curl_path = curl_executable()
+    let cmd = std.sys.command(curl_path.clone())
+    cmd.args = curl_arguments(url, accept, max_bytes, timeout_secs, user_agent)
+    cmd.timeout_ns = timeout_secs * 1_000_000_000u64
+    // Small caps (the 64-byte signature) still keep a 4 KiB capture floor so a curl error
+    // message on stderr is never mistaken for a too-large response; stdout is capped below.
+    let capture_limit = if max_bytes < 4_096u64 {
+        4_096u64
+    } else {
+        max_bytes
+    }
+    let out = match (try std.sys.run_bytes(cmd, capture_limit)) {
+        .Ok(o) => o
+        .Err(e) => {
+            let msg = if e.kind is .TimedOut {
+                "`curl` timed out after ${timeout_secs} s"
+            } else if e.kind is .NotFound {
+                "`curl` executable not found at `$curl_path`; install curl and make sure it is available"
+            } else {
+                "failed to launch `$curl_path`: ${io_error_text(e)}"
+            }
+            fail transport_err(msg)
+        }
+    }
+    if out.truncated || out.stdout.len() > max_bytes {
+        fail too_large()
+    }
+    let err_text = std.text.from_utf8_lossy(out.stderr.view_of())
+    let code = exit_code_i32(out.status)
+    match classify_curl_exit(code, err_text.clone()) {
+        .Ok => out.stdout
+        .TooLarge => fail too_large()
+        .RateLimited => fail rate_limited()
+        .Transport => {
+            let base = if code >= 0i32 {
+                "`curl` failed (exit code ${code})"
+            } else {
+                "`curl` failed (terminated by signal)"
+            }
+            let excerpt = clean_text(err_text, 512u64, false)
+            if excerpt.is_empty() {
+                fail transport_err(base)
+            }
+            fail transport_err("${base}: ${excerpt}")
+        }
+    }
+}
+
+/// Live updater transport over hardened system `curl.exe` (the default [`HttpTransport`] layer).
+pub layer HttpTransport.Curl: HttpTransport needs { std.sys.Process, std.sys.Env } {
+    fn get(url: str, accept: str, max_bytes: u64, timeout_secs: u64) -> Vec<u8> fails { UpdateError } {
+        curl_get(url, accept, max_bytes, timeout_secs, user_agent())?
+    }
+}

@@ -1,0 +1,110 @@
+/// Replica live update strip (CppTerm `paintUpdateStrip`, live.cpp:3233-3253): full-width 32 px
+/// `raised` bar between the shell body and the status bar, with a 1 px `accent_line` top rule,
+/// a Download icon (`accent_text`) at +12, the title `Update v<version> ready` at +34 and the
+/// right-aligned Ghost `Release notes` / Ghost `Later` / Primary `Restart now` (Refresh icon,
+/// disabled while `rep_upd_restart_blocked` is non-empty) buttons. Shown only when
+/// `rep_upd_strip_visible` (live unlocked, no overlay, phase Ready, not dismissed); demo scenes
+/// never render it.
+namespace bloodterm
+
+fn rep_update_strip(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let can_restart = rep_upd_restart_blocked(s).is_empty()
+    let title = "Update v${s.updater.version} ready"
+    let restart_w = rep_btn_w(mut v, "Restart now", true, true)
+    let later_w = rep_btn_w(mut v, "Later", true, false)
+    let notes_w = rep_btn_w(mut v, "Release notes", true, false)
+    v.stack("rep-upd-strip", ui.Box {
+        w: .Fill,
+        h: .Fixed(32.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.raised) }),
+    }) { mut v =>
+        // 1 px accent top rule.
+        v.col("upd-strip-line-box", ui.Box {
+            w: .Fill,
+            h: .Fixed(32.0),
+            gap: 0.0,
+            justify: .Start,
+        }) { mut v =>
+            v.rect("upd-strip-line", ui.Box {
+                w: .Fill,
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(t.accent_line) }),
+            })
+        }
+        // Icon + title + right-aligned actions.
+        v.row("upd-strip-row", ui.Box {
+            w: .Fill,
+            h: .Fixed(32.0),
+            gap: 0.0,
+            align: .Center,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.col("upd-strip-ic-slot", ui.Box {
+                w: .Fixed(22.0),
+                h: .Fixed(14.0),
+                gap: 0.0,
+            }) { mut v =>
+                rep_icon(mut v, "upd-strip-ic", .Download, 14.0, t.accent_text)
+            }
+            rep_label_w(mut v, "upd-strip-title", title, theme.small_medium(), t.text, .Left, 240.0)
+            v.space()
+            rep_btn(
+                mut v,
+                "update:notes",
+                "Release notes",
+                .Ghost,
+                t,
+                true,
+                true,
+                .None,
+                14.0,
+                .Center,
+                t.raised,
+                notes_w,
+                .Some(.Cmd("update:notes")),
+            )
+            rep_gap_w(mut v, "upd-strip-g1", 4.0)
+            rep_btn(
+                mut v,
+                "update:later",
+                "Later",
+                .Ghost,
+                t,
+                true,
+                true,
+                .None,
+                14.0,
+                .Center,
+                t.raised,
+                later_w,
+                .Some(.Cmd("update:later")),
+            )
+            rep_gap_w(mut v, "upd-strip-g2", 4.0)
+            // Disabled while an SFTP transfer is active or an updater operation runs (C++
+            // `canRestart`). The blocked reason is appended to the Settings → Updates detail line
+            // and toasted by `update:restart` if invoked while blocked; the replica UI has no
+            // hover-tooltip primitive to show it on the disabled strip button itself.
+            rep_btn(
+                mut v,
+                "update:restart",
+                "Restart now",
+                .Primary,
+                t,
+                true,
+                can_restart,
+                .Some(.Refresh),
+                14.0,
+                .Center,
+                t.raised,
+                restart_w,
+                .Some(.Cmd("update:restart")),
+            )
+        }
+    }
+}

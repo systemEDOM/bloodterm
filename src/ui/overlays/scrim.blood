@@ -1,0 +1,47 @@
+/// Shared overlay scrim helpers (moved unchanged from host_editor.blood): fixed rect
+/// placement inside a stack (`rep_ov_at`), scrim colour (`rep_ov_scrim_color`) and the
+/// full-window clickable scrim (`rep_ov_scrim`). Used by every replica overlay (all in
+/// namespace `bloodterm`).
+namespace bloodterm
+
+/// Fixed rect `(x, y, w, h)` inside a stack: a padded wrapper whose content area is the target
+/// rect (children start at the rect's top-left). Shared by the four overlay views in this folder
+/// (all in namespace `bloodterm`).
+fn rep_ov_at(x: f32, y: f32, w: f32, h: f32) -> ui.Box {
+    ui.Box {
+        w: .Fixed(x + w),
+        h: .Fixed(y + h),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: x,
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }
+}
+
+/// Overlay scrim colour for the engine's linear-light fill blending. Blood Charcoal is neutral,
+/// so pure black at 68 % linear alpha already lands on a ~66 % sRGB black veil over the
+/// charcoal surfaces (`#111113` -> `#060607`, panel `#18181B` -> `#0A0A0B`, sidebar `#0D0D10`
+/// -> `#040405`), matching the `t.scrim` token; the old navy-compensated tint is gone.
+pub fn rep_ov_scrim_color(t: theme.Palette) -> ui.Color {
+    let _ = t
+    rep_with_a(theme.c(0x000000), 0.68)
+}
+
+/// Full-window scrim shared by the overlay views (this lane's four overlays, plus the
+/// `import_export`, `palette`, `split_menu` and `settings` overlays call it): translucent fill
+/// (`rep_ov_scrim_color`) + `msg` click (`.Some(.Cmd("overlay:scrim"))`). Keep this signature
+/// stable.
+pub fn rep_ov_scrim<M>(mut v: ui.View<M>, key: str, t: theme.Palette, move msg: Option<M>) {
+    v.rect(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(rep_ov_scrim_color(t)) }),
+    })
+    match move msg {
+        .Some(m) => v.on_click(move m),
+        .None => ()
+    }
+}

@@ -1,0 +1,161 @@
+/// Version/tag parsing, ordering, stable-tag shape, asset names (offline, pure).
+namespace bloodterm.updater
+
+test "updater version: parse, normalize and compare" {
+    let v21 = parse_version("0.2.1")?
+    let v22 = parse_version("v0.2.2")?
+    let rc = parse_version("0.2.2-rc.1")?
+    assert v21.major == 0u64 && v21.minor == 2u64 && v21.patch == 1u64
+    assert v21.to_string() == "0.2.1"
+    assert v22.to_string() == "0.2.2"
+    assert !v22.is_prerelease()
+    assert rc.to_string() == "0.2.2-rc.1"
+    assert rc.is_prerelease()
+    assert compare_versions(v21, v22) is .Less
+    assert compare_versions(v22, v21) is .Greater
+    assert compare_versions(v21, parse_version("v0.2.1")?) is .Equal
+    assert compare_versions(rc, v22) is .Less
+    assert compare_versions(v22, rc) is .Greater
+
+    // SemVer prerelease precedence: alpha < alpha.1 < alpha.beta < beta < beta.2 < beta.11 < rc.1 < release.
+    let a = parse_version("1.0.0-alpha")?
+    let b = parse_version("1.0.0-alpha.1")?
+    let c = parse_version("1.0.0-alpha.beta")?
+    let d = parse_version("1.0.0-beta")?
+    let e = parse_version("1.0.0-beta.2")?
+    let f = parse_version("1.0.0-beta.11")?
+    let g = parse_version("1.0.0-rc.1")?
+    let rel = parse_version("1.0.0")?
+    assert compare_versions(a, b) is .Less
+    assert compare_versions(b, c) is .Less
+    assert compare_versions(c, d) is .Less
+    assert compare_versions(d, e) is .Less
+    assert compare_versions(e, f) is .Less
+    assert compare_versions(f, g) is .Less
+    assert compare_versions(g, rel) is .Less
+    assert compare_versions(a, a) is .Equal
+    assert compare_versions(f, parse_version("1.0.0-beta.11")?) is .Equal
+
+    // Numeric identifiers compare by value, not text ("2" < "11").
+    assert parse_version("1.0.0-beta.2")?.prerelease[1u64].numeric
+    // Build metadata is ignored for ordering and dropped from the normalized text.
+    let build = parse_version("0.2.2+build.5")?
+    assert build.to_string() == "0.2.2"
+    assert compare_versions(build, v22) is .Equal
+    let build004 = parse_version("1.2.3+004")?
+    assert build004.to_string() == "1.2.3"
+    // Core and prerelease ordering.
+    assert compare_versions(parse_version("0.3.0")?, parse_version("0.2.99")?) is .Greater
+    assert compare_versions(parse_version("0.2.10")?, parse_version("0.2.9")?) is .Greater
+    assert compare_versions(parse_version("10.0.0")?, parse_version("9.99.99")?) is .Greater
+    assert compare_versions(parse_version("1.0.0-2")?, parse_version("1.0.0-10")?) is .Less
+    assert compare_versions(parse_version("1.0.0-1")?, parse_version("1.0.0-alpha")?) is .Less
+    let hyphen = parse_version("1.2.3-x-y.7")?
+    assert hyphen.to_string() == "1.2.3-x-y.7"
+    let long_tag = parse_version("0.2.2-rc.1+exp.sha.5114f85")?
+    assert long_tag.to_string() == "0.2.2-rc.1"
+}
+
+test "updater version: malformed tags are rejected" {
+    let bad = [
+        "",
+        "v",
+        "0.2",
+        "v0.2.x",
+        "0.02.1",
+        "0.2.01",
+        "0.2.1.0",
+        "1.2.3-",
+        "1.2.3-01",
+        "1.2.3-a..b",
+        "1.2.3+a..b",
+        "1.2.3-+b",
+        "1.2.3-rc_1",
+        "1.2.3 ",
+        " 1.2.3",
+        "vv1.2.3",
+        "18446744073709551616.0.0",
+        "1.99999999999999999999999.3",
+        "+1.2.3",
+        "-1.2.3",
+    ]
+    for tag in bad {
+        let rejected = try {
+            let _ = parse_version(tag.clone())?
+            false
+        } catch {
+            e => e.kind is .InvalidRelease
+        }
+        assert rejected
+    }
+    let non_ascii = try {
+        let _ = parse_version("0.2.1-é")?
+        false
+    } catch {
+        e => e.kind is .InvalidRelease
+    }
+    assert non_ascii
+    let long_tag_b = std.text.Builder.new()
+    long_tag_b.push_str("1.2.3-")
+    for _ in 0..130u64 {
+        long_tag_b.push_str("a")
+    }
+    let too_long_tag = long_tag_b.finish()
+    assert too_long_tag.len() > 128u64
+    let too_long = try {
+        let _ = parse_version(too_long_tag)?
+        false
+    } catch {
+        e => e.kind is .InvalidRelease
+    }
+    assert too_long
+    // Overflowing numeric prerelease identifier is invalid.
+    let pre_overflow = try {
+        let _ = parse_version("1.2.3-18446744073709551616")?
+        false
+    } catch {
+        e => e.kind is .InvalidRelease
+    }
+    assert pre_overflow
+    // try_parse_version never fails.
+    assert try_parse_version("not-a-version").is_none()
+    assert try_parse_version("v0.2.2").is_some()
+}
+
+test "updater version: stable tag shape, matching and asset names" {
+    assert is_stable_tag_shape("v0.2.2")
+    assert is_stable_tag_shape("v10.20.30")
+    assert is_stable_tag_shape("v0.0.0")
+    assert !is_stable_tag_shape("0.2.2")
+    assert !is_stable_tag_shape("v0.2")
+    assert !is_stable_tag_shape("v0.2.2.1")
+    assert !is_stable_tag_shape("v0.2.2-rc.1")
+    assert !is_stable_tag_shape("v0.2.2-rc")
+    assert !is_stable_tag_shape("v0.2.x")
+    assert !is_stable_tag_shape("v")
+    assert !is_stable_tag_shape("v..1")
+    assert !is_stable_tag_shape("vv0.2.2")
+
+    assert versions_match("0.2.2", "v0.2.2")
+    assert versions_match("0.2.2+foo", "0.2.2")
+    assert versions_match("v0.2.2-rc.1", "0.2.2-rc.1")
+    assert !versions_match("0.2.1", "0.2.2")
+    assert !versions_match("0.2.2-rc.1", "0.2.2")
+    assert versions_match("garbage", "garbage")
+    assert !versions_match("garbage", "other")
+
+    let v = parse_version("0.2.2")?
+    assert payload_asset_name(v.clone()) == "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+    assert manual_asset_name(v) == "BloodTerm-0.2.2-x64.exe"
+    let pre = parse_version("0.2.2-rc.1")?
+    assert payload_asset_name(pre) == "bloodterm-0.2.2-rc.1-windows-x64-updater-payload.bin"
+
+    assert APP_VERSION == "0.2.1"
+    assert user_agent() == "BloodTerm/0.2.1"
+    assert platform_supported()
+    assert RELEASE_SIGNING_PUBKEY_HEX.len() == 64u64
+    assert API_URL == "https://api.github.com/repos/systemEDOM/bloodterm/releases/latest"
+    assert RELEASE_DOWNLOAD_PREFIX == "https://github.com/systemEDOM/bloodterm/releases/download/"
+    assert RELEASE_HTML_PREFIX == "https://github.com/systemEDOM/bloodterm/releases/"
+    assert FALLBACK_RELEASE_URL == "https://github.com/systemEDOM/bloodterm/releases/latest"
+}

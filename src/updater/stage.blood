@@ -1,0 +1,918 @@
+/// Staging, apply, rollback and pending-health logic for self-updates (ported from CppTerm
+/// `updater.cpp`: `ensureWritable`, `stageUpdate`, `applyStaged`, `applyOnStartup`,
+/// `rollbackUnconfirmed`, `confirmHealthy`, `cleanupStale`, `restartInto`).
+///
+/// Files next to the running executable `<exe>`:
+/// - `<exe>.new`          verified payload waiting to be installed (never executed directly)
+/// - `<exe>.new.meta`     `{"sha256":"<64 hex>","version":"X.Y.Z"}`
+/// - `<exe>.new.part` / `<exe>.new.meta.part`  partial writes (renamed into place)
+/// - `<exe>.old`          previous executable kept until the new version confirms healthy
+/// - `<exe>.broken`       rolled-back new executable (removed after a successful restore)
+///
+/// Rename retries: up to 4 attempts per step, sleeping 50, 150 and 400 ms between attempts.
+namespace bloodterm.updater
+
+/// Outcome kind of an apply attempt (mirrors CppTerm `ApplyKind`).
+@derive(Copy, Eq, Show) pub enum ApplyKind {
+    /// No staged update exists (nothing to apply).
+    NoPending
+    /// The staged payload was verified and swapped in; the caller should relaunch.
+    Applied
+    /// The staged payload was refused (corrupt/older); it was removed and nothing changed.
+    Rejected
+    /// An unconfirmed pending update was rolled back to the previous executable.
+    RolledBack
+}
+
+/// Result of [`apply_staged`] / [`apply_on_startup`].
+pub struct ApplyOutcome {
+    pub kind: ApplyKind
+    /// Version installed/rolled back (`""` unless `Applied`/`RolledBack`).
+    pub version: str
+    /// Why the staged update was refused (`""` unless `Rejected`).
+    pub reason: str
+}
+
+/// Kind of [`RestartOutcome`] from [`restart_into_staged`].
+@derive(Copy, Eq, Show) pub enum RestartKind {
+    /// Nothing is staged; no update was installed and nothing was launched.
+    NoPending
+    /// The staged update was installed and the new executable launched; the caller should exit.
+    Restarted
+    /// Relaunch failed and the previous executable was restored; the app keeps running on it.
+    RolledBack
+    /// Relaunch failed and the previous executable was not restored automatically.
+    Failed
+    /// The staged update was refused/removed; `message` says why.
+    Rejected
+}
+
+/// Result of [`restart_into_staged`] / [`apply_startup_and_restart`].
+pub struct RestartOutcome {
+    pub kind: RestartKind
+    /// Version that was applied or rolled back (`""` when nothing was installed).
+    pub version: str
+    /// User-displayable message for any non-`Restarted` kind (`""` after a successful restart).
+    pub message: str
+}
+
+/// Result of [`apply_startup_and_restart`].
+pub struct StartupOutcome {
+    pub apply_outcome: ApplyOutcome
+    /// `true` when the executable was (re)launched and the caller should exit the process.
+    pub restarted: bool,
+}
+
+/// Staged payload metadata stored in `<exe>.new.meta`.
+pub struct StagedMeta {
+    pub version: Version
+    /// 64 lowercase hex SHA-256 of the staged payload bytes.
+    pub sha256: str
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// `<exe>.new`: verified payload staged next to the executable (never executed directly).
+pub fn staging_path(exe: str) -> str {
+    "${exe}.new"
+}
+/// `<exe>.new.meta`: staged metadata JSON path.
+pub fn meta_path(exe: str) -> str {
+    "${exe}.new.meta"
+}
+/// `<exe>.old`: previous executable, kept until the new version confirms healthy.
+pub fn old_path(exe: str) -> str {
+    "${exe}.old"
+}
+/// `<exe>.broken`: rolled-back new executable, removed once the old one is restored.
+pub fn broken_path(exe: str) -> str {
+    "${exe}.broken"
+}
+/// `<exe>.new.part`: in-progress payload write.
+pub fn partial_path(exe: str) -> str {
+    "${exe}.new.part"
+}
+/// `<exe>.new.meta.part`: in-progress metadata write.
+pub fn meta_partial_path(exe: str) -> str {
+    "${exe}.new.meta.part"
+}
+
+/// Whether `path` is a regular file (symlinks, directories and missing paths answer `false`).
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Whether anything stands at `path` (`std.sys.Fs.exists`, errors read as absent).
+pub fn path_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) ?? false
+}
+
+priv fn remove_staged_files(exe: str) needs { std.sys.Fs } {
+    remove_quiet(staging_path(exe.clone()))
+    remove_quiet(meta_path(exe.clone()))
+    remove_quiet(partial_path(exe.clone()))
+    remove_quiet(meta_partial_path(exe.clone()))
+}
+
+priv fn remove_orphan_staging(exe: str) needs { std.sys.Fs } {
+    remove_quiet(partial_path(exe.clone()))
+    remove_quiet(meta_partial_path(exe.clone()))
+    if !path_exists_any(staging_path(exe.clone())) {
+        remove_quiet(meta_path(exe.clone()))
+    }
+}
+
+/// Removes leftover `.part` files, an orphaned `.meta` (when `.new` is missing) and `.broken`.
+/// Called at startup before applying; never removes `.new`/`.new.meta` when `.new` exists.
+pub fn cleanup_stale(exe: str) needs { std.sys.Fs } {
+    remove_quiet(partial_path(exe.clone()))
+    remove_quiet(meta_partial_path(exe.clone()))
+    if !path_exists_any(staging_path(exe.clone())) {
+        remove_quiet(meta_path(exe.clone()))
+    }
+    remove_quiet(broken_path(exe.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Staged metadata
+// ---------------------------------------------------------------------------
+
+/// Reads and validates `<exe>.new.meta` (regular file <= [`META_MAX_BYTES`], JSON object with
+/// string `version` and 64-hex `sha256`). `.None` on any problem.
+pub fn read_staged_meta(exe: str) -> Option<StagedMeta> needs { std.sys.Fs } {
+    let mp = meta_path(exe.clone())
+    if !is_regular_file(mp.clone()) {
+        return .None
+    }
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(mp.clone(), META_MAX_BYTES)) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let root = match (try std.json.Value.parse_bytes(bytes.view_of())) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let version_text = match json_str(root.clone(), "version") {
+        .Some(v) => v
+        .None => return .None
+    }
+    let sha_text = match json_str(root.clone(), "sha256") {
+        .Some(v) => v
+        .None => return .None
+    }
+    let version = match (try parse_version(version_text.clone())) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let sha256 = match normalize_sha256_hex(sha_text.clone()) {
+        .Some(s) => s
+        .None => return .None
+    }
+    .Some(StagedMeta { version, sha256 })
+}
+
+/// Normalized version text recorded in `<exe>.new.meta`, or `.None` when missing/corrupt.
+pub fn staged_version_on_disk(exe: str) -> Option<str> needs { std.sys.Fs } {
+    match read_staged_meta(exe.clone()) {
+        .Some(m) => .Some(m.version.to_string())
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writable probe and staging
+// ---------------------------------------------------------------------------
+
+/// Probes the install directory by creating and removing `<exe>.new.part`.
+///
+/// Errors: `NotWritable` when the directory denies creation (message suggests downloading
+/// manually, naming the directory), `Io` for other probe failures or a path without a file name.
+pub fn ensure_writable(exe: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    if exe.is_empty() || exe.ends_with("\\") || exe.ends_with("/") {
+        fail io_err("`$exe` does not name an executable file")
+    }
+    let probe = partial_path(exe.clone())
+    remove_quiet(probe.clone())
+    match (try std.sys.Fs.open(probe.clone(), std.sys.OpenHow.CreateNew)) {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            remove_quiet(probe.clone())
+        }
+        .Err(e) => {
+            remove_quiet(probe.clone())
+            if e.kind is .Denied | .NotPermitted {
+                let dir = match (try std.path.parent_in(std.path.host_flavor(), exe.clone())) {
+                    .Ok(p) => if p.is_empty() {
+                        ".".clone()
+                    } else {
+                        p
+                    }
+                    .Err(_) => ".".clone()
+                }
+                fail err(.NotWritable, "install directory is not writable, download the update manually: $dir")
+            }
+            fail io_err("failed to probe `$probe`: ${io_error_text(e)}")
+        }
+    }
+}
+
+/// Writes a fresh file with create-new semantics: removes any stale file at `path`, opens with
+/// `OpenHow.CreateNew` (never follows a planted symlink or truncates an existing file), writes
+/// all bytes, and closes.
+priv fn write_new_file(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { UpdateError } {
+    remove_quiet(path.clone())
+    let fd = match (try std.sys.Fs.open(path.clone(), std.sys.OpenHow.CreateNew)) {
+        .Ok(f) => f
+        .Err(e) => fail io_err("failed to create `$path`: ${io_error_text(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    match (try std.sys.Fs.write_all(fd, bytes)) {
+        .Ok(_) => ()
+        .Err(e) => fail io_err("failed to write `$path`: ${io_error_text(e)}")
+    }
+}
+
+/// Stages a verified payload next to `exe` (CppTerm `stageUpdate`).
+///
+/// Steps: normalize `expected_sha256_hex` (`InvalidChecksumFormat` when not 64 hex), compare the
+/// SHA-256 of `bytes` in constant time (`ChecksumMismatch`), probe the install directory
+/// ([`ensure_writable`]), write `<exe>.new.meta.part` and rename it to `<exe>.new.meta`, write
+/// `<exe>.new.part` and rename it to `<exe>.new`. Any failure removes all staged/partial files.
+/// The metadata is compact JSON `{"sha256":"<64 hex>","version":"X.Y.Z"}`.
+pub fn stage_update(
+    exe: str,
+    version: Version,
+    expected_sha256_hex: str,
+    bytes: [u8],
+) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let expected = match normalize_sha256_hex(expected_sha256_hex.clone()) {
+        .Some(e) => e
+        .None => fail invalid_checksum()
+    }
+    let actual = sha256_hex(bytes)
+    if !constant_time_eq_str(actual.clone(), expected.clone()) {
+        fail err(.ChecksumMismatch, "checksum mismatch for `update payload`: expected $expected, got $actual")
+    }
+    ensure_writable(exe.clone())?
+    let version_text = version.to_string()
+    let meta_json = "{\"sha256\":\"${actual}\",\"version\":\"${version_text}\"}"
+    let meta_part = meta_partial_path(exe.clone())
+    let meta = meta_path(exe.clone())
+    let part = partial_path(exe.clone())
+    let staged = staging_path(exe.clone())
+    match (try write_new_file(meta_part.clone(), std.bytes.of_str(meta_json.clone()))) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_staged_files(exe.clone())
+            fail e
+        }
+    }
+    match (try std.sys.Fs.rename(meta_part.clone(), meta.clone())) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_staged_files(exe.clone())
+            fail io_err("failed to write staged metadata: ${io_error_text(e)}")
+        }
+    }
+    match (try write_new_file(part.clone(), bytes)) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_staged_files(exe.clone())
+            fail e
+        }
+    }
+    match (try std.sys.Fs.rename(part.clone(), staged.clone())) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_staged_files(exe.clone())
+            fail io_err("failed to stage the update payload: ${io_error_text(e)}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rename retry seam
+// ---------------------------------------------------------------------------
+
+/// Result of one rename attempt (hooks let tests inject failures without touching the disk).
+@derive(Copy, Eq, Show) priv enum RenameOutcome {
+    Ok
+    NotFound
+    Failed
+}
+
+priv fn rename_outcome_text(r: RenameOutcome) -> str {
+    match r {
+        .Ok => ""
+        .NotFound => "not found"
+        .Failed => "rename failed"
+    }
+}
+
+priv fn default_rename(from: str, to: str) -> RenameOutcome needs { std.sys.Fs } {
+    match (try std.sys.Fs.rename(from.clone(), to.clone())) {
+        .Ok(_) => .Ok
+        .Err(e) => if e.kind is .NotFound {
+            .NotFound
+        } else {
+            .Failed
+        }
+    }
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+/// Retries a rename up to 4 times, sleeping 50, 150 and 400 ms between failed attempts
+/// (mirrors CppTerm `renameWithRetries`).
+priv fn rename_with_retries(
+    from: str,
+    to: str,
+    rename_fn: (str, str) -> RenameOutcome,
+    sleep_fn: (i64) -> (),
+) -> RenameOutcome {
+    let last = RenameOutcome.Failed
+    for attempt in 0..4u64 {
+        let r = rename_fn(from.clone(), to.clone())
+        if r is .Ok {
+            return .Ok
+        }
+        last = r
+        if attempt < 3u64 {
+            let ms = if attempt == 0u64 {
+                50i64
+            } else if attempt == 1u64 {
+                150i64
+            } else {
+                400i64
+            }
+            sleep_fn(ms)
+        }
+    }
+    last
+}
+
+// ---------------------------------------------------------------------------
+// Apply
+// ---------------------------------------------------------------------------
+
+/// Applies the staged update with injectable rename/sleep hooks (test seam; production uses
+/// [`apply_staged`]).
+///
+/// Mirrors CppTerm `applyStagedInternal`:
+/// - `<exe>` must name a file (else `Io`).
+/// - Missing `<exe>.new` -> `NoPending` (orphan `.part`/`.meta` cleaned).
+/// - `<exe>.new` not a regular file -> staged files removed, `Rejected` "staged update is not a regular file".
+/// - `<exe>.new.meta` missing/corrupt -> staged files removed, `Rejected` "missing or corrupt staged metadata".
+/// - SHA-256 of `<exe>.new` (read capped at [`ASSET_MAX_BYTES`]) != meta sha256 -> staged files
+///   removed, `Rejected` "staged update checksum mismatch".
+/// - staged version not newer than `current_version` -> staged files removed, `Rejected`
+///   "staged version is not newer".
+/// - rename `<exe>` -> `<exe>.old` (retries); on failure `Io` "failed to move current executable ... aside".
+/// - rename `<exe>.new` -> `<exe>` (retries); on failure restore `<exe>.old` -> `<exe>` and fail
+///   `Io` ("...; previous executable restored", or "...; rollback also failed: ...; previous
+///   executable remains at `<exe>.old` ..."). The staged files stay for a retry.
+/// - on success remove `.new.meta`/`.part` files and return `Applied` with the normalized version.
+priv fn apply_staged_with(
+    exe: str,
+    current_version: str,
+    rename_fn: (str, str) -> RenameOutcome,
+    sleep_fn: (i64) -> (),
+) -> ApplyOutcome needs { std.sys.Fs } fails { UpdateError } {
+    if exe.is_empty() || exe.ends_with("\\") || exe.ends_with("/") {
+        fail io_err("`$exe` does not name an executable file")
+    }
+    let staged = staging_path(exe.clone())
+    match (try std.sys.Fs.lstat(staged.clone())) {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                remove_orphan_staging(exe.clone())
+                return ApplyOutcome { kind: .NoPending, version: "", reason: "" }
+            }
+            fail io_err("failed to inspect staged update: ${io_error_text(e)}")
+        }
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                remove_staged_files(exe.clone())
+                return ApplyOutcome { kind: .Rejected, version: "", reason: "staged update is not a regular file" }
+            }
+        }
+    }
+    let meta = match read_staged_meta(exe.clone()) {
+        .Some(m) => m
+        .None => {
+            remove_staged_files(exe.clone())
+            return ApplyOutcome { kind: .Rejected, version: "", reason: "missing or corrupt staged metadata" }
+        }
+    }
+    let actual = match (try std.sys.Fs.read_regular_bounded(staged.clone(), ASSET_MAX_BYTES)) {
+        .Ok(b) => sha256_hex(b.view_of())
+        .Err(e) => {
+            if e.kind is .Invalid {
+                remove_staged_files(exe.clone())
+                return ApplyOutcome { kind: .Rejected, version: "", reason: "staged update checksum mismatch" }
+            }
+            fail io_err("failed to read `$staged`: ${io_error_text(e)}")
+        }
+    }
+    if !constant_time_eq_str(actual.clone(), meta.sha256.clone()) {
+        remove_staged_files(exe.clone())
+        return ApplyOutcome { kind: .Rejected, version: "", reason: "staged update checksum mismatch" }
+    }
+    let current = match (try parse_version(current_version.clone())) {
+        .Ok(v) => v
+        .Err(_) => fail invalid_release("invalid current version `${truncate_utf8(current_version, 64u64)}`")
+    }
+    match compare_versions(meta.version, current) {
+        .Less | .Equal => {
+            remove_staged_files(exe.clone())
+            return ApplyOutcome { kind: .Rejected, version: "", reason: "staged version is not newer" }
+        }
+        .Greater => ()
+    }
+    let old = old_path(exe.clone())
+    let moved_aside = rename_with_retries(exe.clone(), old.clone(), rename_fn, sleep_fn)
+    match moved_aside {
+        .Ok => ()
+        .NotFound | .Failed => {
+            fail io_err("failed to move current executable `$exe` aside: ${rename_outcome_text(moved_aside)}")
+        }
+    }
+    let installed = rename_with_retries(staged.clone(), exe.clone(), rename_fn, sleep_fn)
+    match installed {
+        .Ok => ()
+        .NotFound | .Failed => {
+            let restored = rename_with_retries(old.clone(), exe.clone(), rename_fn, sleep_fn)
+            let base = "failed to install staged update `$staged`: ${rename_outcome_text(installed)}"
+            match restored {
+                .Ok => fail io_err("${base}; previous executable restored")
+                .NotFound | .Failed => {
+                    fail io_err("${base}; rollback also failed: ${rename_outcome_text(restored)}; previous executable remains at `$old` and must be renamed or copied back to `$exe` to restore BloodTerm")
+                }
+            }
+        }
+    }
+    remove_quiet(meta_path(exe.clone()))
+    remove_quiet(partial_path(exe.clone()))
+    remove_quiet(meta_partial_path(exe.clone()))
+    ApplyOutcome { kind: .Applied, version: meta.version.to_string(), reason: "" }
+}
+
+/// Re-verifies the staged payload against its metadata and swaps it in for `exe` (CppTerm
+/// `applyStaged`). See [`apply_staged_with`] for the exact checks and outcomes.
+///
+/// The running process keeps executing its own mapped image; the caller launches the new `exe`
+/// afterwards ([`restart_into`] / [`restart_into_staged`]). Rename retries sleep 50/150/400 ms.
+pub fn apply_staged(exe: str, current_version: str) -> ApplyOutcome needs { std.sys.Fs, std.sys.Clock } fails { UpdateError } {
+    apply_staged_with(exe, current_version, { from, to => default_rename(from, to) }, { ms => sleep_ms(ms) })?
+}
+
+/// Rolls an unconfirmed pending update back with injectable rename/sleep hooks (CppTerm
+/// `rollbackUnconfirmedInternal`).
+///
+/// When `pending_version` is set and `<exe>.old` is a regular file: rename current `<exe>` to
+/// `<exe>.broken` (tolerating NotFound), rename `<exe>.old` to `<exe>`, record `failed_version =
+/// pending_version`, clear `pending_version`/`pending_launches`/`staged_version`/`applied_version`,
+/// save state. If restoring `<exe>.old` fails, try to put `<exe>.broken` back at `<exe>` and
+/// answer `false`. On success remove `<exe>.broken` and answer `true`.
+priv fn rollback_unconfirmed_with(
+    exe: str,
+    state_path: str,
+    rename_fn: (str, str) -> RenameOutcome,
+    sleep_fn: (i64) -> (),
+) -> bool needs { std.sys.Fs } {
+    let state = load_state(state_path.clone())
+    let pending = match state.pending_version.clone() {
+        .Some(p) => p
+        .None => return false
+    }
+    if !is_regular_file(old_path(exe.clone())) {
+        return false
+    }
+    let moved = rename_with_retries(exe.clone(), broken_path(exe.clone()), rename_fn, sleep_fn)
+    match moved {
+        .Ok => ()
+        .NotFound => ()
+        .Failed => return false
+    }
+    let restored = match rename_with_retries(old_path(exe.clone()), exe.clone(), rename_fn, sleep_fn) {
+        .Ok => true
+        .NotFound | .Failed => false
+    }
+    state.failed_version = .Some(pending.clone())
+    state.pending_version = .None
+    state.pending_launches = 0i64
+    state.staged_version = .None
+    state.applied_version = .None
+    save_state_quiet(state_path.clone(), state)
+    if !restored {
+        let _ = rename_with_retries(broken_path(exe.clone()), exe.clone(), rename_fn, sleep_fn)
+        return false
+    }
+    remove_quiet(broken_path(exe.clone()))
+    true
+}
+
+/// Public rollback of an unconfirmed pending update (see [`rollback_unconfirmed_with`]).
+/// Answers `true` when the previous executable was restored.
+pub fn rollback_unconfirmed(exe: str, state_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    rollback_unconfirmed_with(
+        exe,
+        state_path,
+        { from, to => default_rename(from, to) },
+        { ms => sleep_ms(ms) },
+    )
+}
+
+priv fn save_state_quiet(path: str, state: UpdateState) needs { std.sys.Fs } {
+    let _ = try {
+        save_state(path, state)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// Startup update step with injectable rename/sleep hooks (test seam; production uses
+/// [`apply_on_startup`]). Never fails: internal errors become `Rejected` outcomes (CppTerm
+/// `applyOnStartup`).
+///
+/// 1. Loads state and removes stale `.part`/`.broken`/orphan files ([`cleanup_stale`]).
+/// 2. Pending-health check when `pending_version` is set:
+///    - running version matches pending and `<exe>.old` exists:
+///      - `pending_launches >= UNCONFIRMED_LAUNCH_LIMIT` (third start): roll back via
+///        [`rollback_unconfirmed_with`]; success -> `RolledBack`. If rollback left no `<exe>`,
+///        record `failed_version` and return `Rejected` with recovery text. If rollback somehow
+///        left pending matching with no `.old`, clear pending.
+///      - otherwise increment `pending_launches` and save.
+///    - running version matches pending but `.old` is gone -> clear pending (already confirmed).
+///    - running version differs from pending -> clear pending (interrupted/other version).
+/// 3. If `<exe>.new` exists and its version equals `failed_version`, returns `Rejected`
+///    "a previous attempt failed; choose Restart now to retry" (keeps staged files; the explicit
+///    Restart now path uses [`apply_staged`], which ignores `failed_version`).
+/// 4. Runs [`apply_staged_with`]:
+///    - `Applied`: clears staged/failed, sets `applied_version` and `pending_version` to the
+///      applied version, resets `pending_launches` to 0, saves, returns the outcome.
+///    - `Rejected` with a staged file present: clears staged/failed, saves.
+///    - `Io` error: records `failed_version` from the staged meta when readable, returns
+///      `Rejected` carrying the error message.
+priv fn apply_on_startup_with(
+    exe: str,
+    current_version: str,
+    state_path: str,
+    rename_fn: (str, str) -> RenameOutcome,
+    sleep_fn: (i64) -> (),
+) -> ApplyOutcome needs { std.sys.Fs } {
+    let state = load_state(state_path.clone())
+    cleanup_stale(exe.clone())
+    let pending_opt = state.pending_version.clone()
+    if pending_opt is .Some(pv) {
+        let pending = pv.clone()
+        let matches = versions_match(pending.clone(), current_version.clone())
+        let old_exists = is_regular_file(old_path(exe.clone()))
+        if matches && old_exists && state.pending_launches >= UNCONFIRMED_LAUNCH_LIMIT {
+            if rollback_unconfirmed_with(exe.clone(), state_path.clone(), rename_fn, sleep_fn) {
+                return ApplyOutcome { kind: .RolledBack, version: pending.clone(), reason: "" }
+            }
+            let reloaded = load_state(state_path.clone())
+            state.last_checked_unix = reloaded.last_checked_unix
+            state.staged_version = reloaded.staged_version
+            state.failed_version = reloaded.failed_version
+            state.applied_version = reloaded.applied_version
+            state.pending_version = reloaded.pending_version
+            state.pending_launches = reloaded.pending_launches
+            if !is_regular_file(exe.clone()) {
+                state.pending_version = .None
+                state.pending_launches = 0i64
+                state.failed_version = .Some(pending.clone())
+                state.staged_version = .None
+                state.applied_version = .None
+                save_state_quiet(state_path.clone(), state)
+                return ApplyOutcome {
+                    kind: .Rejected,
+                    version: "",
+                    reason: "failed to roll back update to ${pending}; previous executable remains at `${old_path(exe.clone())}`; copy it back to `$exe` to restore BloodTerm",
+                }
+            }
+            let pending_after = state.pending_version.clone()
+            if pending_after is .Some(pv2) {
+                if versions_match(pv2.clone(), current_version.clone()) && !is_regular_file(old_path(exe.clone())) {
+                    state.pending_version = .None
+                    state.pending_launches = 0i64
+                    save_state_quiet(state_path.clone(), state)
+                }
+            }
+        } else if matches && old_exists {
+            if state.pending_launches < 4_294_967_295i64 {
+                state.pending_launches += 1i64
+            }
+            save_state_quiet(state_path.clone(), state)
+        } else if matches && !old_exists {
+            state.pending_version = .None
+            state.pending_launches = 0i64
+            save_state_quiet(state_path.clone(), state)
+        } else if !matches {
+            state.pending_version = .None
+            state.pending_launches = 0i64
+            save_state_quiet(state_path.clone(), state)
+        }
+    }
+    let had_staged = path_exists_any(staging_path(exe.clone()))
+    if had_staged {
+        if read_staged_meta(exe.clone()) is .Some(meta) {
+            let failed_opt = state.failed_version.clone()
+            if failed_opt is .Some(fv) {
+                if versions_match(fv.clone(), meta.version.to_string()) {
+                    return ApplyOutcome { kind: .Rejected, version: "", reason: "a previous attempt failed; choose Restart now to retry" }
+                }
+            }
+        }
+    }
+    let res: Result<ApplyOutcome, UpdateError> = try {
+        Result.Ok(apply_staged_with(exe.clone(), current_version.clone(), rename_fn, sleep_fn)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(out) => {
+            if out.kind is .Applied {
+                state.staged_version = .None
+                state.failed_version = .None
+                state.applied_version = .Some(out.version.clone())
+                state.pending_version = .Some(out.version.clone())
+                state.pending_launches = 0i64
+                save_state_quiet(state_path.clone(), state)
+                return out
+            }
+            if out.kind is .Rejected && had_staged {
+                state.staged_version = .None
+                state.failed_version = .None
+                save_state_quiet(state_path.clone(), state)
+            }
+            out
+        }
+        .Err(e) => {
+            if had_staged {
+                if read_staged_meta(exe.clone()) is .Some(meta) {
+                    state.failed_version = .Some(meta.version.to_string())
+                    save_state_quiet(state_path.clone(), state)
+                }
+            }
+            ApplyOutcome { kind: .Rejected, version: "", reason: e.message.clone() }
+        }
+    }
+}
+
+/// Startup update step (CppTerm `applyOnStartup`): handles pending-health/rollback, the
+/// `failed_version` loop guard and automatic application of a newer staged update. Never fails.
+/// The caller launches `exe` and exits when the outcome is `Applied` or `RolledBack`
+/// (or uses [`apply_startup_and_restart`], which does that and rolls back on relaunch failure).
+pub fn apply_on_startup(exe: str, current_version: str, state_path: str) -> ApplyOutcome needs { std.sys.Fs, std.sys.Clock } {
+    apply_on_startup_with(
+        exe,
+        current_version,
+        state_path,
+        { from, to => default_rename(from, to) },
+        { ms => sleep_ms(ms) },
+    )
+}
+
+/// Unlocks/healthy confirmation (CppTerm `confirmHealthy`): call after a successful vault
+/// unlock or create. When the running version equals `pending_version`, removes `<exe>.old`,
+/// cleans stale files, clears `pending_version`/`pending_launches`/`failed_version` and saves.
+/// Otherwise only cleans stale files. No-op when `exe` is not a regular file.
+pub fn confirm_healthy(exe: str, current_version: str, state_path: str) -> () needs { std.sys.Fs } {
+    if !is_regular_file(exe.clone()) {
+        return
+    }
+    let state = load_state(state_path.clone())
+    let pending_opt = state.pending_version.clone()
+    let pending_matches = match pending_opt {
+        .Some(pv) => versions_match(pv.clone(), current_version.clone())
+        .None => false
+    }
+    if pending_matches {
+        remove_quiet(old_path(exe.clone()))
+        cleanup_stale(exe.clone())
+        state.pending_version = .None
+        state.pending_launches = 0i64
+        state.failed_version = .None
+        save_state_quiet(state_path.clone(), state)
+    } else {
+        cleanup_stale(exe.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relaunch
+// ---------------------------------------------------------------------------
+
+/// Launches `exe` detached with `args` (program arguments, excluding the program name) in the
+/// current working directory, inheriting nothing from stdio (mirrors CppTerm `restartInto`).
+/// Fails `Io` when the child cannot be spawned or detached.
+pub fn restart_into(exe: str, args: Vec<str>) -> () needs { std.sys.Process } fails { UpdateError } {
+    let exe_path = exe.clone()
+    let cmd = std.sys.command(exe_path.clone())
+    cmd.args = args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(e) => fail io_err("failed to launch updated executable `$exe_path`: ${io_error_text(e)}")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(de) => {
+            let std.sys.IoDetachError { child: leftover, error: derr } = de
+            let detail = io_error_text(derr)
+            std.sys.IoChild.abort(move leftover)
+            fail io_err("failed to launch updated executable `$exe_path`: ${detail}")
+        }
+    }
+}
+
+/// Restart-now flow with an injectable relaunch (CppTerm `beginUpdaterRestart`; test seam).
+/// `relaunch_fn(exe, args)` answers `true` on a successful launch.
+///
+/// - Applies the staged update via [`apply_staged_with`] (explicit restarts ignore
+///   `failed_version`, so a previously failed version can be retried).
+/// - `Applied`: records `applied_version`/`pending_version` (clears staged/failed, launches 0),
+///   invokes `relaunch_fn`; success -> `Restarted` (caller exits). Failure -> rolls back with
+///   [`rollback_unconfirmed_with`]: restored -> `RolledBack`, else `Failed` with the recovery
+///   message naming `<exe>.old` (or a plain close/reopen message when no `.old` remains).
+/// - Anything else (`NoPending`, `Rejected` or an `Io` error): records `failed_version` from
+///   `staged_version` when set, saves, and returns `Rejected`/`NoPending` with the message
+///   "The update couldn't be installed: <reason>".
+priv fn restart_into_staged_with(
+    exe: str,
+    current_version: str,
+    state_path: str,
+    args: Vec<str>,
+    relaunch_fn: (str, Vec<str>) -> bool,
+) -> RestartOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let applied = match (try apply_staged_with(
+        exe.clone(),
+        current_version.clone(),
+        { from, to => default_rename(from, to) },
+        { ms => sleep_ms(ms) },
+    )) {
+        .Ok(o) => o
+        .Err(e) => {
+            record_apply_failure(state_path.clone())
+            return RestartOutcome {
+                kind: .Rejected,
+                version: "",
+                message: "The update couldn't be installed: ${e.message}",
+            }
+        }
+    }
+    if applied.kind is .Applied {
+        let version = applied.version.clone()
+        let st = load_state(state_path.clone())
+        st.staged_version = .None
+        st.failed_version = .None
+        st.applied_version = .Some(version.clone())
+        st.pending_version = .Some(version.clone())
+        st.pending_launches = 0i64
+        save_state_quiet(state_path.clone(), st)
+        if relaunch_fn(exe.clone(), args.clone()) {
+            return RestartOutcome { kind: .Restarted, version: version.clone(), message: "" }
+        }
+        let rolled_back = rollback_unconfirmed_with(
+            exe.clone(),
+            state_path.clone(),
+            { from, to => default_rename(from, to) },
+            { ms => sleep_ms(ms) },
+        )
+        let error = "failed to launch updated executable `$exe`"
+        if rolled_back {
+            return RestartOutcome {
+                kind: .RolledBack,
+                version: version.clone(),
+                message: "The update couldn't restart BloodTerm (${error}), so it was rolled back. BloodTerm is still on the previous version.",
+            }
+        }
+        let old = old_path(exe.clone())
+        if is_regular_file(old.clone()) {
+            return RestartOutcome {
+                kind: .Failed,
+                version: version.clone(),
+                message: "The update couldn't restart BloodTerm (${error}), and the previous version is still at `$old` and must be copied back over `$exe` to restore BloodTerm.",
+            }
+        }
+        return RestartOutcome {
+            kind: .Failed,
+            version: version.clone(),
+            message: "The update was installed, but BloodTerm couldn't restart itself (${error}). Close and reopen BloodTerm to finish.",
+        }
+    }
+    record_apply_failure(state_path.clone())
+    let reason = if applied.kind is .Rejected {
+        applied.reason.clone()
+    } else {
+        "no staged update was found".clone()
+    }
+    let kind = if applied.kind is .Rejected {
+        RestartKind.Rejected
+    } else {
+        RestartKind.NoPending
+    }
+    RestartOutcome { kind, version: "", message: "The update couldn't be installed: ${reason}" }
+}
+
+/// Explicit **Restart now** flow (CppTerm `beginUpdaterRestart`): applies the staged update,
+/// records `applied_version`/`pending_version`, relaunches `exe` with `args`, and rolls back
+/// when the relaunch fails. The caller should quit when `kind` is `Restarted`; otherwise show
+/// `message` (toast/error) and keep running. See [`restart_into_staged_with`] for details.
+pub fn restart_into_staged(
+    exe: str,
+    current_version: str,
+    state_path: str,
+    args: Vec<str>,
+) -> RestartOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    restart_into_staged_with(
+        exe,
+        current_version,
+        state_path,
+        args,
+        { e2, a2 => match (try restart_into(e2.clone(), a2.clone())) {
+            .Ok(_) => true
+            .Err(_) => false
+        } },
+    )
+}
+
+/// Startup update + relaunch flow with injectable relaunch (CppTerm `main_qt.cpp` startup;
+/// test seam). `relaunch_fn(exe, args)` answers `true` on a successful launch.
+///
+/// Runs [`apply_on_startup_with`]; when the outcome is `Applied` or `RolledBack`, invokes
+/// `relaunch_fn` and reports `restarted = true` on success. When that relaunch fails after an
+/// `Applied` outcome, rolls back via [`rollback_unconfirmed_with`] and reports `restarted = false`
+/// (the caller keeps running the current process on the previous executable).
+priv fn apply_startup_and_restart_with(
+    exe: str,
+    current_version: str,
+    state_path: str,
+    args: Vec<str>,
+    relaunch_fn: (str, Vec<str>) -> bool,
+) -> StartupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = apply_on_startup_with(
+        exe.clone(),
+        current_version.clone(),
+        state_path.clone(),
+        { from, to => default_rename(from, to) },
+        { ms => sleep_ms(ms) },
+    )
+    if outcome.kind is .Applied | .RolledBack {
+        if relaunch_fn(exe.clone(), args.clone()) {
+            return StartupOutcome { apply_outcome: outcome, restarted: true }
+        }
+        if outcome.kind is .Applied {
+            let _ = rollback_unconfirmed_with(
+                exe.clone(),
+                state_path.clone(),
+                { from, to => default_rename(from, to) },
+                { ms => sleep_ms(ms) },
+            )
+        }
+    }
+    StartupOutcome { apply_outcome: outcome, restarted: false }
+}
+
+/// Startup update + relaunch (call early in `main`, before UI/vault setup): runs
+/// [`apply_on_startup`] and, when it installed or rolled back an executable, launches `exe` with
+/// the original arguments (`args`, excluding argv[0]) in the current working directory. On
+/// successful relaunch `restarted` is `true` and the caller should return 0 immediately; when
+/// relaunch fails after an install, the update is rolled back and the caller continues startup.
+pub fn apply_startup_and_restart(
+    exe: str,
+    current_version: str,
+    state_path: str,
+    args: Vec<str>,
+) -> StartupOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    apply_startup_and_restart_with(
+        exe,
+        current_version,
+        state_path,
+        args,
+        { e2, a2 => match (try restart_into(e2.clone(), a2.clone())) {
+            .Ok(_) => true
+            .Err(_) => false
+        } },
+    )
+}

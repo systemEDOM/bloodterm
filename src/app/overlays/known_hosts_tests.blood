@@ -1,0 +1,26 @@
+/// Phase 2 overlay command tests (demo mode): known hosts commands.
+namespace bloodterm
+
+test "rep known hosts commands" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "known-host")
+        assert s.overlay is .KnownHosts
+        rep_o_cmd(mut s, "known:dialog")
+        rep_o_cmd(mut s, "known-del-ask:nope")
+        assert s.known_del_ask == ""
+        rep_o_cmd(mut s, "known-del-ask:kh-db-primary")
+        assert s.known_del_ask == "kh-db-primary"
+        rep_o_cmd(mut s, "known-del-cancel")
+        assert s.known_del_ask == ""
+        rep_o_cmd(mut s, "known-del-confirm")
+        assert s.known.len() == 6u64
+        rep_o_cmd(mut s, "known-del-ask:kh-prod-web-01")
+        rep_o_cmd(mut s, "known-del-confirm")
+        assert s.known.len() == 5u64
+        assert s.known_del_ask == ""
+        assert rep_known_index(s, "kh-prod-web-01") == -1i64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_o_last_toast(s) == "Trusted key removed"
+    }
+}

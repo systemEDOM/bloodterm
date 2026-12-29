@@ -1,0 +1,286 @@
+/// Persistent updater state (`updater-state.json`), the 24 h auto-check throttle and state
+/// record helpers (ported from CppTerm `loadState`, `saveState`, `checkDue`, `recordChecked`,
+/// and the `live.cpp` state transitions).
+///
+/// Missing, unreadable, symlinked, oversized (> [`STATE_MAX_BYTES`]) or corrupt state loads as
+/// [`default_state`]. Writes go through `<path>.tmp` (create/replace) and a rename over `path`.
+namespace bloodterm.updater
+
+/// Persistent updater state stored in `<data dir>/updater-state.json`.
+pub struct UpdateState {
+    /// Unix seconds of the last completed API check (`.None` before the first one).
+    pub last_checked_unix: Option<i64>
+    /// Version whose payload is staged next to the executable (`.Some` when Ready).
+    pub staged_version: Option<str>
+    /// Version whose staged update failed or rolled back (skipped by automatic startup apply).
+    pub failed_version: Option<str>
+    /// Version most recently applied (kept until confirmed healthy).
+    pub applied_version: Option<str>
+    /// Version launched after an apply but not yet confirmed healthy by an unlock.
+    pub pending_version: Option<str>
+    /// Starts counted since the apply while `pending_version` is unconfirmed (rollback at limit).
+    pub pending_launches: i64
+}
+
+/// Fresh state: no timestamps, no versions, zero launches.
+pub fn default_state() -> UpdateState {
+    UpdateState {
+        last_checked_unix: .None,
+        staged_version: .None,
+        failed_version: .None,
+        applied_version: .None,
+        pending_version: .None,
+        pending_launches: 0i64,
+    }
+}
+
+/// `<data_dir>\updater-state.json` (host-native separator through `std.path.join_in`).
+pub fn state_path(data_dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), data_dir.clone(), STATE_FILE_NAME.clone())
+}
+
+/// Current wall-clock Unix seconds (`std.sys.Clock.wall`).
+pub fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+/// Optional-string field: absent/null -> `.Some(.None)`, string -> `.Some(.Some(s))`, any other
+/// JSON type -> `.None` (invalid state).
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<Option<str>> {
+    match json_field(obj, key) {
+        .None => .Some(.None)
+        .Some(v) => {
+            if v.is_null() {
+                .Some(.None)
+            } else if v.is_str() {
+                match v.as_str() {
+                    .Some(s) => .Some(.Some(s))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Parses `updater-state.json` bytes (`.None` when not a JSON object or any field has the wrong
+/// type: non-string versions, negative/fractional `last_checked_unix`, out-of-range
+/// `pending_launches`). Absent or `null` optional fields read as `.None`; absent
+/// `pending_launches` reads as `0`.
+pub fn parse_state_json(bytes: [u8]) -> Option<UpdateState> {
+    let root = match (try std.json.Value.parse_bytes(bytes)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let state = default_state()
+    if json_field(root.clone(), "last_checked_unix") is .Some(v) {
+        if !v.is_null() {
+            if !v.is_number() {
+                return .None
+            }
+            match v.as_i64() {
+                .Some(n) => {
+                    if n < 0i64 {
+                        return .None
+                    }
+                    state.last_checked_unix = .Some(n)
+                }
+                .None => return .None
+            }
+        }
+    }
+    match opt_str_field(root.clone(), "staged_version") {
+        .Some(x) => state.staged_version = x
+        .None => return .None
+    }
+    match opt_str_field(root.clone(), "failed_version") {
+        .Some(x) => state.failed_version = x
+        .None => return .None
+    }
+    match opt_str_field(root.clone(), "applied_version") {
+        .Some(x) => state.applied_version = x
+        .None => return .None
+    }
+    match opt_str_field(root.clone(), "pending_version") {
+        .Some(x) => state.pending_version = x
+        .None => return .None
+    }
+    if json_field(root.clone(), "pending_launches") is .Some(v) {
+        if !v.is_number() {
+            return .None
+        }
+        match v.as_i64() {
+            .Some(n) => {
+                if n < 0i64 || n > 4_294_967_295i64 {
+                    return .None
+                }
+                state.pending_launches = n
+            }
+            .None => return .None
+        }
+    }
+    .Some(state)
+}
+
+/// Compact `updater-state.json` text (keys in sorted order like `QJsonDocument(Compact)`):
+/// `applied_version`, `failed_version`, `last_checked_unix`, `pending_launches`,
+/// `pending_version`, `staged_version`; unset optionals are JSON `null`.
+pub fn state_to_json(state: UpdateState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"applied_version\":")
+    push_opt_json(mut b, state.applied_version.clone())
+    b.push_str(",\"failed_version\":")
+    push_opt_json(mut b, state.failed_version.clone())
+    b.push_str(",\"last_checked_unix\":")
+    match state.last_checked_unix {
+        .Some(n) => b.push_i64(n)
+        .None => b.push_str("null")
+    }
+    b.push_str(",\"pending_launches\":")
+    b.push_i64(state.pending_launches)
+    b.push_str(",\"pending_version\":")
+    push_opt_json(mut b, state.pending_version.clone())
+    b.push_str(",\"staged_version\":")
+    push_opt_json(mut b, state.staged_version.clone())
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn push_opt_json(mut b: std.text.Builder, value: Option<str>) {
+    match value {
+        .Some(v) => b.push_str(json_quote(v))
+        .None => b.push_str("null")
+    }
+}
+
+/// Loads `updater-state.json`: defaults on any read/parse/validation problem (never fails).
+pub fn load_state(path: str) -> UpdateState needs { std.sys.Fs } {
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(path.clone(), STATE_MAX_BYTES)) {
+        .Ok(b) => b
+        .Err(_) => return default_state()
+    }
+    match parse_state_json(bytes.view_of()) {
+        .Some(s) => s
+        .None => default_state()
+    }
+}
+
+/// Deletes `path` if present (missing is fine; failures ignored).
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// Saves state atomically: creates the parent directory when needed, writes `<path>.tmp`, then
+/// renames it over `path` (removing `.tmp` on rename failure). Fails `Io` on any filesystem error.
+pub fn save_state(path: str, state: UpdateState) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let json = state_to_json(state)
+    let parent = match (try std.path.parent_in(std.path.host_flavor(), path.clone())) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    if !parent.is_empty() {
+        match (try std.sys.Fs.make_dir_all(parent.clone())) {
+            .Ok(_) => ()
+            .Err(e) => fail io_err("failed to create `$parent`: ${io_error_text(e)}")
+        }
+    }
+    let tmp = "${path}.tmp"
+    remove_quiet(tmp.clone())
+    match (try std.sys.Fs.write(tmp.clone(), std.bytes.of_str(json.clone()))) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_quiet(tmp.clone())
+            fail io_err("failed to write `$tmp`: ${io_error_text(e)}")
+        }
+    }
+    match (try std.sys.Fs.rename(tmp.clone(), path.clone())) {
+        .Ok(_) => ()
+        .Err(e) => {
+            remove_quiet(tmp.clone())
+            fail io_err("failed to save updater state: ${io_error_text(e)}")
+        }
+    }
+}
+
+/// 24 h throttle: `true` when an automatic check is due (`last_checked_unix` absent, or at least
+/// [`CHECK_INTERVAL_SECS`] seconds before `now_unix`). A future timestamp (`now_unix < last`) is
+/// not due. Manual checks ignore this.
+pub fn check_due(state: UpdateState, now_unix: i64) -> bool {
+    match state.last_checked_unix {
+        .None => true
+        .Some(last) => {
+            if now_unix < last {
+                false
+            } else if last < 0i64 {
+                true
+            } else {
+                now_unix - last >= CHECK_INTERVAL_SECS
+            }
+        }
+    }
+}
+
+/// Records a completed check at `now_unix` (`last_checked_unix = .Some(now_unix)`).
+pub fn record_checked(mut state: UpdateState, now_unix: i64) {
+    state.last_checked_unix = .Some(now_unix)
+}
+
+/// Whether an error kind counts as a completed API outcome for throttle purposes: `Ok`,
+/// `InvalidRelease`, `AssetNotFound`, `InvalidUrl` and `TooLarge` record `last_checked_unix`;
+/// `Transport` (offline), `RateLimited` and every non-API error do not.
+pub fn error_is_completed_api(kind: ErrorKind) -> bool {
+    match kind {
+        .InvalidRelease | .AssetNotFound | .InvalidUrl | .TooLarge => true
+        _ => false
+    }
+}
+
+/// Records a verified payload staged as `version`: `staged_version = version`, clears
+/// `failed_version`, then saves (throttle timestamp untouched).
+pub fn record_staged(path: str, version: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let state = load_state(path.clone())
+    state.staged_version = .Some(version.clone())
+    state.failed_version = .None
+    save_state(path, state)?
+}
+
+/// Records a successful apply of `version` (Restart now / startup apply): clears `staged_version`
+/// and `failed_version`, sets `applied_version` and `pending_version` to `version`, resets
+/// `pending_launches` to `0`, then saves.
+pub fn record_applied(path: str, version: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let state = load_state(path.clone())
+    state.staged_version = .None
+    state.failed_version = .None
+    state.applied_version = .Some(version.clone())
+    state.pending_version = .Some(version.clone())
+    state.pending_launches = 0i64
+    save_state(path, state)?
+}
+
+/// Marks the currently staged version as `failed_version` and saves (copying `staged_version`
+/// into `failed_version` when set; no-op otherwise). Save failures are ignored. Used when an
+/// explicit apply/restart attempt fails before installing.
+pub fn record_apply_failure(path: str) -> () needs { std.sys.Fs } {
+    let state = load_state(path.clone())
+    match state.staged_version.clone() {
+        .Some(v) => {
+            state.failed_version = .Some(v)
+            let _ = try {
+                save_state(path, state)?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        }
+        .None => ()
+    }
+}

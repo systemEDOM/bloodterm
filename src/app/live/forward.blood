@@ -1,0 +1,747 @@
+/// Live local (-L) port forwarding: listener/tunnel runtime manager, auth resolution, queued
+/// start/stop/reconcile intents, auto-start tied to connected host sessions, and the pump hooks
+/// called from `rep_update` (`.Cmd` / `.Tick` / `.WinSize`).
+///
+/// Demo (`s.demo`) and snapshot (`s.snap`) runs never enter any of this: the command handlers
+/// keep their in-memory toggle, `rep_live_forward_pump` returns immediately and nothing arms.
+///
+/// Model: one local TCP listener per running `.Local` rule (`s.fwd_running` mirrors active ids).
+/// Each accepted client socket gets its own blocking SSH login + `direct-tcpip` channel via
+/// `bloodterm.ssh.open_tunnel` (one channel per connection), then relays non-blockingly through
+/// `bloodterm.ssh.tunnel_pump` on later ticks. `open_tunnel` is blocking, so at most one client
+/// is accepted per tick and the UI may pause briefly per new forwarded connection.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+/// Accepted clients processed per `.Tick` (each one runs a blocking SSH handshake + auth).
+const REP_LFWD_ACCEPTS_PER_TICK: u64 = 1u64
+/// Minimum interval between per-connection failure toasts for the same rule.
+const REP_LFWD_ERR_TOAST_NS: u64 = 3_000_000_000u64
+/// Originator address/port reported to the SSH server for forwarded channels.
+const REP_LFWD_ORIGIN_HOST: str = "127.0.0.1"
+
+// ---------------------------------------------------------------------------
+// Auth resolution (vault read; runs in the tick pump where `std.sys.Fs` is held)
+// ---------------------------------------------------------------------------
+struct RepLiveFwdAuth {
+    ok: bool = false,
+    error: str = "",
+    target: bloodterm.ssh.SshTarget = bloodterm.ssh.SshTarget {},
+}
+
+/// Resolves the tunnel SSH target for a forwarding host from the vault, mirroring the live SFTP
+/// auth rules: missing hosts, agent auth, missing keys/passwords and vault read errors return
+/// readable messages; otherwise the `SshTarget` for `open_tunnel` is built from the host record.
+fn rep_live_fwd_resolve_auth(s: RepState, h: bloodterm.model.Host) -> RepLiveFwdAuth needs { std.sys.Fs } {
+    let out = RepLiveFwdAuth {}
+    if h.auth_method is .Agent {
+        out.error = "SSH agent authentication is not available in this build yet.".clone()
+        return out
+    }
+    if h.auth_method is .Key {
+        if h.key_id.is_empty() {
+            out.error = "This host has no SSH key assigned. Edit the host to pick one.".clone()
+            return out
+        }
+        let vs = rep_vault_session(s)
+        match (try bloodterm.vault.key_private_material(vs, h.key_id.clone())) {
+            .Ok(mat) => {
+                out.ok = true
+                out.target = bloodterm.ssh.SshTarget {
+                    label: h.label.clone(),
+                    hostname: h.hostname.clone(),
+                    port: h.port,
+                    username: h.username.clone(),
+                    password: "",
+                    private_key: mat.0,
+                    passphrase: mat.1,
+                    auth: .Key,
+                }
+            }
+            .Err(e) => {
+                out.error = rep_vault_error_text(e)
+            }
+        }
+        return out
+    }
+    let vs = rep_vault_session(s)
+    match (try bloodterm.vault.host_password(vs, h.id.clone())) {
+        .Ok(pw) => {
+            if pw.is_empty() {
+                out.error = "No saved password for ${h.label}. Edit the host to add one."
+            } else {
+                out.ok = true
+                out.target = bloodterm.ssh.SshTarget {
+                    label: h.label.clone(),
+                    hostname: h.hostname.clone(),
+                    port: h.port,
+                    username: h.username.clone(),
+                    password: pw,
+                    private_key: "",
+                    passphrase: "",
+                    auth: .Password,
+                }
+            }
+        }
+        .Err(e) => {
+            out.error = rep_vault_error_text(e)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure state queries
+// ---------------------------------------------------------------------------
+/// True when some live tab bound to `host_id` is `.Connected` and has a live SSH session.
+fn rep_live_fwd_host_connected(s: RepState, host_id: str) -> bool {
+    if host_id.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < s.tabs.len() {
+        if s.tabs[i].live
+            && s.tabs[i].host_id == host_id
+            && (s.tabs[i].status is .Connected)
+            && rep_live_session_index(s, s.tabs[i].id) >= 0i64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when the rule `rule_id` still exists and its host currently has a connected session.
+fn rep_live_fwd_rule_host_connected(s: RepState, rule_id: str) -> bool {
+    let ri = rep_fwd_index(s, rule_id)
+    if ri < 0i64 {
+        return false
+    }
+    rep_live_fwd_host_connected(s, s.forwards[ri.to_u64()].host_id.clone())
+}
+
+/// Index of the runtime listener entry for rule `id` in `s.live_forward.rules` (-1 = none).
+fn rep_live_forward_rule_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.live_forward.rules.len() {
+        if s.live_forward.rules[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// True when the running listener snapshot `entry` matches the rule's bind/target/host fields.
+fn rep_live_forward_rule_matches(
+    entry: RepLiveFwdRule,
+    rule: bloodterm.model.PortForward,
+) -> bool {
+    entry.host_id == rule.host_id
+        && entry.bind_host == rule.bind_host
+        && entry.bind_port == rule.bind_port
+        && entry.target_host == rule.target_host
+        && entry.target_port == rule.target_port
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle hooks (no Net: fds are closed by the next pump)
+// ---------------------------------------------------------------------------
+/// Lock hook: flags the runtime so the next pump closes every listener/tunnel and clears
+/// `fwd_running` (the lock handler has already cleared the forward form and running list).
+fn rep_live_forward_on_lock(mut s: RepState) {
+    if s.demo {
+        return
+    }
+    s.live_forward.closing = true
+    s.live_forward.intents = []
+    s.live_forward.auto_blocked = []
+    s.live_forward.auto_failed = []
+}
+
+/// Boot hook: resets the live-forward runtime. Sockets somehow still open are kept and flagged
+/// `closing` so the next pump closes them (boot holds no Net).
+fn rep_live_forward_on_boot(mut s: RepState) {
+    if s.demo {
+        return
+    }
+    if s.live_forward.rules.len() > 0u64 || s.live_forward.tunnels.len() > 0u64 {
+        s.live_forward.closing = true
+        s.live_forward.intents = []
+        s.live_forward.auto_blocked = []
+        s.live_forward.auto_failed = []
+    } else {
+        s.live_forward = RepLiveForward {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket cleanup (Net)
+// ---------------------------------------------------------------------------
+/// Removes the runtime entry for `id` and closes its listener fd (no-op when not running).
+fn rep_live_forward_drop_rule(mut s: RepState, id: str) needs { std.sys.Net, std.sys.Clock } {
+    let keep: Vec<RepLiveFwdRule> = []
+    let listener = -1i32
+    let i = 0u64
+    while i < s.live_forward.rules.len() {
+        let r = s.live_forward.rules[i].clone()
+        if r.id == id {
+            listener = r.listener
+        } else {
+            keep.push(r)
+        }
+        i += 1u64
+    }
+    s.live_forward.rules = keep
+    if listener >= 0i32 {
+        bloodterm.ssh.raw_close(listener)
+    }
+}
+
+/// Closes every active tunnel whose rule id is `rule_id` ("" closes all tunnels).
+fn rep_live_forward_close_tunnels(mut s: RepState, rule_id: str) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    if s.live_forward.tunnels.len() == 0u64 {
+        return
+    }
+    let kept: Vec<RepLiveFwdTunnel> = []
+    let count = s.live_forward.tunnels.len()
+    let q = 0u64
+    while q < count {
+        match (try s.live_forward.tunnels.pop()) {
+            .Ok(t) => {
+                if rule_id.is_empty() || t.rule_id == rule_id {
+                    bloodterm.ssh.tunnel_close(mut t.conn)
+                } else {
+                    kept.push(t)
+                }
+            }
+            .Err(_) => ()
+        }
+        q += 1u64
+    }
+    // `kept` holds the survivors in reverse order; pop back into original order.
+    let m = kept.len()
+    let r = 0u64
+    while r < m {
+        match (try kept.pop()) {
+            .Ok(t) => s.live_forward.tunnels.push(t)
+            .Err(_) => ()
+        }
+        r += 1u64
+    }
+}
+
+/// Stops rule `id`: closes its tunnels and listener, drops the runtime entry and removes the id
+/// from `s.fwd_running`. Toasts are the caller's responsibility.
+fn rep_live_forward_stop_rule(mut s: RepState, id: str) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    rep_live_forward_close_tunnels(mut s, id.clone())
+    rep_live_forward_drop_rule(mut s, id.clone())
+    rep_list_remove(mut s.fwd_running, id)
+}
+
+/// Closes every tunnel and listener and clears the runtime (lock/boot cleanup, not unlocked).
+fn rep_live_forward_close_all(mut s: RepState) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    rep_live_forward_close_tunnels(mut s, "")
+    let i = 0u64
+    while i < s.live_forward.rules.len() {
+        let listener = s.live_forward.rules[i].listener
+        if listener >= 0i32 {
+            bloodterm.ssh.raw_close(listener)
+        }
+        i += 1u64
+    }
+    s.live_forward.rules = []
+    s.live_forward.intents = []
+    s.live_forward.auto_blocked = []
+    s.live_forward.auto_failed = []
+    s.live_forward.closing = false
+    if !s.demo {
+        s.fwd_running = []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start / stop / reconcile
+// ---------------------------------------------------------------------------
+/// Resolves auth for `rule`'s host, binds its local listener and records it as running
+/// (runtime entry + `s.fwd_running` + "Forward started: …" toast). Returns "" on success or a
+/// readable error after which nothing was added and `s.fwd_running` is unchanged.
+fn rep_live_forward_start_rule(mut s: RepState, rule: bloodterm.model.PortForward) -> str needs {
+    std.sys.Fs,
+    std.sys.Net,
+} {
+    if rep_live_forward_rule_index(s, rule.id.clone()) >= 0i64 {
+        return "".clone()
+    }
+    let hi = rep_host_index(s, rule.host_id.clone())
+    if hi < 0i64 {
+        return "The host for this tunnel no longer exists.".clone()
+    }
+    let host = s.hosts[hi.to_u64()].clone()
+    let auth = rep_live_fwd_resolve_auth(s, host)
+    if !auth.ok {
+        return auth.error.clone()
+    }
+    let listener = match (try bloodterm.ssh.tcp_listener_listen(
+        rule.bind_host.clone(),
+        rule.bind_port,
+    )) {
+        .Ok(fd) => fd
+        .Err(e) => return rep_ssh_error_text(e)
+    }
+    s.live_forward.rules.push(RepLiveFwdRule {
+        id: rule.id.clone(),
+        host_id: rule.host_id.clone(),
+        bind_host: rule.bind_host.clone(),
+        bind_port: rule.bind_port,
+        target_host: rule.target_host.clone(),
+        target_port: rule.target_port,
+        listener,
+    })
+    if !rep_list_has(s.fwd_running, rule.id.clone()) {
+        s.fwd_running.push(rule.id.clone())
+    }
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Forward started: ${rep_forward_route(rule)}")
+    "".clone()
+}
+
+/// Drains a START intent: validates the rule/host, restarts on a changed snapshot, or starts it.
+/// Clears the auto latches (explicit start). Failures toast once and latch `auto_failed`.
+fn rep_live_forward_intent_start(mut s: RepState, id: str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    rep_list_remove(mut s.live_forward.auto_blocked, id.clone())
+    rep_list_remove(mut s.live_forward.auto_failed, id.clone())
+    let ri = rep_fwd_index(s, id.clone())
+    if ri < 0i64 {
+        rep_live_forward_stop_rule(mut s, id)
+        return
+    }
+    let rule = s.forwards[ri.to_u64()].clone()
+    if !(rule.kind is .Local) || !rep_live_fwd_host_connected(s, rule.host_id.clone()) {
+        rep_live_forward_stop_rule(mut s, id)
+        return
+    }
+    let ei = rep_live_forward_rule_index(s, id.clone())
+    if ei >= 0i64 {
+        let entry = s.live_forward.rules[ei.to_u64()].clone()
+        if rep_live_forward_rule_matches(entry, rule) {
+            return
+        }
+        rep_live_forward_stop_rule(mut s, id.clone())
+    }
+    let err = rep_live_forward_start_rule(mut s, rule.clone())
+    if !err.is_empty() {
+        if !rep_list_has(s.live_forward.auto_failed, id.clone()) {
+            s.live_forward.auto_failed.push(id.clone())
+        }
+        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't start ${rule.name}: ${err}")
+    }
+}
+
+/// Drains a STOP intent: closes the rule's tunnels/listener and removes it from `fwd_running`.
+/// A manual (non-`quiet`) stop toasts "Forward stopped: …" when it was running and latches the
+/// rule as user-stopped so auto-start does not immediately restart it; a `quiet` stop only
+/// clears latches (delete/reconcile cleanup).
+fn rep_live_forward_intent_stop(mut s: RepState, id: str, quiet: bool) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let ri = rep_fwd_index(s, id.clone())
+    let route = if ri >= 0i64 {
+        rep_forward_route(s.forwards[ri.to_u64()].clone())
+    } else {
+        "".clone()
+    }
+    let was = rep_live_forward_rule_index(s, id.clone()) >= 0i64
+        || rep_list_has(s.fwd_running, id.clone())
+    rep_live_forward_stop_rule(mut s, id.clone())
+    if quiet {
+        rep_list_remove(mut s.live_forward.auto_blocked, id.clone())
+        rep_list_remove(mut s.live_forward.auto_failed, id.clone())
+        return
+    }
+    rep_list_remove(mut s.live_forward.auto_failed, id.clone())
+    if was {
+        if !rep_list_has(s.live_forward.auto_blocked, id.clone()) {
+            s.live_forward.auto_blocked.push(id.clone())
+        }
+        if !route.is_empty() {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Forward stopped: ${route}")
+        }
+    }
+}
+
+/// Drains a RECONCILE intent (rule saved/edited live): clears the auto latches, then stops or
+/// restarts a running listener when its snapshot changed, the rule became unsupported/non-local,
+/// or its host is disconnected.
+fn rep_live_forward_intent_reconcile(mut s: RepState, id: str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    rep_list_remove(mut s.live_forward.auto_blocked, id.clone())
+    rep_list_remove(mut s.live_forward.auto_failed, id.clone())
+    let ei = rep_live_forward_rule_index(s, id.clone())
+    if ei < 0i64 {
+        return
+    }
+    let ri = rep_fwd_index(s, id.clone())
+    if ri < 0i64 {
+        rep_live_forward_stop_rule(mut s, id)
+        rep_push_toast(mut s, REP_TOAST_INFO, "Forward stopped.")
+        return
+    }
+    let rule = s.forwards[ri.to_u64()].clone()
+    if !(rule.kind is .Local) {
+        rep_live_forward_stop_rule(mut s, id)
+        rep_push_toast(mut s, REP_TOAST_INFO, "Only local (-L) forwarding is available in this build.")
+        return
+    }
+    if !rep_live_fwd_host_connected(s, rule.host_id.clone()) {
+        rep_live_forward_stop_rule(mut s, id)
+        rep_push_toast(mut s, REP_TOAST_INFO, "Forward stopped.")
+        return
+    }
+    let entry = s.live_forward.rules[ei.to_u64()].clone()
+    if rep_live_forward_rule_matches(entry, rule) {
+        return
+    }
+    // Binding/target/host changed: close the old listener + tunnels and start with the new rule.
+    rep_live_forward_stop_rule(mut s, id.clone())
+    let err = rep_live_forward_start_rule(mut s, rule.clone())
+    if !err.is_empty() {
+        if !rep_list_has(s.live_forward.auto_failed, id.clone()) {
+            s.live_forward.auto_failed.push(id.clone())
+        }
+        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't start ${rule.name}: ${err}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host connectivity sync: auto-start + disconnect cleanup
+// ---------------------------------------------------------------------------
+/// Stops running rules whose host lost every connected live session (info toast per rule), drops
+/// auto latches for rules whose host is disconnected (so the next connect auto-starts again),
+/// and auto-starts `auto_start` local rules of connected hosts that are not running/latched.
+fn rep_live_forward_sync_hosts(mut s: RepState) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    // 1) Stop running rules whose host has no connected live session anymore.
+    let stop_ids: Vec<str> = []
+    let r = 0u64
+    while r < s.live_forward.rules.len() {
+        let hid = s.live_forward.rules[r].host_id.clone()
+        if !rep_live_fwd_host_connected(s, hid) {
+            stop_ids.push(s.live_forward.rules[r].id.clone())
+        }
+        r += 1u64
+    }
+    let si = 0u64
+    while si < stop_ids.len() {
+        rep_live_forward_intent_stop(mut s, stop_ids[si].clone(), false)
+        si += 1u64
+    }
+    // 2) Reset latches for rules whose host is disconnected (or which no longer exist).
+    let blocked: Vec<str> = []
+    let b = 0u64
+    while b < s.live_forward.auto_blocked.len() {
+        let id = s.live_forward.auto_blocked[b].clone()
+        if rep_live_fwd_rule_host_connected(s, id.clone()) {
+            blocked.push(id)
+        }
+        b += 1u64
+    }
+    s.live_forward.auto_blocked = blocked
+    let failed: Vec<str> = []
+    let f = 0u64
+    while f < s.live_forward.auto_failed.len() {
+        let id = s.live_forward.auto_failed[f].clone()
+        if rep_live_fwd_rule_host_connected(s, id.clone()) {
+            failed.push(id)
+        }
+        f += 1u64
+    }
+    s.live_forward.auto_failed = failed
+    // 3) Auto-start candidates: auto rules of connected hosts that are not running or latched.
+    let i = 0u64
+    while i < s.forwards.len() {
+        let rid = s.forwards[i].id.clone()
+        let candidate = s.forwards[i].auto_start && (s.forwards[i].kind is .Local)
+            && !rep_list_has(s.fwd_running, rid.clone())
+            && rep_live_fwd_host_connected(s, s.forwards[i].host_id.clone())
+            && !rep_list_has(s.live_forward.auto_blocked, rid.clone())
+            && !rep_list_has(s.live_forward.auto_failed, rid.clone())
+        if candidate {
+            let rule = s.forwards[i].clone()
+            let err = rep_live_forward_start_rule(mut s, rule.clone())
+            if !err.is_empty() {
+                s.live_forward.auto_failed.push(rule.id.clone())
+                rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't start ${rule.name}: ${err}")
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accept + relay
+// ---------------------------------------------------------------------------
+/// Rate-limited per-connection failure toast: at most one danger toast per rule per 3 s.
+fn rep_live_forward_report_error(mut s: RepState, rule_id: str, msg: str) {
+    let ei = rep_live_forward_rule_index(s, rule_id)
+    if ei < 0i64 {
+        return
+    }
+    let now = std.perf.now_ns()
+    let last = s.live_forward.rules[ei.to_u64()].err_at_ns
+    if last != 0u64 && now - last < REP_LFWD_ERR_TOAST_NS {
+        return
+    }
+    s.live_forward.rules[ei.to_u64()].err_at_ns = now
+    rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+}
+
+/// Accepts `client_fd` for running rule `rule_id`: resolves the host auth, opens a fresh SSH
+/// connection + `direct-tcpip` channel to the rule's target (blocking) and tracks the relay, or
+/// closes the client socket and reports a rate-limited error toast on failure.
+fn rep_live_forward_open_client(mut s: RepState, rule_id: str, client_fd: i32) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let ri = rep_fwd_index(s, rule_id.clone())
+    if ri < 0i64 {
+        bloodterm.ssh.raw_close(client_fd)
+        return
+    }
+    let rule = s.forwards[ri.to_u64()].clone()
+    let target_desc = "${rule.target_host}:${rule.target_port}"
+    let hi = rep_host_index(s, rule.host_id.clone())
+    if hi < 0i64 {
+        bloodterm.ssh.raw_close(client_fd)
+        rep_live_forward_report_error(
+            mut s,
+            rule_id,
+            "Couldn't forward to ${target_desc}: The host for this tunnel no longer exists.",
+        )
+        return
+    }
+    let host = s.hosts[hi.to_u64()].clone()
+    let auth = rep_live_fwd_resolve_auth(s, host)
+    if !auth.ok {
+        bloodterm.ssh.raw_close(client_fd)
+        rep_live_forward_report_error(
+            mut s,
+            rule_id,
+            "Couldn't forward to ${target_desc}: ${auth.error}",
+        )
+        return
+    }
+    let opened = try bloodterm.ssh.open_tunnel(
+        auth.target,
+        s.known.clone(),
+        rule.target_host.clone(),
+        rule.target_port,
+        REP_LFWD_ORIGIN_HOST.clone(),
+        0u16,
+    )
+    match opened {
+        .Ok(ssh_conn) => {
+            s.live_forward.tunnels.push(RepLiveFwdTunnel {
+                rule_id: rule_id.clone(),
+                conn: bloodterm.ssh.tunnel_conn_new(client_fd, ssh_conn),
+            })
+        }
+        .Err(e) => {
+            bloodterm.ssh.raw_close(client_fd)
+            rep_live_forward_report_error(
+                mut s,
+                rule_id,
+                "Couldn't forward to ${target_desc}: ${rep_ssh_error_text(e)}",
+            )
+        }
+    }
+}
+
+/// Accepts at most one pending local client per tick across every running listener (each accept
+/// runs a blocking SSH handshake, so further queued clients wait for the next tick).
+fn rep_live_forward_accept(mut s: RepState) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let budget = REP_LFWD_ACCEPTS_PER_TICK
+    let i = 0u64
+    while i < s.live_forward.rules.len() && budget > 0u64 {
+        let rid = s.live_forward.rules[i].id.clone()
+        let listener = s.live_forward.rules[i].listener
+        if listener >= 0i32 {
+            match bloodterm.ssh.tcp_listener_accept(listener) {
+                .Some(client_fd) => {
+                    rep_live_forward_open_client(mut s, rid.clone(), client_fd)
+                    budget -= 1u64
+                }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Pumps every active tunnel once; dead tunnels close themselves and are dropped.
+fn rep_live_forward_relay(mut s: RepState) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    if s.live_forward.tunnels.len() == 0u64 {
+        return
+    }
+    let kept: Vec<RepLiveFwdTunnel> = []
+    let count = s.live_forward.tunnels.len()
+    let q = 0u64
+    while q < count {
+        match (try s.live_forward.tunnels.pop()) {
+            .Ok(t) => {
+                if bloodterm.ssh.tunnel_pump(mut t.conn) {
+                    kept.push(t)
+                }
+            }
+            .Err(_) => ()
+        }
+        q += 1u64
+    }
+    let m = kept.len()
+    let r = 0u64
+    while r < m {
+        match (try kept.pop()) {
+            .Ok(t) => s.live_forward.tunnels.push(t)
+            .Err(_) => ()
+        }
+        r += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pump entry points (`rep_update` calls these on `.Cmd` / `.Tick` / `.WinSize`)
+// ---------------------------------------------------------------------------
+/// True while the live-forward runtime has work: closing cleanup, queued intents, running
+/// listeners/tunnels, or an auto-start candidate whose host is connected and not latched.
+fn rep_live_forward_wants_tick(s: RepState) -> bool {
+    if s.demo || s.snap {
+        return false
+    }
+    if s.live_forward.closing {
+        return true
+    }
+    if !(s.mode is .Unlocked) {
+        return s.live_forward.rules.len() > 0u64 || s.live_forward.tunnels.len() > 0u64
+    }
+    if s.live_forward.intents.len() > 0u64 {
+        return true
+    }
+    if s.live_forward.rules.len() > 0u64 || s.live_forward.tunnels.len() > 0u64 {
+        return true
+    }
+    let i = 0u64
+    while i < s.forwards.len() {
+        let rid = s.forwards[i].id.clone()
+        if s.forwards[i].auto_start && (s.forwards[i].kind is .Local)
+            && !rep_list_has(s.fwd_running, rid.clone())
+            && rep_live_fwd_host_connected(s, s.forwards[i].host_id.clone())
+            && !rep_list_has(s.live_forward.auto_blocked, rid.clone())
+            && !rep_list_has(s.live_forward.auto_failed, rid.clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Arms one shared 16 ms `.Tick` when live forwarding wants work and no timer is pending. Reuses
+/// the live SSH guard (`live_tick_armed`) and the demo SFTP guard (`sftp_tick_armed`), so no
+/// second 16 ms chain is scheduled.
+fn rep_live_forward_arm_tick(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.snap || s.live_tick_armed || s.sftp_tick_armed {
+        return
+    }
+    if !rep_live_forward_wants_tick(s) {
+        return
+    }
+    s.live_tick_armed = true
+    cmds.after(std.time.millis(16i64), .Tick)
+}
+
+/// Live local-forward pump. `do_io = false` (`.Cmd` / `.WinSize`) is a cheap pass: handlers have
+/// already queued intents and the tick arm decides whether a `.Tick` is needed. `do_io = true`
+/// (`.Tick`) closes everything when locked/closing, drains intents, syncs auto-start/disconnect
+/// state, accepts at most one local client (blocking SSH handshake) and relays every tunnel.
+/// Never does anything in demo or snapshot runs.
+fn rep_live_forward_pump(mut s: RepState, do_io: bool) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    if s.demo || s.snap {
+        return
+    }
+    if !do_io {
+        return
+    }
+    if s.live_forward.closing || !(s.mode is .Unlocked) {
+        rep_live_forward_close_all(mut s)
+        return
+    }
+    let intents = s.live_forward.intents.clone()
+    s.live_forward.intents = []
+    let ii = 0u64
+    while ii < intents.len() {
+        let it = intents[ii].clone()
+        if it.kind == REP_LFWD_INTENT_START {
+            rep_live_forward_intent_start(mut s, it.rule_id.clone())
+        } else if it.kind == REP_LFWD_INTENT_STOP {
+            rep_live_forward_intent_stop(mut s, it.rule_id.clone(), it.quiet)
+        } else if it.kind == REP_LFWD_INTENT_RECONCILE {
+            rep_live_forward_intent_reconcile(mut s, it.rule_id.clone())
+        }
+        ii += 1u64
+    }
+    rep_live_forward_sync_hosts(mut s)
+    rep_live_forward_accept(mut s)
+    rep_live_forward_relay(mut s)
+}

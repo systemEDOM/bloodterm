@@ -1,0 +1,119 @@
+/// Vault errors, session handle, metadata, paths and sealed-blob helpers.
+namespace bloodterm.vault
+
+namespace bloodterm.vault
+
+@derive(Eq, Show) pub enum VaultError {
+    Db
+    Crypto(bloodterm.crypto.CryptoError)
+    InvalidInput(str)
+    WrongPassword
+    NotAVault
+    SchemaTooNew
+    NotFound
+    Conflict(str)
+    Locked
+    InUse
+    Io
+    Json
+    Export(str)
+}
+
+pub fn core_text(e: bloodterm.model.CoreError) -> str {
+    match e {
+        bloodterm.model.CoreError.InvalidInput(m) => m.clone()
+    }
+}
+
+fn db_err() -> VaultError {
+    VaultError.Db
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODTERM_DATA_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim().clone()
+        }
+    }
+    if std.sys.Env.var("RUSTYTERM_DATA_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim().clone()
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(v) {
+        let current = "${v}\\BloodTerm"
+        let legacy = "${v}\\RustyTerm"
+        let has_current = std.sys.Fs.exists("${current}\\vault.db") ?? false
+        let has_legacy = std.sys.Fs.exists("${legacy}\\vault.db") ?? false
+        if !has_current && has_legacy {
+            return legacy
+        }
+        return current
+    }
+    ".".clone()
+}
+
+pub fn db_path(dir: str) -> str {
+    "${dir}\\vault.db"
+}
+pub fn workspace_path(dir: str) -> str {
+    "${dir}\\workspace.json"
+}
+
+// ---------------------------------------------------------------------------
+// Sealed blob helpers (Vec<u8> <-> [u8; 32])
+// ---------------------------------------------------------------------------
+fn key32(v: [u8]) -> [u8; 32] needs { std.sys.Fs } fails { VaultError } {
+    if v.len() != 32u64 {
+        fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+    let out: [u8; 32] = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i += 1u64
+    }
+    out
+}
+
+fn bytes_of(v: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_bytes(v)
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Vault session (plain data; the SQLite connection is opened per operation)
+// ---------------------------------------------------------------------------
+pub struct VaultSession {
+    pub data_dir: str = ""
+    pub vault_id: str = ""
+    pub dek: [u8; 32] = [0u8; 32]
+    pub unlocked: bool = false
+}
+
+pub fn VaultSession.db(v: VaultSession) -> str {
+    db_path(v.data_dir)
+}
+
+pub fn VaultSession.close(mut s: VaultSession) {
+    s.dek = [0u8; 32]
+    s.unlocked = false
+}
+
+pub struct VaultMeta {
+    pub vault_id: str = ""
+    pub kdf_memory_kib: u32 = 65536u32
+    pub kdf_iterations: u32 = 3u32
+    pub kdf_parallelism: u32 = 1u32
+    pub kdf_salt: Vec<u8> = []
+    pub wrapped_dek: Vec<u8> = []
+    pub keychain_wrapped_dek: Vec<u8> = []
+    pub keychain_enabled: bool = false
+}

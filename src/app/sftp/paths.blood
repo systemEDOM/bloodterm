@@ -1,0 +1,183 @@
+/// Replica demo SFTP command layer: path/entry/selection helpers and command-id parse helpers
+/// (ported from CppTerm `src/ui/sftp.cpp`; live SFTP deferred, in-memory demo state).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Path / entry helpers (pub: also used by the SFTP UI lane)
+// ---------------------------------------------------------------------------
+fn rep_sftp_join_path(parts: Vec<str>, sep: str) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            b.push_str(sep.clone())
+        }
+        b.push_str(parts[i].clone())
+        i += 1u64
+    }
+    b.finish()
+}
+
+/// Directory-map key of the local pane's current path: `"/" + join(local_path, "/")`.
+pub fn rep_sftp_local_key(sftp: RepSftpState) -> str {
+    "/${rep_sftp_join_path(sftp.local_path.clone(), "/")}"
+}
+
+/// Directory-map key of the remote pane's current path.
+pub fn rep_sftp_remote_key(sftp: RepSftpState) -> str {
+    "/${rep_sftp_join_path(sftp.remote_path.clone(), "/")}"
+}
+
+fn rep_sftp_key_for(sftp: RepSftpState, side: u8) -> str {
+    if side == REP_SIDE_LOCAL {
+        rep_sftp_local_key(sftp)
+    } else {
+        rep_sftp_remote_key(sftp)
+    }
+}
+
+/// Entries of the given pane's current directory (empty when the key has no map entry).
+pub fn rep_sftp_entries_for(sftp: RepSftpState, side: u8) -> Vec<RepFileEntry> {
+    let key = rep_sftp_key_for(sftp, side)
+    if side == REP_SIDE_LOCAL {
+        sftp.local_dirs.get_cloned_str(key) ?? []
+    } else {
+        sftp.remote_dirs.get_cloned_str(key) ?? []
+    }
+}
+
+/// Entries of the local pane's current directory.
+pub fn rep_sftp_local_entries(sftp: RepSftpState) -> Vec<RepFileEntry> {
+    rep_sftp_entries_for(sftp, REP_SIDE_LOCAL)
+}
+
+/// Entries of the remote pane's current directory.
+pub fn rep_sftp_remote_entries(sftp: RepSftpState) -> Vec<RepFileEntry> {
+    rep_sftp_entries_for(sftp, REP_SIDE_REMOTE)
+}
+
+fn rep_sftp_put_entries(mut sftp: RepSftpState, side: u8, key: str, list: Vec<RepFileEntry>) {
+    if side == REP_SIDE_LOCAL {
+        sftp.local_dirs.insert(key.clone(), list.clone())
+    } else {
+        sftp.remote_dirs.insert(key.clone(), list.clone())
+    }
+}
+
+fn rep_sftp_sel_of(sftp: RepSftpState, side: u8) -> str {
+    if side == REP_SIDE_LOCAL {
+        sftp.local_sel.clone()
+    } else {
+        sftp.remote_sel.clone()
+    }
+}
+
+fn rep_sftp_set_sel(mut sftp: RepSftpState, side: u8, name: str) {
+    if side == REP_SIDE_LOCAL {
+        sftp.local_sel = name.clone()
+    } else {
+        sftp.remote_sel = name.clone()
+    }
+}
+
+/// Index into the pane's current entries of its selected entry, or -1 (`selectedEntryOf`).
+fn rep_sftp_selected_index(sftp: RepSftpState, side: u8) -> i64 {
+    let sel = rep_sftp_sel_of(sftp, side)
+    if sel.is_empty() {
+        return -1i64
+    }
+    let list = rep_sftp_entries_for(sftp, side)
+    let i = 0u64
+    while i < list.len() {
+        if list[i].name == sel {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// C++ `parseIndex` for command ids: digits only, 1..9 of them; -1 when the prefix does not match
+/// or the tail is not a valid index.
+fn rep_sftp_parse_index(id: str, prefix: str) -> i64 {
+    if !id.starts_with(prefix.clone()) {
+        return -1i64
+    }
+    let tail = id[prefix.len()..].clone()
+    if tail.is_empty() || tail.len() > 9u64 {
+        return -1i64
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < tail.len() {
+        let b = tail.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    v
+}
+
+fn rep_sftp_parse_uint(text: str) -> i64 {
+    if text.is_empty() || text.len() > 9u64 {
+        return -1i64
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    v
+}
+
+/// C++ `ieq`: ASCII case-insensitive equality (lengths must match).
+fn rep_sftp_ieq(a: str, b: str) -> bool {
+    rep_ascii_lower(a.clone()) == rep_ascii_lower(b.clone())
+}
+
+/// C++ `hasBadNameChars`: `/`, `\`, C0 controls or DEL.
+fn rep_sftp_has_bad_chars(n: str) -> bool {
+    let i = 0u64
+    while i < n.len() {
+        let b = n.byte(i)
+        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn rep_sftp_bad_name(n: str) -> bool {
+    rep_sftp_has_bad_chars(n.clone()) || n == "." || n == ".."
+}
+
+/// C++ refresh comparator: directories first, then ASCII case-insensitive name order.
+fn rep_sftp_entry_cmp(a: RepFileEntry, b: RepFileEntry) -> std.Ordering {
+    let ad = a.kind == REP_FILE_DIR
+    let bd = b.kind == REP_FILE_DIR
+    if ad != bd {
+        if ad {
+            .Less
+        } else {
+            .Greater
+        }
+    } else {
+        let an = rep_ascii_lower(a.name.clone())
+        let bn = rep_ascii_lower(b.name.clone())
+        if an < bn {
+            .Less
+        } else if an > bn {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}

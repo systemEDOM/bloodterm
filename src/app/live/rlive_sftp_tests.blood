@@ -1,0 +1,626 @@
+/// Replica live SFTP tests: pure path/date/mapping/transfer-path helpers, local listing from a
+/// temp dir, auth resolution errors, deferred connect failure through `rep_update` Cmd + Tick
+/// (127.0.0.1:1 refused; no SSH/SFTP server needed), tick arming / snap guard, and the local
+/// mkdir/rename/delete + live enqueue flows against a temp dir (no network).
+namespace bloodterm
+
+fn rep_lsftp_cmd(mut s: RepState, id: str) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_update(mut s, .Cmd(id.clone()), mut cmds)
+    cmds.len()
+}
+
+fn rep_lsftp_tick(mut s: RepState) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_update(mut s, .Tick, mut cmds)
+    cmds.len()
+}
+
+fn rep_lsftp_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+test "rep live sftp pure path date and mapping helpers" {
+    // Windows local path segments <-> directory (drive segment first).
+    let p3: Vec<str> = ["C:".clone(), "Users".clone(), "you".clone()]
+    let p1: Vec<str> = ["C:".clone()]
+    let p0: Vec<str> = []
+    assert rep_sftp_local_abs(p3.clone()) == "C:\\Users\\you"
+    assert rep_sftp_local_abs(p1.clone()) == "C:\\"
+    assert rep_sftp_local_abs(p0.clone()) == "C:\\"
+    let segs = rep_sftp_local_segs_from_abs("C:\\Users\\edom_")
+    assert segs.len() == 3u64
+    assert segs[0u64] == "C:"
+    assert segs[1u64] == "Users"
+    assert segs[2u64] == "edom_"
+    let segs2 = rep_sftp_local_segs_from_abs("c:/Users/you/")
+    assert segs2.len() == 3u64
+    assert segs2[0u64] == "c:"
+    assert segs2[1u64] == "Users"
+    assert segs2[2u64] == "you"
+    assert rep_sftp_local_segs_from_abs("").len() == 0u64
+    assert rep_sftp_local_join("C:\\Users", "you") == "C:\\Users\\you"
+    assert rep_sftp_local_join("C:\\", "you") == "C:\\you"
+    assert rep_sftp_local_abs(rep_sftp_local_segs_from_abs("C:\\Users\\you\\Downloads"))
+        == "C:\\Users\\you\\Downloads"
+
+    // Remote segments <-> directory.
+    let r2: Vec<str> = ["home".clone(), "deploy".clone()]
+    assert rep_sftp_remote_abs(r2.clone()) == "/home/deploy"
+    assert rep_sftp_remote_abs(p0.clone()) == "/"
+    let rsegs = rep_sftp_remote_segs("/home/deploy/tmp")
+    assert rsegs.len() == 3u64
+    assert rsegs[0u64] == "home"
+    assert rsegs[1u64] == "deploy"
+    assert rsegs[2u64] == "tmp"
+    assert rep_sftp_remote_segs("/").len() == 0u64
+    assert rep_sftp_remote_join("/home/deploy", "x.txt") == "/home/deploy/x.txt"
+    assert rep_sftp_remote_join("/", "x.txt") == "/x.txt"
+    assert rep_sftp_remote_join("", "x.txt") == "/x.txt"
+
+    // UTC date format: zero-padded "DD Mon YYYY"; missing timestamps -> "".
+    assert rep_sftp_fmt_date(1798156800i64) == "25 Dec 2026"
+    assert rep_sftp_fmt_date(1796169600i64) == "02 Dec 2026"
+    assert rep_sftp_fmt_date(1767225600i64) == "01 Jan 2026"
+    assert rep_sftp_fmt_date(1798156800i64 + 86399i64) == "25 Dec 2026"
+    assert rep_sftp_fmt_date(0i64) == ""
+    assert rep_sftp_fmt_date(-5i64) == ""
+
+    // Remote entry mapping: filters "." / ".." / empty, maps kinds/sizes/dates, sorts.
+    let rows: Vec<bloodterm.ssh.SftpEntry> = [
+        bloodterm.ssh.SftpEntry { name: ".", is_dir: true },
+        bloodterm.ssh.SftpEntry { name: "..", is_dir: true },
+        bloodterm.ssh.SftpEntry { name: "scripts", is_dir: true, size: 4096u64, mtime: 1798156800i64 },
+        bloodterm.ssh.SftpEntry { name: "zeta.md", is_dir: false, size: 12u64, mtime: 1796169600i64 },
+        bloodterm.ssh.SftpEntry { name: "Alpha.conf", is_dir: false, size: 99u64, mtime: 1767225600i64 },
+        bloodterm.ssh.SftpEntry { name: "deploy.sh", is_dir: false, size: 4182u64, mtime: 1798156800i64 },
+        bloodterm.ssh.SftpEntry { name: "", is_dir: false, size: 1u64 },
+    ]
+    let mapped = rep_sftp_remote_entries_from(rows)
+    assert mapped.len() == 4u64
+    assert mapped[0u64].name == "scripts"
+    assert mapped[0u64].kind == REP_FILE_DIR
+    assert mapped[0u64].size == 0u64
+    assert mapped[0u64].modified == "25 Dec 2026"
+    assert mapped[1u64].name == "Alpha.conf"
+    assert mapped[1u64].kind == REP_FILE_CONFIG
+    assert mapped[1u64].size == 99u64
+    assert mapped[1u64].modified == "01 Jan 2026"
+    assert mapped[2u64].name == "deploy.sh"
+    assert mapped[2u64].kind == REP_FILE_SCRIPT
+    assert mapped[2u64].size == 4182u64
+    assert mapped[3u64].name == "zeta.md"
+    assert mapped[3u64].kind == REP_FILE_MARKDOWN
+    assert mapped[3u64].modified == "02 Dec 2026"
+    assert (rep_sftp_remote_entry_map(bloodterm.ssh.SftpEntry { name: "..", is_dir: true })).is_none()
+    assert rep_sftp_op_error_text(.Protocol("mkdir /home/x: failure")) == "failure"
+    assert rep_sftp_op_error_text(.Protocol("list /home/x: no such file")) == "no such file"
+    assert rep_sftp_op_error_text(.Protocol("SFTP version handshake failed")) == "SFTP version handshake failed"
+
+    // Transfer path building (upload / download, with and without destination folder).
+    let local_parts: Vec<str> = ["C:".clone(), "Users".clone(), "you".clone(), "Downloads".clone()]
+    let remote_parts: Vec<str> = ["home".clone(), "deploy".clone()]
+    let up = rep_sftp_live_xfer_paths(true, local_parts.clone(), remote_parts.clone(), "notes.md", "")
+    assert up.src_path == "C:\\Users\\you\\Downloads\\notes.md"
+    assert up.dest_dir == "/home/deploy"
+    let up2 = rep_sftp_live_xfer_paths(true, local_parts.clone(), remote_parts.clone(), "notes.md", "logs")
+    assert up2.src_path == "C:\\Users\\you\\Downloads\\notes.md"
+    assert up2.dest_dir == "/home/deploy/logs"
+    let dn = rep_sftp_live_xfer_paths(false, local_parts.clone(), remote_parts.clone(), "deploy.sh", "")
+    assert dn.src_path == "/home/deploy/deploy.sh"
+    assert dn.dest_dir == "C:\\Users\\you\\Downloads"
+    let dn2 = rep_sftp_live_xfer_paths(false, local_parts.clone(), remote_parts.clone(), "deploy.sh", "sub")
+    assert dn2.src_path == "/home/deploy/deploy.sh"
+    assert dn2.dest_dir == "C:\\Users\\you\\Downloads\\sub"
+}
+
+// ---------------------------------------------------------------------------
+// Local listing from a temp dir
+// ---------------------------------------------------------------------------
+test "rep live sftp local listing maps entries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-lsftp-local")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "notes.md"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "deploy.sh"), std.bytes.of_str("#!/bin/sh"))?
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "skip.part"), std.bytes.of_str("part"))?
+        std.sys.Fs.create_dir(rep_sftp_local_join(dir.clone(), "sub"))?
+        let listing = rep_sftp_list_local_dir(dir.clone())
+        assert listing.ok
+        assert listing.entries.len() == 3u64
+        assert listing.entries[0u64].name == "sub"
+        assert listing.entries[0u64].kind == REP_FILE_DIR
+        assert listing.entries[0u64].size == 0u64
+        assert listing.entries[1u64].name == "deploy.sh"
+        assert listing.entries[1u64].kind == REP_FILE_SCRIPT
+        assert listing.entries[1u64].size == 9u64
+        assert listing.entries[1u64].modified.len() == 11u64
+        assert listing.entries[1u64].modified.byte(2u64) == 32u8 // "DD Mon YYYY"
+        assert listing.entries[1u64].modified.byte(6u64) == 32u8
+        assert listing.entries[2u64].name == "notes.md"
+        assert listing.entries[2u64].kind == REP_FILE_MARKDOWN
+        assert listing.entries[2u64].size == 5u64
+        // Missing directory fails with a readable text and no entries.
+        let missing = rep_sftp_list_local_dir(rep_sftp_local_join(dir.clone(), "nope"))
+        assert !missing.ok
+        assert missing.error_text == "not found"
+        assert missing.entries.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth resolution errors (no network)
+// ---------------------------------------------------------------------------
+test "rep live sftp auth resolution errors" {
+    provide { std.sys.Host } {
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.hosts.push(bloodterm.model.Host {
+            id: "h-pw",
+            label: "with-pw",
+            hostname: "10.0.0.1",
+            port: 22u16,
+            username: "dev",
+            auth_method: .Password,
+        })
+        s.hosts.push(bloodterm.model.Host {
+            id: "h-nopw",
+            label: "no-pw",
+            hostname: "10.0.0.2",
+            port: 22u16,
+            username: "dev",
+            auth_method: .Password,
+        })
+        s.hosts.push(bloodterm.model.Host {
+            id: "h-agent",
+            label: "agent-box",
+            hostname: "10.0.0.3",
+            port: 22u16,
+            username: "dev",
+            auth_method: .Agent,
+        })
+        s.hosts.push(bloodterm.model.Host {
+            id: "h-keyless",
+            label: "keyless",
+            hostname: "10.0.0.4",
+            port: 22u16,
+            username: "dev",
+            auth_method: .Key,
+        })
+
+        // Ephemeral tab (no host id) and a tab whose host no longer exists.
+        let eph = rep_live_tab_new(1u64, "", "dev@10.0.0.9", "10.0.0.9", 22u16, "dev")
+        let a0 = rep_live_sftp_resolve_auth(s, eph)
+        assert !a0.ok
+        assert a0.error == "Open a host session before browsing files."
+        let gone = rep_live_tab_new(2u64, "h-gone", "gone", "10.0.0.9", 22u16, "dev")
+        let a1 = rep_live_sftp_resolve_auth(s, gone)
+        assert !a1.ok
+        assert a1.error == "Open a host session before browsing files."
+
+        // Agent host.
+        let agent_tab = rep_live_tab_new(3u64, "h-agent", "agent-box", "10.0.0.3", 22u16, "dev")
+        let a2 = rep_live_sftp_resolve_auth(s, agent_tab)
+        assert !a2.ok
+        assert a2.error == "SSH agent authentication is not available in this build yet."
+
+        // Key auth with no key assigned.
+        let key_tab = rep_live_tab_new(4u64, "h-keyless", "keyless", "10.0.0.4", 22u16, "dev")
+        let a3 = rep_live_sftp_resolve_auth(s, key_tab)
+        assert !a3.ok
+        assert a3.error == "This host has no SSH key assigned. Edit the host to pick one."
+
+        // Missing vault data dir -> vault error mapped, no crash.
+        s.data_dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lsftp-missing-${bloodterm.model.now_millis()}"
+        let pw_tab = rep_live_tab_new(5u64, "h-pw", "with-pw", "10.0.0.1", 22u16, "dev")
+        let a4 = rep_live_sftp_resolve_auth(s, pw_tab.clone())
+        assert !a4.ok
+        assert a4.error == "Couldn't read or write the vault file."
+
+        // Temp vault: empty saved password vs. real saved password.
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lsftp-auth-${bloodterm.model.now_millis()}"
+        let v = new_rep_state()
+        rep_live_boot_at(mut v, dir.clone())
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        v.vault_id = res.vault_id.clone()
+        v.dek = res.dek
+        res.close()
+        v.mode = .Unlocked
+        let vs = rep_vault_session(v)
+        let hp = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "with-pw",
+                hostname: "10.0.0.1",
+                port: 22u16,
+                username: "dev",
+                auth_method: .Password,
+            },
+            "devpass",
+            false,
+        )?
+        let hnp = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "no-pw",
+                hostname: "10.0.0.2",
+                port: 22u16,
+                username: "dev",
+                auth_method: .Password,
+            },
+            "",
+            false,
+        )?
+        rep_live_reload(mut v)
+        let ok_tab = rep_live_tab_new(6u64, hp.id.clone(), "with-pw", "10.0.0.1", 22u16, "dev")
+        let a5 = rep_live_sftp_resolve_auth(v, ok_tab)
+        assert a5.ok
+        assert a5.target.hostname == "10.0.0.1"
+        assert a5.target.port == 22u16
+        assert a5.target.username == "dev"
+        assert a5.target.password == "devpass"
+        assert a5.target.private_key == ""
+        assert a5.target.auth is .Password
+        let np_tab = rep_live_tab_new(7u64, hnp.id.clone(), "no-pw", "10.0.0.2", 22u16, "dev")
+        let a6 = rep_live_sftp_resolve_auth(v, np_tab)
+        assert !a6.ok
+        assert a6.error == "No saved password for no-pw. Edit the host to add one."
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred connect failure + tick arming + snap guard
+// ---------------------------------------------------------------------------
+test "rep live sftp deferred connect failure and tick arming" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lsftp-vault-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        assert s.demo == false
+        assert s.sftp.connected == false
+        assert s.live_sftp.tab_id == 0u64
+        let res = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        s.vault_id = res.vault_id.clone()
+        s.dek = res.dek
+        res.close()
+        s.mode = .Unlocked
+        let vs = rep_vault_session(s)
+        let h = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "refused-box",
+                hostname: "127.0.0.1",
+                port: 1u16,
+                username: "dev",
+                auth_method: .Password,
+            },
+            "devpass",
+            false,
+        )?
+        rep_live_reload(mut s)
+        assert s.hosts.len() == 1u64
+        let tid = s.next_tab_id
+        s.next_tab_id += 1u64
+        s.tabs.push(rep_live_tab_new(
+            tid,
+            h.id.clone(),
+            "refused-box",
+            "127.0.0.1",
+            1u16,
+            "dev",
+        ))
+        s.active_tab = tid.to_i64()
+        s.focused_terminal = tid
+        s.overlay = .None
+        // Keep rep_live_persist from writing settings/workspace during the test.
+        s.settings_snapshot = rep_settings_encode(s.settings)
+        s.workspace_snapshot = rep_workspace_encode(s)
+
+        // Opening the Files dock queues the deferred connect (no blocking I/O on `.Cmd`).
+        // Effects: the 16 ms live tick plus the first 500 ms housekeeping timer (live unlocked).
+        let n1 = rep_lsftp_cmd(mut s, "files-action")
+        assert s.files_dock
+        assert s.view is .Terminal
+        assert s.sftp.connecting
+        assert s.sftp.connected == false
+        assert s.sftp.error == ""
+        assert s.live_sftp.pending_tab_id == tid
+        assert s.live_tick_armed
+        assert n1 == 2u64
+        // Local pane lists right away from USERPROFILE (drive segment first), no SSH needed.
+        assert s.sftp.local_path.len() > 0u64
+        assert s.sftp.local_path[0u64].ends_with(":")
+        assert rep_sftp_local_entries(s.sftp).len() >= 1u64
+
+        // The next tick runs the blocking connect: 127.0.0.1:1 is refused -> readable failure.
+        let n2 = rep_lsftp_tick(mut s)
+        assert !s.sftp.connecting
+        assert s.sftp.connected == false
+        assert s.sftp.error == "Couldn't connect to 127.0.0.1:1 (unreachable or timed out)."
+        assert s.live_sftp.pending_tab_id == 0u64
+        assert s.live_sftp.failed_valid
+        assert s.live_sftp.failed_tab == tid
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text
+            == "SFTP is not connected: Couldn't connect to 127.0.0.1:1 (unreachable or timed out)."
+        assert !s.live_tick_armed
+        assert n2 == 0u64
+
+        // A plain command does not retry the failed connect for the same tab.
+        let n3 = rep_lsftp_cmd(mut s, "sftp:aim-local")
+        assert !s.sftp.connecting
+        assert s.live_sftp.pending_tab_id == 0u64
+        assert s.toasts.len() == 1u64
+        assert n3 == 0u64
+
+        // Snap runs never arm or pump live SFTP work.
+        s.snap = true
+        s.live_sftp.failed_valid = false
+        let n4 = rep_lsftp_cmd(mut s, "sftp:refresh")
+        assert !s.live_tick_armed
+        assert !s.sftp.connecting
+        assert s.live_sftp.pending_tab_id == 0u64
+        assert n4 == 0u64
+        assert s.live_sftp.failed_valid == false
+        s.snap = false
+
+        // Explicit refresh clears the failed guard and queues a fresh deferred connect.
+        let n5 = rep_lsftp_cmd(mut s, "sftp:refresh")
+        assert s.sftp.connecting
+        assert s.live_sftp.pending_tab_id == tid
+        assert s.live_tick_armed
+        assert n5 == 1u64
+
+        let _ = try {
+            std.sys.Fs.remove_tree(dir.clone())?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local mkdir/rename/delete intents + live enqueue (no Tick -> no network)
+// ---------------------------------------------------------------------------
+test "rep live sftp local ops and live enqueue via commands" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let t = std.test.TempDir.with_prefix("bt-lsftp-ops")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "old.txt"), std.bytes.of_str("x"))?
+        std.sys.Fs.create_dir(rep_sftp_local_join(dir.clone(), "busy"))?
+        std.sys.Fs.write(
+            rep_sftp_local_join(rep_sftp_local_join(dir.clone(), "busy"), "inner.txt"),
+            std.bytes.of_str("y"),
+        )?
+
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.view = .Sftp
+        s.files_dock = false
+        s.settings_snapshot = rep_settings_encode(s.settings)
+        s.workspace_snapshot = rep_workspace_encode(s)
+        let tid = 1u64
+        s.tabs.push(rep_live_tab_new(tid, "", "box", "127.0.0.1", 1u16, "dev"))
+        s.active_tab = 1i64
+        s.focused_terminal = tid
+        s.next_tab_id = 2u64
+        s.sftp.active_side = REP_SIDE_LOCAL
+        s.sftp.local_path = rep_sftp_local_segs_from_abs(dir.clone())
+        s.live_sftp.local_ready = true
+        s.live_sftp.local_listed = ""
+
+        // Refresh lists the local temp dir through the pump (local Fs only; no Tick -> no SSH).
+        // Effects: the deferred-connect tick plus the first 500 ms housekeeping timer.
+        let c1 = rep_lsftp_cmd(mut s, "sftp:refresh")
+        assert c1 == 2u64
+        assert s.sftp.connecting // deferred connect queued for the next tick
+        assert s.live_tick_armed
+        let local = rep_sftp_local_entries(s.sftp)
+        assert local.len() == 2u64
+        assert local[0u64].name == "busy"
+        assert local[0u64].kind == REP_FILE_DIR
+        assert local[1u64].name == "old.txt"
+        assert local[1u64].kind == REP_FILE_MARKDOWN
+
+        // Synchronous validation still runs in the handler (duplicate name, case-insensitive).
+        let _ = rep_lsftp_cmd(mut s, "sftp:new-folder")
+        assert s.sftp.folder_open
+        rep_edit(mut s, "sftp:folder-input", "OLD.TXT")
+        let _ = rep_lsftp_cmd(mut s, "submit:sftp:folder-input")
+        assert s.sftp.folder_error == "A folder or file with this name already exists."
+        assert s.sftp.folder_open
+        assert rep_sftp_local_entries(s.sftp).len() == 2u64
+
+        // Local mkdir intent executes in the same update's pump pass, closes the bar and re-lists.
+        rep_edit(mut s, "sftp:folder-input", "fresh")
+        let _ = rep_lsftp_cmd(mut s, "submit:sftp:folder-input")
+        assert s.sftp.folder_open == false
+        assert s.sftp.folder_error == ""
+        assert std.sys.Fs.exists(rep_sftp_local_join(dir.clone(), "fresh")) ?? false
+        assert rep_lsftp_last_toast(s) == "Folder created"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        let after_mk = rep_sftp_local_entries(s.sftp)
+        assert after_mk.len() == 3u64
+        assert after_mk[0u64].name == "busy"
+        assert after_mk[1u64].name == "fresh"
+        assert after_mk[2u64].name == "old.txt"
+
+        // Local mkdir failure (parent vanished) keeps the inline bar open with a readable error.
+        std.sys.Fs.remove_tree(rep_sftp_local_join(dir.clone(), "fresh"))?
+        s.sftp.folder_open = true
+        s.sftp.folder_edit = "child".clone()
+        s.live_sftp.local_ops.push(RepLiveSftpOp {
+            kind: REP_LSFTP_OP_MKDIR,
+            side: REP_SIDE_LOCAL,
+            dir: rep_sftp_local_join(dir.clone(), "no-such-parent"),
+            name: "child".clone(),
+            from: "",
+            is_dir: true,
+        })
+        let _ = rep_lsftp_cmd(mut s, "noop")
+        assert s.sftp.folder_error == "Couldn't create folder: not found"
+        assert s.sftp.folder_open
+        let _ = rep_lsftp_cmd(mut s, "sftp:inline-cancel")
+        assert s.sftp.folder_open == false
+        let _ = rep_lsftp_cmd(mut s, "sftp:refresh")
+        let e1 = rep_sftp_local_entries(s.sftp)
+        assert e1.len() == 2u64 // busy, old.txt
+
+        // Local rename: duplicate validation is synchronous, success renames + retypes + re-lists.
+        let _ = rep_lsftp_cmd(mut s, "sftp:row-local:1")
+        assert s.sftp.local_sel == "old.txt"
+        let _ = rep_lsftp_cmd(mut s, "sftp:rename")
+        assert s.sftp.rename_open
+        rep_edit(mut s, "sftp:rename-input", "busy")
+        let _ = rep_lsftp_cmd(mut s, "submit:sftp:rename-input")
+        assert s.sftp.rename_error == "An item with this name already exists."
+        assert s.sftp.rename_open
+        rep_edit(mut s, "sftp:rename-input", "new.md")
+        let _ = rep_lsftp_cmd(mut s, "submit:sftp:rename-input")
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+        assert !(std.sys.Fs.exists(rep_sftp_local_join(dir.clone(), "old.txt")) ?? true)
+        assert std.sys.Fs.exists(rep_sftp_local_join(dir.clone(), "new.md")) ?? false
+        assert s.sftp.local_sel == "new.md"
+        assert rep_lsftp_last_toast(s) == "Renamed to “new.md”"
+        let after_rn = rep_sftp_local_entries(s.sftp)
+        assert after_rn.len() == 2u64
+        assert after_rn[0u64].name == "busy"
+        assert after_rn[1u64].name == "new.md"
+        assert after_rn[1u64].kind == REP_FILE_MARKDOWN
+
+        // Local rename failure (source removed on disk after listing) keeps the bar open.
+        std.sys.Fs.remove(rep_sftp_local_join(dir.clone(), "new.md"))?
+        let _ = rep_lsftp_cmd(mut s, "sftp:rename")
+        assert s.sftp.rename_open
+        assert s.sftp.rename_from == "new.md"
+        rep_edit(mut s, "sftp:rename-input", "gone.md")
+        let _ = rep_lsftp_cmd(mut s, "submit:sftp:rename-input")
+        assert s.sftp.rename_open
+        assert s.sftp.rename_error == "Couldn't rename: not found"
+        let _ = rep_lsftp_cmd(mut s, "sftp:inline-cancel")
+        assert s.sftp.rename_open == false
+        assert s.sftp.rename_error == ""
+        let _ = rep_lsftp_cmd(mut s, "sftp:refresh")
+        assert rep_sftp_local_entries(s.sftp).len() == 1u64 // busy only
+
+        // Local delete of a file succeeds; deleting a non-empty dir fails with a danger toast.
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "del.txt"), std.bytes.of_str("z"))?
+        let _ = rep_lsftp_cmd(mut s, "sftp:refresh")
+        let e2 = rep_sftp_local_entries(s.sftp)
+        assert e2.len() == 2u64
+        let _ = rep_lsftp_cmd(mut s, "sftp:row-local:1")
+        assert s.sftp.local_sel == "del.txt"
+        let _ = rep_lsftp_cmd(mut s, "sftp:delete")
+        assert !(std.sys.Fs.exists(rep_sftp_local_join(dir.clone(), "del.txt")) ?? true)
+        assert s.sftp.local_sel == ""
+        assert rep_lsftp_last_toast(s) == "Deleted “del.txt”"
+        let _ = rep_lsftp_cmd(mut s, "sftp:row-local:0")
+        assert s.sftp.local_sel == "busy"
+        let _ = rep_lsftp_cmd(mut s, "sftp:delete")
+        assert std.sys.Fs.exists(rep_sftp_local_join(dir.clone(), "busy")) ?? false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lsftp_last_toast(s) == "Couldn't delete “busy”: directory not empty"
+
+        // Live enqueue (upload): real total = file size, exact source/dest paths, Active row.
+        std.sys.Fs.write(rep_sftp_local_join(dir.clone(), "up.txt"), std.bytes.of_str("12345"))?
+        let _ = rep_lsftp_cmd(mut s, "sftp:refresh")
+        let e3 = rep_sftp_local_entries(s.sftp)
+        assert e3.len() == 2u64
+        assert e3[0u64].name == "busy"
+        assert e3[1u64].name == "up.txt"
+        let _ = rep_lsftp_cmd(mut s, "sftp:row-local:1")
+        assert s.sftp.local_sel == "up.txt"
+        let _ = rep_lsftp_cmd(mut s, "sftp:aim-local")
+        let x0 = s.sftp.transfers.len()
+        let _ = rep_lsftp_cmd(mut s, "sftp:upload")
+        assert s.sftp.transfers.len() == x0 + 1u64
+        let up = s.sftp.transfers[x0].clone()
+        assert up.live
+        assert up.id == 1u64
+        assert up.name == "up.txt"
+        assert up.dir == REP_XFER_UPLOAD
+        assert up.dest_side == REP_SIDE_REMOTE
+        assert up.total == 5u64
+        assert up.done == 0.0
+        assert up.speed == 0.0
+        assert up.status == REP_XFER_ACTIVE
+        assert up.src_path == rep_sftp_local_join(dir.clone(), "up.txt")
+        assert up.dest_dir == "/"
+        assert rep_lsftp_last_toast(s) == "Uploading “up.txt” → /"
+        // The fake demo tick never advances live rows.
+        rep_sftp_tick(mut s, 1000.0)
+        assert s.sftp.transfers[x0].status == REP_XFER_ACTIVE
+        assert s.sftp.transfers[x0].done == 0.0
+        // Cancel marks the live row Cancelled (the pump skips non-Active rows).
+        let _ = rep_lsftp_cmd(mut s, "sftp:cancel:${up.id}")
+        assert s.sftp.transfers[x0].status == REP_XFER_CANCELLED
+
+        // Live enqueue (download) from a cached remote listing uses the real remote/local paths.
+        s.sftp.remote_path = ["home".clone(), "deploy".clone()]
+        s.sftp.remote_dirs.insert("/home/deploy", [
+            RepFileEntry {
+                name: "deploy.sh".clone(),
+                kind: REP_FILE_SCRIPT,
+                size: 4182u64,
+                modified: "20 Dec 2026".clone(),
+            },
+        ])
+        s.sftp.remote_sel = "deploy.sh"
+        s.sftp.active_side = REP_SIDE_REMOTE
+        let _ = rep_lsftp_cmd(mut s, "sftp:download")
+        assert s.sftp.transfers.len() == x0 + 2u64
+        let dn = s.sftp.transfers[x0 + 1u64].clone()
+        assert dn.live
+        assert dn.name == "deploy.sh"
+        assert dn.dir == REP_XFER_DOWNLOAD
+        assert dn.dest_side == REP_SIDE_LOCAL
+        assert dn.total == 4182u64
+        assert dn.done == 0.0
+        assert dn.status == REP_XFER_ACTIVE
+        assert dn.src_path == "/home/deploy/deploy.sh"
+        assert dn.dest_dir == rep_sftp_local_abs(s.sftp.local_path.clone())
+        assert rep_lsftp_last_toast(s).starts_with("Downloading “deploy.sh” → ")
+    }
+}

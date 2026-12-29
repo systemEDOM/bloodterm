@@ -1,0 +1,168 @@
+/// Replica app actions: onboarding/unlock/lock/reset and `cmdAuth` (app.cpp:466-544, auth.cpp:415-454).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Auth (`app.cpp:466-544`, `auth.cpp:415-454`)
+// ---------------------------------------------------------------------------
+fn rep_enter_unlocked(mut s: RepState) {
+    s.mode = .Unlocked
+    s.overlay = .None
+    s.view = .Terminal
+    if s.tabs.is_empty() {
+        let hi = rep_host_index_by_label(s, "prod-web-01")
+        if hi >= 0i64 {
+            let _tab_id = rep_connect_host_demo(mut s, hi.to_u64(), true, false)
+        }
+    }
+}
+
+fn rep_submit_onboarding(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let bad = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    if bloodterm.model.char_count(s.onb_pw) < 10u64 {
+        s.onb_pw_err = "Use at least 10 characters for your master password."
+        bad = true
+    }
+    if s.onb_pw != s.onb_pw2 {
+        s.onb_confirm_err = "Passwords don't match."
+        bad = true
+    }
+    if bad {
+        return
+    }
+    if !s.demo {
+        // Live backend: create the real vault (see rlive.blood for copy/toasts).
+        rep_live_submit_onboarding(mut s)
+        return
+    }
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    rep_enter_unlocked(mut s)
+    // Visible brand string uses BloodTerm (demo fixtures/data strings keep their CppTerm values).
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Local vault created — welcome to BloodTerm")
+}
+
+fn rep_submit_unlock(mut s: RepState) needs { std.sys.Fs } {
+    if s.locked_pw.is_empty() {
+        s.locked_err = "Enter your master password."
+        return
+    }
+    if !s.demo {
+        // Live backend: unlock the real vault.
+        rep_live_submit_unlock(mut s)
+        return
+    }
+    if s.locked_pw != REP_DEMO_PASSWORD {
+        s.locked_err = "That password doesn't match this vault. Check it and try again."
+        return
+    }
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    rep_enter_unlocked(mut s)
+}
+
+/// `lock-vault`: demo (`app.cpp:526-544`) honours `settings.lock_disconnects`; live
+/// (`enterLocked(explicit=true)`) always clears sessions and removes the device-unlock key.
+fn rep_lock_vault(mut s: RepState) needs { std.sys.Clock, std.sys.Fs, bloodterm.WinSys } {
+    if !s.demo {
+        rep_live_lock_vault(mut s)
+        return
+    }
+    s.overlay = .None
+    s.mode = .Locked
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    if s.settings.lock_disconnects {
+        s.tabs = []
+        s.active_tab = -1i64
+        s.split_tab = -1i64
+        s.focused_terminal = 0u64
+        s.focus_pane = 0u8
+        s.view = .Terminal
+        s.files_dock = false
+    }
+}
+
+fn rep_reset_auth(mut s: RepState, onboarding: bool) {
+    if onboarding {
+        s.onb_pw = ""
+        s.onb_pw2 = ""
+        s.onb_remember = true
+        s.onb_show = false
+        s.onb_pw_err = ""
+        s.onb_confirm_err = ""
+    } else {
+        s.locked_pw = ""
+        s.locked_err = ""
+        s.locked_show = false
+    }
+}
+
+fn rep_cmd_auth(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "auth:to-locked" {
+        s.mode = .Locked
+        rep_reset_auth(mut s, false)
+        rep_reset_auth(mut s, true)
+        return true
+    }
+    if id == "auth:to-onboarding" {
+        s.mode = .Onboarding
+        rep_reset_auth(mut s, true)
+        rep_reset_auth(mut s, false)
+        return true
+    }
+    if id == "onboarding-show" || id == "onboarding-show-2" {
+        s.onb_show = !s.onb_show
+        return true
+    }
+    if id == "onboarding-remember" {
+        // C++: toggled in live mode only; demo keeps the switch on and swallows the click.
+        if !s.demo {
+            s.onb_remember = !s.onb_remember
+        }
+        return true
+    }
+    if id == "onboarding-submit" || id == "submit:onboarding-password" || id == "submit:onboarding-confirm" {
+        rep_submit_onboarding(mut s)
+        return true
+    }
+    if id == "locked-show" {
+        s.locked_show = !s.locked_show
+        return true
+    }
+    if id == "locked-unlock" || id == "submit:locked-password" {
+        rep_submit_unlock(mut s)
+        return true
+    }
+    if id == "locked-unlock-device" {
+        // Demo: no device unlock; live: unlock via the Windows Credential Manager key.
+        if !s.demo {
+            rep_live_unlock_device(mut s)
+        }
+        return true
+    }
+    false
+}

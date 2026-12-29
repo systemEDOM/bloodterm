@@ -1,0 +1,52 @@
+/// Replica host-key dialogs (CppTerm `src/ui/hostkey.cpp:31-198`): scrim + centred dialog with no
+/// header close button. Trust-on-first-use (`!mismatch`): 560 px wide, Shield tile, "Unknown host
+/// key", "First connection" Accent badge, BODY paragraph, fingerprint card (label, Neutral type
+/// badge, MONO_MEDIUM fingerprint, Ghost Copy button `hostkey:copy-fp`), Warning note and
+/// Cancel Secondary / Trust and connect Primary (`hostkey:cancel`, `hostkey:trust`). Mismatch:
+/// 640 px wide with `danger@60%` border, Warning tile, "Host key has changed", "Connection
+/// blocked" Danger badge, 3-line paragraph, two fingerprint cards (trusted previously, muted and
+/// no copy; presented now, danger soft fill + Danger badge + copy), the `hostkey:ack` switch row
+/// and the status + Cancel Secondary / Replace trusted key Danger (enabled only when acked).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry (`paintHostKey` 96-198)
+// ---------------------------------------------------------------------------
+
+pub fn rep_host_key_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let hk = s.host_key
+    let sub = "${hk.host_label} · ${hk.target}"
+    let head_h = 46.0
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-hk-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-hk-scrim", t, .Some(.Cmd("overlay:scrim")))
+        if !hk.mismatch {
+            rep_hk_tofu(hk.fingerprint.clone(), hk.key_type.clone(), sub, head_h, vw, vh, t, mut v)
+        } else {
+            rep_hk_mismatch(
+                hk.fingerprint.clone(),
+                hk.key_type.clone(),
+                hk.trusted_fp.clone(),
+                hk.trusted_type.clone(),
+                hk.ack,
+                sub,
+                head_h,
+                vw,
+                vh,
+                t,
+                mut v,
+            )
+        }
+    }
+    // Esc = Cancel: declines the key (with the same toast as the Cancel button) instead of
+    // leaving the dialog open or silently dismissing it.
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("hostkey:cancel"))
+}

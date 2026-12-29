@@ -1,0 +1,124 @@
+/// Replica Snippets overlay (CppTerm `src/ui/snippets.cpp`): scrim + 900x600 dialog (skipped to a
+/// scrim-only swallow hit when `dw < 320 || dh < 220`), shared dialog header, left 276 px list
+/// column on `t.bg` (bottom-left corner rounded, 1 px hairline_soft right edge), right editor
+/// column with caption / Name / Command / Description / info strip / run-confirm bar, and the
+/// 53 px footer with Delete / Paste / Run / Save snippet or the delete confirmation strip.
+///
+/// Inputs:
+/// - `snippets:name` and `snippets:description` use `rep_field` (engine single-line field).
+/// - `snippets:command` uses `rep_text_area` (mono 112 px). `RepTextEdit` messages are folded
+///   into `.Edit("snippets:command", value)` with `rep_text_apply` (append / backspace / newline
+///   model). `RepState` has no focus flag, so the area never draws the focus ring or caret;
+///   typing still works once the area is clicked (pointer Down moves keyboard focus to it).
+/// - CppTerm's custom clipped scroll areas map to `v.scroll` (no scrollbar, like CppTerm).
+/// - The dialog outline is re-stroked over the footer (`snippets.cpp:449`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry: scrim + centered panel (`paintSnippetsImpl` 177-450)
+// ---------------------------------------------------------------------------
+
+pub fn rep_snippets_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(900.0, vw - 40.0)
+    let dh = std.num.min<f32>(600.0, vh - 40.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-snippets-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-snippets-scrim", t, .Some(.Cmd("overlay:scrim")))
+        if dw < 320.0 || dh < 220.0 {
+            // Small-window guard: scrim only; swallow clicks so the scrim does not close it.
+            v.col("snippets-dialog-guard", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                v.on_click(.Cmd("snippets:dialog"))
+            }
+        } else {
+            v.col("rep-snippets-anchor", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: dx,
+                    top: dy,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_snippets_panel(s, t, dw, dh, mut v)
+            }
+        }
+    }
+    // Esc peels back the innermost confirmation bar first (delete confirm, then run confirm);
+    // with no confirmation pending it closes the snippets overlay.
+    if s.snippet.confirm_delete {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("snippet:delete-cancel"))
+    } else if s.snippet.run_confirm {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("snippet:run-cancel"))
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    }
+}
+
+fn rep_snippets_panel(s: RepState, t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let subtitle = "Reusable commands you can paste into or run in the focused session."
+    let header_h = rep_dialog_header_h(mut v, subtitle, dw)
+    let footer_h = 1.0 + 12.0 + 28.0 + 12.0
+    let body_h = std.num.max<f32>(0.0, dh - header_h - footer_h)
+    let left_w = 276.0
+    let right_w = dw - left_w
+    rep_dialog_box(mut v, "snippets:dialog", dw, dh, t, false) { mut v =>
+        v.on_click(.Cmd("snippets:dialog"))
+        v.stack("sn-inner", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(dh),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("sn-flow", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                gap: 0.0,
+            }) { mut v =>
+                rep_dialog_header(
+                    mut v,
+                    "sn-header",
+                    "Snippets",
+                    subtitle,
+                    dw,
+                    t,
+                    .Some(.Cmd("overlay:close")),
+                )
+                v.row("sn-body", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(body_h),
+                    gap: 0.0,
+                    align: .Start,
+                }) { mut v =>
+                    rep_sn_left(s, t, left_w, body_h, mut v)
+                    rep_sn_editor(s, t, right_w, body_h, mut v)
+                }
+                rep_sn_footer(s, t, dw, footer_h, mut v)
+            }
+            // Outline re-stroked over the footer and the left column (`snippets.cpp:449`).
+            v.rect("sn-outline", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                style: v.style(ui.Style {
+                    radius: theme.R_XL,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.overlay_border, t.panel)),
+                }),
+            })
+        }
+    }
+}

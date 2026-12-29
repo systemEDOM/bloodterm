@@ -1,0 +1,556 @@
+/// Replica overlay command handlers: import/export (submit/preview/apply/confirm/cmd;
+/// ie.cpp:953-1178, 1291-1392).
+namespace bloodterm
+
+/// Kind string of `s.forwards[ix]` (helper for `fwd:edit:`).
+fn rep_fw_kind_string(s: RepState, ix: u64) -> str {
+    if s.forwards[ix].kind is .Remote {
+        "remote"
+    } else if s.forwards[ix].kind is .Dynamic {
+        "dynamic"
+    } else {
+        "local"
+    }
+}
+
+// ===========================================================================
+// 6. IMPORT / EXPORT (ie.cpp:953-1178, 1291-1392; live: live.cpp:1669-1790)
+// ===========================================================================
+
+/// Shared export-form validation (`liveDoExport` validation half): clears `export_errors`,
+/// fills name/ack/password errors and returns true when the form is ready to export.
+/// `empty_confirm_errors` keeps the demo rule that an empty confirm field is reported as
+/// "Passwords don't match." even while the password field is also empty; live matches
+/// `liveDoExport` (`exportPw != exportPw2` only).
+fn rep_ie_export_validate(mut s: RepState, empty_confirm_errors: bool) -> bool {
+    let name = s.ie.export_name.trim().clone()
+    s.ie.export_errors = RepIeErrors {}
+    let bad = false
+    if name.is_empty() {
+        s.ie.export_errors.name = "Name the export file."
+        bad = true
+    } else if name.len() < 10u64 || !name.ends_with(".bloodterm") {
+        s.ie.export_errors.name = "Export files end in .bloodterm."
+        bad = true
+    }
+    if s.ie.export_plain {
+        if !s.ie.export_ack {
+            s.ie.export_errors.ack = "Confirm that you understand the file will be readable."
+            bad = true
+        }
+    } else {
+        if bloodterm.model.char_count(s.ie.export_pw.clone()) < 10u64 {
+            s.ie.export_errors.pw = "Use at least 10 characters for the export password."
+            bad = true
+        }
+        if s.ie.export_pw2 != s.ie.export_pw || (empty_confirm_errors && s.ie.export_pw2.is_empty()) {
+            s.ie.export_errors.confirm = "Passwords don't match."
+            bad = true
+        }
+    }
+    !bad
+}
+
+/// Demo export submit: keeps the in-memory demo flow (validation + ready state/toast; no
+/// file is written).
+fn rep_ie_export_submit(mut s: RepState) {
+    let name = s.ie.export_name.trim().clone()
+    if !rep_ie_export_validate(mut s, true) {
+        return
+    }
+    s.ie.export_name = name
+    s.ie.export_done = true
+    s.ie.export_pw = ""
+    s.ie.export_pw2 = ""
+    if s.ie.export_plain {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Plain-text export ready")
+    } else {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Encrypted export ready")
+    }
+}
+
+/// Builds the export envelope for the current live state (`liveDoExport` build half). On
+/// failure toasts `Export failed: <reason>` (danger) and returns .None.
+fn rep_live_export_payload(mut s: RepState) -> Option<str> needs {
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    match (try bloodterm.vault.rep_export_build_session(
+        rep_vault_session(s),
+        s.ie.export_plain,
+        s.ie.export_pw.clone(),
+    )) {
+        .Ok(text) => .Some(text)
+        .Err(e) => {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Export failed: ${rep_vault_error_text(e)}")
+            .None
+        }
+    }
+}
+
+/// Writes a built export `payload` to `path` (appending `.bloodterm` when missing), then
+/// marks the export done, clears the password fields and toasts success (`liveDoExport`
+/// destination + success half). Returns true on success; a write failure toasts a danger
+/// message and leaves `export_done` / `export_path` unchanged.
+fn rep_live_export_write(mut s: RepState, path: str, payload: str) -> bool needs { std.sys.Fs } {
+    let out_path = if path.ends_with(".bloodterm") {
+        path.clone()
+    } else {
+        "${path}.bloodterm"
+    }
+    let write_ok = match (try std.sys.Fs.write(out_path.clone(), std.bytes.of_str(payload))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !write_ok {
+        rep_push_toast(mut s, REP_TOAST_DANGER, "Export failed: couldn't write ${out_path}")
+        return false
+    }
+    s.ie.export_path = out_path
+    s.ie.export_done = true
+    if s.ie.export_plain {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Plain-text export ready")
+    } else {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Encrypted export ready")
+    }
+    s.ie.export_pw = ""
+    s.ie.export_pw2 = ""
+    true
+}
+
+/// Builds the export envelope and writes it to `path` (`rep_live_export_payload` +
+/// `rep_live_export_write`). Tests call this directly instead of opening the save dialog.
+fn rep_live_export_to_path(mut s: RepState, path: str) -> bool needs {
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    let payload = match rep_live_export_payload(mut s) {
+        .Some(text) => text
+        .None => return false
+    }
+    rep_live_export_write(mut s, path, payload)
+}
+
+/// Live export submit (`liveDoExport`): validate the form, build the envelope, open the
+/// native Save dialog with the trimmed name, then write through `rep_live_export_write`.
+/// Cancel leaves the form (and password fields) untouched and toasts "Export cancelled".
+fn rep_live_export_submit(mut s: RepState) needs {
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if !rep_ie_export_validate(mut s, false) {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Check the highlighted export fields")
+        return
+    }
+    let name = s.ie.export_name.trim().clone()
+    s.ie.export_name = name.clone()
+    let payload = match rep_live_export_payload(mut s) {
+        .Some(text) => text
+        .None => return
+    }
+    let path = win_save_file_dialog(name)
+    if path.is_empty() {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Export cancelled")
+        return
+    }
+    let _ = rep_live_export_write(mut s, path, payload)
+}
+
+fn rep_ie_import_preview(mut s: RepState) {
+    if s.ie.import_file == 0u8 {
+        if s.ie.import_pw.is_empty() {
+            s.ie.import_error = "Enter the export password to decrypt this file."
+            return
+        }
+        if s.ie.import_pw != REP_DEMO_PASSWORD {
+            s.ie.import_error = "That password didn't decrypt this file. Check it and try again."
+            return
+        }
+    }
+    s.ie.import_error = ""
+    s.ie.import_conflict_keep = false
+    s.ie.import_stage = 1u8
+    s.ie.import_has_done = false
+}
+
+/// `ieApplyDemoImport` (ie.cpp:1004-1172): applies the fixed demo import records when
+/// `import_conflict_keep` is set. Returns false when still blocked or already applied.
+fn rep_ie_apply_demo_import(mut s: RepState) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if !s.ie.import_conflict_keep || s.ie.import_has_done {
+        return false
+    }
+    let stamp = rep_now_ms()
+    // Group id by exact name.
+    let def_group = rep_group_id_by_name(s, "Production")
+    let stage_group = rep_group_id_by_name(s, "Staging")
+    let data_group = rep_group_id_by_name(s, "Data")
+    let prod_key = rep_key_id_by_name(s, "prod-deploy")
+    rep_ie_add_host(
+        mut s,
+        "edge-cache-01",
+        "10.24.8.60",
+        "deploy",
+        "key",
+        prod_key.clone(),
+        def_group,
+        ["cache", "edge"],
+        "Edge cache imported from cppterm-export-2026-12-25.",
+        stamp,
+    )
+    rep_ie_add_host(
+        mut s,
+        "queue-worker-02",
+        "10.24.8.61",
+        "deploy",
+        "key",
+        prod_key.clone(),
+        stage_group,
+        ["queue", "worker"],
+        "Queue worker imported from cppterm-export-2026-12-25.",
+        stamp,
+    )
+    rep_ie_add_host(
+        mut s,
+        "dev-sandbox",
+        "10.24.50.7",
+        "dev",
+        "password",
+        "",
+        data_group,
+        ["sandbox"],
+        "Development sandbox imported from cppterm-export-2026-12-25.",
+        stamp,
+    )
+    // Replaced host: identity stays, notes updated from the file.
+    let hi = 0u64
+    while hi < s.hosts.len() {
+        if s.hosts[hi].label == "staging-api" {
+            s.hosts[hi].notes = "Staging runs the same compose stack as production, one release ahead. Updated from import."
+            s.hosts[hi].updated_at = stamp
+            break
+        }
+        hi += 1u64
+    }
+    rep_ie_add_key(mut s, "imported-cache", "cache@laptop", stamp)
+    rep_ie_add_key(mut s, "imported-worker", "worker@laptop", stamp)
+    rep_ie_add_known(mut s, "10.24.8.60", 22u16, stamp)
+    rep_ie_add_known(mut s, "10.24.8.61", 22u16, stamp)
+    // Snippet: one new.
+    let has_tls = false
+    for sn in s.snippets {
+        if sn.name == "Check TLS certificate expiry" {
+            has_tls = true
+        }
+    }
+    if !has_tls {
+        let sid = rep_new_id()
+        s.snippets.push(bloodterm.model.Snippet {
+            id: sid,
+            name: "Check TLS certificate expiry",
+            command: "echo | openssl s_client -connect $$HOST:443 2>/dev/null | openssl x509 -noout -dates",
+            description: "Read the notBefore and notAfter dates of a TLS certificate.",
+            created_at: stamp,
+            updated_at: stamp,
+        })
+    }
+    // Port forward: one new rule on the imported edge cache.
+    let has_preview = false
+    for fw in s.forwards {
+        if fw.name == "Preview site" {
+            has_preview = true
+        }
+    }
+    let edge_idx = rep_host_index_by_label(s, "edge-cache-01")
+    if !has_preview && edge_idx >= 0i64 {
+        let edge_id = s.hosts[edge_idx.to_u64()].id.clone()
+        let fid = rep_new_id()
+        s.forwards.push(bloodterm.model.PortForward {
+            id: fid,
+            host_id: edge_id,
+            name: "Preview site",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 4321u16,
+            target_host: "localhost",
+            target_port: 4321u16,
+            auto_start: false,
+            created_at: stamp,
+            updated_at: stamp,
+        })
+    }
+    s.ie.import_report = RepImportReport {
+        hosts_added: 3u64,
+        hosts_replaced: 1u64,
+        keys_added: 2u64,
+        known_added: 2u64,
+        known_conflict_skipped: true,
+        snippets_added: 1u64,
+        snippets_replaced: 1u64,
+        forwards_added: 1u64,
+        skipped: 4u64,
+    }
+    s.ie.import_has_done = true
+    true
+}
+
+fn rep_group_id_by_name(s: RepState, name: str) -> str {
+    let i = 0u64
+    while i < s.groups.len() {
+        if s.groups[i].name == name {
+            return s.groups[i].id.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn rep_key_id_by_name(s: RepState, name: str) -> str {
+    let i = 0u64
+    while i < s.keys.len() {
+        if s.keys[i].name == name {
+            return s.keys[i].id.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn rep_ie_add_host(
+    mut s: RepState,
+    label: str,
+    hostname: str,
+    user: str,
+    auth: str,
+    key_id: str,
+    group_id: str,
+    tags: Vec<str>,
+    notes: str,
+    stamp: i64,
+) needs { std.sys.Random, std.sys.Clock } {
+    let exists = false
+    for h in s.hosts {
+        if h.label == label {
+            exists = true
+        }
+    }
+    if exists {
+        return
+    }
+    let hid = rep_new_id()
+    s.hosts.push(bloodterm.model.Host {
+        id: hid,
+        label: label.clone(),
+        hostname: hostname.clone(),
+        port: 22u16,
+        username: user.clone(),
+        auth_method: bloodterm.model.AuthMethod.from_str(auth.clone()),
+        key_id: key_id.clone(),
+        group_id: group_id.clone(),
+        tags: tags.clone(),
+        favorite: false,
+        notes: notes.clone(),
+        created_at: stamp,
+        updated_at: stamp,
+    })
+}
+
+fn rep_ie_add_key(mut s: RepState, name: str, comment: str, stamp: i64) needs {
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let exists = false
+    for k in s.keys {
+        if k.name == name {
+            exists = true
+        }
+    }
+    if exists {
+        return
+    }
+    let fp = rep_synth_fingerprint("import-${name}")
+    let kid = rep_new_id()
+    let pub_key = rep_synth_public_key("ssh-ed25519", fp.clone(), comment)
+    s.keys.push(bloodterm.model.SshKey {
+        id: kid,
+        name: name.clone(),
+        key_type: "ssh-ed25519",
+        fingerprint_sha256: fp,
+        public_key: pub_key,
+        has_passphrase: false,
+        created_at: stamp,
+        updated_at: stamp,
+    })
+}
+
+fn rep_ie_add_known(mut s: RepState, hostname: str, port: u16, stamp: i64) needs {
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let i = 0u64
+    while i < s.known.len() {
+        if s.known[i].port == port && s.known[i].hostname == hostname {
+            return
+        }
+        i += 1u64
+    }
+    let seed = "${hostname}:${port}"
+    let fp = rep_synth_fingerprint(seed.clone())
+    let kid = rep_new_id()
+    let pub_key = rep_synth_public_key("ssh-ed25519", fp.clone(), seed)
+    s.known.push(bloodterm.model.KnownHost {
+        id: kid,
+        hostname: hostname.clone(),
+        port,
+        key_type: "ssh-ed25519",
+        public_key: pub_key,
+        fingerprint_sha256: fp,
+        added_at: stamp,
+    })
+}
+
+fn rep_ie_import_confirm(mut s: RepState) needs { std.sys.Clock, std.sys.Random } {
+    if rep_ie_apply_demo_import(mut s) {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Import complete — 11 items applied, 1 trusted key kept")
+    }
+}
+
+fn rep_cmd_import_export(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if !(s.overlay is .ImportExport) {
+        return false
+    }
+    if id == "ie:dialog" {
+        return true
+    }
+    if id == "ie:tab:0" || id == "ie:tab:1" {
+        let want: u8 = if id == "ie:tab:1" {
+            1u8
+        } else {
+            0u8
+        }
+        if s.ie.tab != want {
+            s.ie.tab = want
+            s.ie.export_errors = RepIeErrors {}
+            s.ie.import_error = ""
+            if want == 1u8 {
+                s.ie.import_pw = ""
+                s.ie.import_stage = 0u8
+                s.ie.import_has_done = false
+                s.ie.import_report = RepImportReport {}
+                s.ie.import_conflict_keep = false
+            } else {
+                s.ie.export_done = false
+            }
+        }
+        return true
+    }
+    if id == "ie:mode-encrypted" {
+        s.ie.export_plain = false
+        s.ie.export_errors = RepIeErrors {}
+        return true
+    }
+    if id == "ie:mode-plain" {
+        s.ie.export_plain = true
+        s.ie.export_errors = RepIeErrors {}
+        s.ie.export_done = false
+        return true
+    }
+    if id == "ie:export-ack" {
+        s.ie.export_ack = !s.ie.export_ack
+        s.ie.export_errors.ack = ""
+        return true
+    }
+    if id == "submit:ie:export-pw" || id == "submit:ie:export-pw2" || id == "submit:ie:export-name" {
+        if s.ie.tab == 0u8 && !s.ie.export_done {
+            if s.demo {
+                rep_ie_export_submit(mut s)
+            } else {
+                rep_live_export_submit(mut s)
+            }
+        }
+        return true
+    }
+    if id == "ie:export-submit" {
+        if !s.ie.export_done {
+            if s.demo {
+                rep_ie_export_submit(mut s)
+            } else {
+                rep_live_export_submit(mut s)
+            }
+        }
+        return true
+    }
+    if id == "ie:export-another" {
+        s.ie.export_done = false
+        s.ie.export_pw = ""
+        s.ie.export_pw2 = ""
+        s.ie.export_errors = RepIeErrors {}
+        s.ie.export_plain = false
+        s.ie.export_ack = false
+        return true
+    }
+    if id == "ie:file-encrypted" || id == "ie:file-plain" {
+        s.ie.import_file = if id == "ie:file-encrypted" {
+            0u8
+        } else {
+            1u8
+        }
+        s.ie.import_error = ""
+        s.ie.import_stage = 0u8
+        s.ie.import_has_done = false
+        s.ie.import_report = RepImportReport {}
+        s.ie.import_conflict_keep = false
+        return true
+    }
+    if id == "ie:import-preview" {
+        if !s.demo {
+            s.ie.import_error = "Importing export files isn't available in this build yet."
+            return true
+        }
+        if s.ie.tab == 1u8 && !s.ie.import_has_done {
+            rep_ie_import_preview(mut s)
+        }
+        return true
+    }
+    if id == "ie:import-back" {
+        s.ie.import_stage = 0u8
+        s.ie.import_error = ""
+        return true
+    }
+    if id == "ie:conflict-keep" {
+        if !s.ie.import_has_done && s.ie.import_stage == 1u8 {
+            s.ie.import_conflict_keep = !s.ie.import_conflict_keep
+        }
+        return true
+    }
+    if id == "ie:import-confirm" {
+        if !s.demo {
+            s.ie.import_error = "Importing export files isn't available in this build yet."
+            return true
+        }
+        if s.ie.tab == 1u8 {
+            rep_ie_import_confirm(mut s)
+        }
+        return true
+    }
+    if id == "submit:ie:import-pw" {
+        if !s.demo {
+            s.ie.import_error = "Importing export files isn't available in this build yet."
+            return true
+        }
+        if s.ie.tab == 1u8 && !s.ie.import_has_done {
+            if s.ie.import_stage == 0u8 {
+                rep_ie_import_preview(mut s)
+            } else {
+                rep_ie_import_confirm(mut s)
+            }
+        }
+        return true
+    }
+    false
+}

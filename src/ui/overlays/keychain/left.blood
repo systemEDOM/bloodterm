@@ -1,0 +1,243 @@
+/// Replica Keychain overlay - left column (split from keychain.blood): toolbar (Generate /
+/// Import key), key list, empty list message and key row.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Left column: toolbar + key list (`keys.cpp:284-357`)
+// ---------------------------------------------------------------------------
+
+fn rep_kc_left(s: RepState, t: theme.Palette, left_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let gen_label = "Generate"
+    let imp_label = "Import key"
+    let gen_w = rep_btn_w(mut v, gen_label, true, true)
+    let imp_w = rep_btn_w(mut v, imp_label, true, true)
+    let list_w = left_w - 1.0
+    let list_h = body_h - 48.0
+    v.col("kc-left-col", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        // ---- toolbar (48 high) ----
+        v.stack("kc-toolbar", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(48.0),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("kc-tb-btns", ui.Box {
+                w: .Fixed(left_w),
+                h: .Fixed(48.0),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 12.0,
+                    top: 10.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                v.row("kc-tb-row", ui.Box {
+                    w: .Fixed(left_w - 12.0),
+                    h: .Fixed(28.0),
+                    gap: 6.0,
+                    align: .Start,
+                }) { mut v =>
+                    rep_btn(
+                        mut v,
+                        "key-form:generate",
+                        gen_label,
+                        .Primary,
+                        t,
+                        true,
+                        true,
+                        .Some(.Plus),
+                        14.0,
+                        .Center,
+                        t.bg,
+                        gen_w,
+                        .Some(.Cmd("key-form:generate")),
+                    )
+                    rep_btn(
+                        mut v,
+                        "key-form:import",
+                        imp_label,
+                        .Subtle,
+                        t,
+                        true,
+                        true,
+                        .Some(.Download),
+                        14.0,
+                        .Center,
+                        t.bg,
+                        imp_w,
+                        .Some(.Cmd("key-form:import")),
+                    )
+                }
+            }
+            v.col("kc-tb-div-pos", rep_ov_at(0.0, 47.0, list_w, 1.0)) { mut v =>
+                v.rect("line", ui.Box {
+                    w: .Fixed(list_w),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+                })
+            }
+        }
+        // ---- list viewport ----
+        let n = s.keys.len()
+        if n == 0u64 {
+            let tw = list_w - 24.0
+            let sub = "Generate or import a key to use it for hosts."
+            let sub_lines = rep_wrap_split(mut v, sub, theme.small(), tw)
+            v.col("kc-list-empty", ui.Box {
+                w: .Fixed(list_w),
+                h: .Fixed(list_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 12.0,
+                    top: 24.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_label_w(mut v, "t", "No keys yet", theme.small_medium(), t.text_soft, .Center, tw)
+                rep_gap_h(mut v, "g", 6.0)
+                rep_text_lines(mut v, "sub", sub_lines, theme.small(), t.muted, .Center, tw)
+            }
+        } else {
+            v.scroll("keychain-list", ui.Box {
+                w: .Fixed(list_w),
+                h: .Fixed(list_h),
+                gap: 0.0,
+            }) { mut v =>
+                v.col("kc-rows", ui.Box {
+                    w: .Fixed(list_w),
+                    h: .Hug,
+                    gap: 2.0,
+                    pad: ui.Insets.all(8.0),
+                }) { mut v =>
+                    for i in 0..n {
+                        rep_kc_row(s, i, t, list_w - 16.0, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One key row (`keys.cpp:320-354`): 249x53, R_SM; selected fill accent_soft + accent_line
+/// stroke (hover accent@18%), unselected hover/press fills; 30x30 panel tile + Key 15; name
+/// BODY_MEDIUM, key type MONO_MICRO + Lock 11 after it when passphrase-protected. Hit
+/// `key-select:{id}`.
+fn rep_kc_row(s: RepState, ix: u64, t: theme.Palette, row_w: f32, mut v: ui.View<RepMsg>) {
+    let key = s.keys[ix]
+    let selected = !s.keychain.selected.is_empty() && s.keychain.selected == key.id
+    let col_bg = t.bg
+    let sel_bg = rep_flat(t.accent_soft, col_bg)
+    let rest: Option<ui.Color> = if selected {
+        .Some(sel_bg)
+    } else {
+        .None
+    }
+    let hover = if selected {
+        rep_over(t.accent, col_bg, 0.18)
+    } else {
+        rep_flat(t.hover, col_bg)
+    }
+    let press = rep_flat(t.press, col_bg)
+    let border: Option<ui.Color> = if selected {
+        .Some(rep_flat(t.accent_line, sel_bg))
+    } else {
+        .None
+    }
+    let st = v.style(ui.Style {
+        bg: rest,
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(press),
+        border_w: if selected {
+            1.0
+        } else {
+            0.0
+        },
+        border: border,
+        radius: theme.R_SM,
+    })
+    let tx = 48.0
+    let tw = row_w - 9.0 - tx
+    let name_s = rep_elide(mut v, key.name.clone(), theme.body_medium(), tw - 0.5)
+    let kt_w_full = v.measure_text(key.key_type.clone(), theme.mono_micro())
+    let kw = std.num.min<f32>(kt_w_full, tw)
+    let lock_ok = key.has_passphrase && kw + 5.0 + 11.0 <= tw
+    let kt_s = if kt_w_full > tw {
+        rep_elide(mut v, key.key_type.clone(), theme.mono_micro(), tw - 0.5)
+    } else {
+        key.key_type.clone()
+    }
+    v.stack("kc-row-${key.id}", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(53.0),
+        gap: 0.0,
+        style: st,
+    }) { mut v =>
+        v.on_click(.Cmd("key-select:${key.id}"))
+        v.col("tile-pos", rep_ov_at(9.0, 11.5, 30.0, 30.0)) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(30.0),
+                h: .Fixed(30.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(t.panel),
+                    radius: theme.R_SM,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.panel)),
+                }),
+            }) { mut v =>
+                rep_icon(
+                    mut v,
+                    "ic",
+                    .Key,
+                    15.0,
+                    if selected {
+                        t.accent_text
+                    } else {
+                        t.muted
+                    },
+                )
+            }
+        }
+        v.col("txt-pos", ui.Box {
+            w: .Fixed(row_w),
+            h: .Fixed(53.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: tx,
+                top: 8.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "name", name_s, theme.body_medium(), t.text, .Left, tw)
+            rep_gap_h(mut v, "g", 2.0)
+            v.row("meta", ui.Box {
+                w: .Fixed(tw),
+                h: .Fixed(16.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "kt", kt_s, theme.mono_micro(), t.muted, .Left, kw)
+                if lock_ok {
+                    rep_gap_w(mut v, "lg", 5.0)
+                    v.col("lock-pos", ui.Box {
+                        w: .Fixed(11.0),
+                        h: .Fixed(16.0),
+                        gap: 0.0,
+                        align: .Start,
+                        justify: .Center,
+                    }) { mut v =>
+                        rep_icon(mut v, "ic", .Lock, 11.0, t.muted)
+                    }
+                }
+            }
+        }
+    }
+}

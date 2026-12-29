@@ -1,0 +1,532 @@
+/// Key exchange, host-key verification, user authentication and OpenSSH key parsing.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Kex + handshake
+// ---------------------------------------------------------------------------
+fn build_kexinit() -> Vec<u8> needs { std.sys.Random } fails { SshFailure } {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(20u8)
+    let cookie = random_bytes(16u64)?
+    b.push_bytes(cookie)
+    put_str_s(mut b, "curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c")
+    put_str_s(mut b, "ssh-ed25519")
+    put_str_s(mut b, "chacha20-poly1305@openssh.com")
+    put_str_s(mut b, "chacha20-poly1305@openssh.com")
+    put_str_s(mut b, "hmac-sha2-256")
+    put_str_s(mut b, "hmac-sha2-256")
+    put_str_s(mut b, "none")
+    put_str_s(mut b, "none")
+    put_str_s(mut b, "")
+    put_str_s(mut b, "")
+    put_bool(mut b, false)
+    b.push_u32_be(0u32)
+    b.into_vec()
+}
+
+@derive(Copy) struct KexInitInfo {
+    valid: bool = false
+    wrong_guess: bool = false
+}
+
+fn short_list(s: str) -> str {
+    if s.len() > 90u64 {
+        s[0u64..90u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn inspect_server_kexinit(payload: [u8]) -> KexInitInfo fails { SshFailure } {
+    if payload.len() < 17u64 || payload[0] != 20u8 {
+        fail SshFailure.Protocol("expected SSH_MSG_KEXINIT")
+    }
+    let body: [u8] = payload[17..]
+    let r = std.bytes.Reader.new(body)
+    let kex = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let hostkeys = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let enc_c2s = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let enc_s2c = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let mac_c2s = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let mac_s2c = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let comp_c2s = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let comp_s2c = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let _lang1 = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let _lang2 = r_str(mut r) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let follows = r_bool(mut r) ?? false
+    let _ = mac_c2s
+    let _ = mac_s2c
+    let kex_s = std.text.from_utf8(bytes_copy(kex)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let hk_s = std.text.from_utf8(bytes_copy(hostkeys)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let c2s_s = std.text.from_utf8(bytes_copy(enc_c2s)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let s2c_s = std.text.from_utf8(bytes_copy(enc_s2c)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let cc2s_s = std.text.from_utf8(bytes_copy(comp_c2s)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let cs2c_s = std.text.from_utf8(bytes_copy(comp_s2c)) ?? fail SshFailure.Protocol("bad KEXINIT")
+    let kex_ok = list_contains(
+        kex_s,
+        "curve25519-sha256",
+    ) || list_contains(kex_s, "curve25519-sha256@libssh.org")
+    if !kex_ok || !list_contains(
+        hk_s,
+        "ssh-ed25519",
+    ) || !list_contains(c2s_s, "chacha20-poly1305@openssh.com")
+        || !list_contains(
+            s2c_s,
+            "chacha20-poly1305@openssh.com",
+        ) || !list_contains(cc2s_s, "none") || !list_contains(cs2c_s, "none") {
+        fail SshFailure.Protocol(
+            "no common algorithms with server (server kex: ${short_list(kex_s)}; host keys: ${short_list(hk_s)}; ciphers: ${short_list(c2s_s)})",
+        )
+    }
+    let k0 = first_item(kex_s)
+    let h0 = first_item(hk_s)
+    let kex_guess_ok = k0 == "curve25519-sha256" || k0 == "curve25519-sha256@libssh.org"
+    let wrong = follows && !(kex_guess_ok && h0 == "ssh-ed25519")
+    KexInitInfo {
+        valid: true,
+        wrong_guess: wrong,
+    }
+}
+
+fn read_version_line(mut c: SshConn) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { SshFailure } {
+    let lines = 0u64
+    loop {
+        if lines > 50u64 {
+            fail SshFailure.Protocol("server sent too many banner lines")
+        }
+        // Find a newline within a 300-byte bound.
+        let limit = if c.in_buf.len() < 300u64 {
+            c.in_buf.len()
+        } else {
+            300u64
+        }
+        let nl: i64 = -1i64
+        let i: u64 = 0u64
+        while i < limit {
+            if c.in_buf[i] == 10u8 {
+                nl = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        if nl >= 0i64 {
+            let idx = nl.to_u64()
+            let line = take_front(mut c, idx + 1u64)
+            let end = idx
+            if end > 0u64 && line[end - 1u64] == 13u8 {
+                end -= 1u64
+            }
+            let clean = bytes_copy(line[0u64..end])
+            if (clean.len() >= 4u64
+                && clean[0] == 83u8
+                && clean[1] == 83u8
+                && clean[2] == 72u8
+                && clean[3] == 45u8) {
+                return clean
+            }
+            lines += 1u64
+        } else {
+            if c.in_buf.len() > 300u64 {
+                fail SshFailure.Protocol("invalid server identification")
+            }
+            if !conn_fill(mut c, true) {
+                if c.timed_out {
+                    fail SshFailure.Network("Timed out waiting for the SSH banner.")
+                }
+                fail SshFailure.Network("Connection closed before SSH banner.")
+            }
+        }
+    }
+    []
+}
+
+fn parse_ed25519_host_key(k_s: [u8]) -> ([u8; 32], str, str) fails { SshFailure } {
+    let r = std.bytes.Reader.new(k_s)
+    let kt = r_str(mut r) ?? fail SshFailure.Protocol("bad host key")
+    let key = r_str(mut r) ?? fail SshFailure.Protocol("bad host key")
+    let kt_s = std.text.from_utf8(bytes_copy(kt)) ?? fail SshFailure.Protocol("bad host key")
+    if kt_s != "ssh-ed25519" {
+        fail SshFailure.Unsupported("host key type ${kt_s} is not supported")
+    }
+    if key.len() != 32u64 {
+        fail SshFailure.Protocol("bad ed25519 host key")
+    }
+    (fixed32(
+        key,
+        0u64,
+    ), kt_s.clone(), "ssh-ed25519 ${std.enc.base64_str(k_s, std.enc.Base64.Standard)}")
+}
+
+fn check_host_key(
+    target: SshTarget,
+    k_s: [u8],
+    known: Vec<bloodterm.model.KnownHost>,
+) -> bloodterm.model.HostKeyInfo fails { SshFailure } {
+    let parsed = parse_ed25519_host_key(k_s)?
+    let key = parsed.0
+    let kt = parsed.1
+    let line = parsed.2
+    let _ = key
+    let fp = fingerprint_sha256(k_s)
+    let info = host_key_info(target.hostname, target.port, kt, line, fp)
+    let nat = bloodterm.model.known_host_natural_key(target.hostname, target.port, "ssh-ed25519")
+    let trusted = false
+    for kh in known {
+        let khnat = bloodterm.model.known_host_natural_key(kh.hostname, kh.port, kh.key_type)
+        if khnat == nat {
+            if kh.fingerprint_sha256 == info.fingerprint_sha256 {
+                trusted = true
+            } else {
+                fail SshFailure.HostKeyMismatch(kh.fingerprint_sha256.clone())
+            }
+        }
+    }
+    if !trusted {
+        fail SshFailure.HostKeyUnknown(
+            "${info.hostname}|${info.port}|${info.key_type}|${info.public_key}|${info.fingerprint_sha256}",
+        )
+    }
+    info
+}
+
+fn derive_key_chunks(k_mpint: [u8], h: [u8; 32], letter: u8, session_id: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(k_mpint.len() + 32u64 + 1u64 + session_id.len())
+    b.push_bytes(k_mpint)
+    b.push_bytes(h)
+    b.push_byte(letter)
+    b.push_bytes(session_id)
+    let h1 = std.crypto.sha256(b.view_of())
+    // 64-byte extended output: HASH(K || H || K1)
+    let b2 = std.bytes.Bytes.with_capacity(k_mpint.len() + 32u64 + 32u64)
+    b2.push_bytes(k_mpint)
+    b2.push_bytes(h)
+    b2.push_bytes(h1)
+    let h2 = std.crypto.sha256(b2.view_of())
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_bytes(h1)
+    out.push_bytes(h2)
+    out.into_vec()
+}
+
+fn wait_for_msg(
+    mut c: SshConn,
+    wanted: u8,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let loops = 0u64
+    loop {
+        let p = recv_packet(mut c)?
+        if p.len() == 0u64 {
+            fail SshFailure.Protocol("empty packet")
+        }
+        let t = p[0]
+        if t == wanted {
+            return p
+        }
+        if t == 1u8 {
+            // SSH_MSG_DISCONNECT
+            let msg = disconnect_reason(p)
+            fail SshFailure.Protocol(msg)
+        }
+        if t == 80u8 {
+            // SSH_MSG_GLOBAL_REQUEST -> reply failure if wanted.
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _name = r_str(mut r) ?? []
+            let want = r_bool(mut r) ?? false
+            if want {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(82u8)
+                send_packet_impl(mut c, b.view_of())?
+            }
+        }
+        // Ignore IGNORE(2), DEBUG(4), EXT_INFO(7), BANNER(53) and anything unexpected.
+        loops += 1u64
+        if loops > 64u64 {
+            fail SshFailure.Protocol("too many unexpected packets during handshake")
+        }
+    }
+    []
+}
+
+fn disconnect_reason(p: Vec<u8>) -> str {
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _code = r.u32_be() ?? 0u32
+    let msg = r_str_owned(mut r) ?? []
+    std.text.from_utf8(msg) ?? "server disconnected"
+}
+
+fn request_success(
+    mut c: SshConn,
+    label: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let guard = 0u64
+    loop {
+        let p = recv_packet(mut c)?
+        if p.len() == 0u64 {
+            fail SshFailure.Protocol("empty packet")
+        }
+        let t = p[0]
+        if t == 99u8 {
+            return
+        }
+        if t == 100u8 {
+            fail SshFailure.Protocol("server refused ${label}")
+        }
+        if t == 1u8 {
+            fail SshFailure.Protocol(disconnect_reason(p))
+        }
+        if t == 96u8 || t == 97u8 {
+            fail SshFailure.Closed
+        }
+        if t == 80u8 {
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_str(mut r) ?? []
+            let want = r_bool(mut r) ?? false
+            if want {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(82u8)
+                send_packet_impl(mut c, b.view_of())?
+            }
+        } else if t == 94u8 || t == 95u8 {
+            // Early shell output (MOTD / prompt) can race ahead of CHANNEL_SUCCESS on some
+            // OpenSSH builds (e.g. Raspberry Pi OS sshd 9.2). Buffer it for the terminal and
+            // keep waiting for the actual request reply.
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_u32(mut r) ?? 0u32
+            if t == 95u8 {
+                let _ = r_u32(mut r) ?? 0u32
+            }
+            let data = r_str(mut r) ?? []
+            for b in data {
+                c.recv_bytes.push(b)
+            }
+            let adj = std.bytes.Bytes.with_capacity(8u64)
+            adj.push_byte(93u8)
+            adj.push_u32_be(c.remote_ch)
+            adj.push_u32_be(data.len().to_u32())
+            let _ = try send_packet_impl(mut c, adj.view_of())
+            c.local_window = c.local_window + data.len()
+        } else if t == 93u8 {
+            // CHANNEL_WINDOW_ADJUST.
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_u32(mut r) ?? 0u32
+            let add = r_u32(mut r) ?? 0u32
+            c.remote_window = c.remote_window + add.to_u64()
+        } else if t == 98u8 {
+            // Server CHANNEL_REQUEST (e.g. exit-status): parse and keep waiting for the reply.
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_u32(mut r) ?? 0u32
+            let req = r_str_owned(mut r) ?? []
+            let want = r_bool(mut r) ?? false
+            let req_s = std.text.from_utf8(req) ?? ""
+            if req_s == "exit-status" {
+                c.exit_status = (r_u32(mut r) ?? 0u32).to_i64()
+            }
+            if want {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(82u8)
+                let _ = try send_packet_impl(mut c, b.view_of())
+            }
+        } else if t == 2u8 || t == 4u8 || t == 7u8 || t == 53u8 {
+            // IGNORE / DEBUG / EXT_INFO / USERAUTH_BANNER: not relevant here.
+        } else {
+            fail SshFailure.Protocol("unexpected reply to ${label} (type ${t})")
+        }
+        guard += 1u64
+        if guard > 64u64 {
+            fail SshFailure.Protocol("no reply to ${label}")
+        }
+    }
+}
+
+/// Waits for the result of a USERAUTH_REQUEST: 52 = success, 51 = failure (report AuthFailed
+/// immediately instead of waiting forever), 1 = disconnect.
+fn wait_auth_result(
+    mut c: SshConn,
+    user: str,
+    what: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let loops = 0u64
+    loop {
+        let p = recv_packet(mut c)?
+        if p.len() == 0u64 {
+            fail SshFailure.Protocol("empty packet")
+        }
+        let t = p[0]
+        if t == 52u8 {
+            return
+        }
+        if t == 51u8 {
+            fail SshFailure.AuthFailed("The server rejected the ${what} for ${user}.")
+        }
+        if t == 1u8 {
+            fail SshFailure.AuthFailed("${disconnect_reason(p)}")
+        }
+        if t == 80u8 {
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_str(mut r) ?? []
+            let want = r_bool(mut r) ?? false
+            if want {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(82u8)
+                send_packet_impl(mut c, b.view_of())?
+            }
+        }
+        loops += 1u64
+        if loops > 64u64 {
+            fail SshFailure.Protocol("authentication did not complete")
+        }
+    }
+    ()
+}
+fn auth_after_service(
+    mut c: SshConn,
+    target: SshTarget,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    // SERVICE_REQUEST ssh-userauth -> expect SERVICE_ACCEPT
+    let svc = std.bytes.Bytes.with_capacity(32u64)
+    svc.push_byte(5u8)
+    put_str_s(mut svc, "ssh-userauth")
+    send_packet_impl(mut c, svc.view_of())?
+    let acc = wait_for_msg(mut c, 6u8)?
+    let _ = acc
+    // Attempt requested method.
+    if target.auth is .Agent {
+        fail SshFailure.Unsupported("SSH agent authentication is not available in this build yet")
+    }
+    if target.auth is .Password {
+        let req = std.bytes.Bytes.with_capacity(128u64)
+        req.push_byte(50u8)
+        put_str_s(mut req, target.username)
+        put_str_s(mut req, "ssh-connection")
+        put_str_s(mut req, "password")
+        put_bool(mut req, false)
+        put_str_s(mut req, target.password)
+        send_packet_impl(mut c, req.view_of())?
+        wait_auth_result(mut c, target.username.clone(), "password")?
+    } else {
+        auth_publickey(mut c, target)?
+    }
+}
+
+fn auth_publickey(
+    mut c: SshConn,
+    target: SshTarget,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    // Parse OpenSSH ed25519 key.
+    let key = parse_openssh_key(target.private_key, target.passphrase)?
+    let seed = key.0
+    let pub32 = key.1
+    // Build unsigned request up to the public key blob.
+    let pk_blob = std.bytes.Bytes.with_capacity(64u64)
+    put_str_s(mut pk_blob, "ssh-ed25519")
+    put_str(mut pk_blob, pub32)
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_byte(50u8)
+    put_str_s(mut req, target.username)
+    put_str_s(mut req, "ssh-connection")
+    put_str_s(mut req, "publickey")
+    put_bool(mut req, true)
+    put_str_s(mut req, "ssh-ed25519")
+    put_str(mut req, pk_blob.view_of())
+    // Signed data = string(session_id) || request-so-far.
+    let signed = std.bytes.Bytes.with_capacity(32u64 + req.len())
+    put_str(mut signed, c.session_id)
+    signed.push_bytes(req.view_of())
+    let sig64 = std.crypto.ed25519_sign_bytes(seed, signed.view_of())
+    let sig_blob = std.bytes.Bytes.with_capacity(64u64)
+    put_str_s(mut sig_blob, "ssh-ed25519")
+    sig_blob.push_u32_be(64u32)
+    sig_blob.push_bytes(sig64)
+    put_str(mut req, sig_blob.view_of())
+    send_packet_impl(mut c, req.view_of())?
+    wait_auth_result(mut c, target.username.clone(), "SSH key")?
+}
+
+// ---------------------------------------------------------------------------
+// OpenSSH private key parsing (unencrypted ssh-ed25519)
+// ---------------------------------------------------------------------------
+fn strip_key_armor(text: str) -> str {
+    let b = std.text.Builder.new()
+    for c in text.chars() {
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 {
+            continue
+        }
+        b.push_scalar(c)
+    }
+    b.finish()
+}
+
+fn base64_body(text: str) -> str {
+    let s = strip_key_armor(text)
+    let marker = "-----BEGINOPENSSHPRIVATEKEY-----"
+    let endm = "-----ENDOPENSSHPRIVATEKEY-----"
+    if s.starts_with(marker) && s.ends_with(endm) {
+        s[marker.len()..(s.len() - endm.len())].clone()
+    } else {
+        s
+    }
+}
+
+fn parse_openssh_key(pem: str, passphrase: str) -> ([u8; 32], [u8; 32]) fails { SshFailure } {
+    let _ = passphrase
+    let body = base64_body(pem)
+    let raw: Vec<u8> = match (try bloodterm.crypto.b64_decode(body)) {
+        .Ok(v) => v
+        .Err(_) => fail SshFailure.Unsupported("Couldn't read the private key."),
+    }
+    let magic = b"openssh-key-v1\x00"
+    if raw.len() < 15u64 {
+        fail SshFailure.Unsupported("Not an OpenSSH private key.")
+    }
+    for i in 0..15u64 {
+        if raw[i] != magic[i] {
+            fail SshFailure.Unsupported("Not an OpenSSH private key.")
+        }
+    }
+    let r = std.bytes.Reader.new(raw[15u64..])
+    let cipher = r_str_owned(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    let kdf = r_str_owned(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    let _kdfopts = r_str_owned(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    let nkeys = r_u32(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    if nkeys != 1u32 {
+        fail SshFailure.Unsupported("multi-key files are not supported")
+    }
+    let _pubblob = r_str_owned(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    let priv_sec = r_str_owned(mut r) ?? fail SshFailure.Unsupported("bad private key")
+    let cipher_s = std.text.from_utf8(cipher) ?? ""
+    let kdf_s = std.text.from_utf8(kdf) ?? ""
+    if cipher_s != "none" || kdf_s != "none" {
+        fail SshFailure.Unsupported(
+            "Encrypted SSH keys are not supported yet; remove the passphrase or use an unencrypted key.",
+        )
+    }
+    let p = std.bytes.Reader.new(priv_sec)
+    let c1 = r_u32(mut p) ?? 0u32
+    let c2 = r_u32(mut p) ?? 1u32
+    if c1 != c2 {
+        fail SshFailure.Unsupported("Couldn't decrypt the private key.")
+    }
+    let kt = r_str_owned(mut p) ?? fail SshFailure.Unsupported("bad private key")
+    let kt_s = std.text.from_utf8(kt) ?? ""
+    if kt_s != "ssh-ed25519" {
+        fail SshFailure.Unsupported("Only ssh-ed25519 keys are supported (got ${kt_s}).")
+    }
+    let pub_k = r_str_owned(mut p) ?? fail SshFailure.Unsupported("bad private key")
+    let priv_k = r_str_owned(mut p) ?? fail SshFailure.Unsupported("bad private key")
+    if pub_k.len() != 32u64 || priv_k.len() < 64u64 {
+        fail SshFailure.Unsupported("bad ed25519 key")
+    }
+    let seed = fixed32(priv_k, 0u64)
+    let pub32 = fixed32(pub_k, 0u64)
+    if std.crypto.ed25519_public(seed) != pub32 {
+        fail SshFailure.Unsupported("private key does not match its public key")
+    }
+    (seed, pub32)
+}

@@ -1,0 +1,98 @@
+/// Replica Port forwarding overlay - shared helpers (split from forwarding.blood): host
+/// label, strict right-elide, wrapped paragraph at theme pitch, running-rule check and
+/// kind label/tone.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Small state helpers
+// ---------------------------------------------------------------------------
+
+/// `fwdHostLabel` (`forwarding.cpp:81-84`): host label or "Unknown host".
+fn rep_fwdv_host_label(s: RepState, host_id: str) -> str {
+    let hi = rep_host_index(s, host_id.clone())
+    if hi >= 0i64 {
+        s.hosts[hi.to_u64()].label.clone()
+    } else {
+        "Unknown host".clone()
+    }
+}
+
+/// Right-elides `text` to `w` with U+2026 (CppTerm `TextFlags::Ellipsis`, `gfx_qt.cpp:820-834`).
+/// Same rule as `rep_elide` (unchanged when it fits `w`, longest prefix + "…" that fits), but
+/// strict: the result never exceeds `w`, so the engine's text layout cannot re-wrap it (the
+/// engine wraps narrowed text boxes instead of eliding them).
+fn rep_fwdv_elide<M>(mut v: ui.View<M>, text: str, font: ui.Font, w: f32) -> str {
+    let full = v.measure_text(text.clone(), font)
+    if full <= w {
+        return text.clone()
+    }
+    let ew = v.measure_text("…", font)
+    if w <= ew {
+        return "…".clone()
+    }
+    let cut = 0u64
+    let i = text.len
+    loop {
+        if text.is_char_boundary(i) {
+            if v.measure_text(text[0u64..i], font) + ew <= w {
+                cut = i
+                break
+            }
+        }
+        if i == 0u64 {
+            break
+        }
+        i -= 1u64
+    }
+    let head = text[0u64..cut]
+    "${head}…"
+}
+
+/// Wrapped text at the theme line pitch: `rep_wrap_split` + `rep_text_lines` (one single-line
+/// text node per wrapped line). The engine's own wrapped-text path uses the font's natural line
+/// height instead of the theme token's line height, so `rep_label_wrap` would tighten the leading.
+fn rep_fwdv_wrap<M>(
+    mut v: ui.View<M>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, align, w)
+}
+
+/// `fwdIsRunning` (`app.cpp:404-410`): id present in `fwd_running`.
+fn rep_fwdv_running(s: RepState, id: str) -> bool {
+    let k = 0u64
+    while k < s.fwd_running.len() {
+        if s.fwd_running[k] == id {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// `App::forwardKindLabel` (`forwarding.cpp:73-79` label + tone).
+fn rep_fwdv_kind_label(fw: bloodterm.model.PortForward) -> str {
+    if fw.kind is .Remote {
+        "Remote (-R)".clone()
+    } else if fw.kind is .Dynamic {
+        "Dynamic (-D)".clone()
+    } else {
+        "Local (-L)".clone()
+    }
+}
+
+fn rep_fwdv_kind_tone(fw: bloodterm.model.PortForward) -> RepBadgeTone {
+    if fw.kind is .Remote {
+        .Info
+    } else if fw.kind is .Dynamic {
+        .Success
+    } else {
+        .Accent
+    }
+}

@@ -1,0 +1,55 @@
+/// Replica overlay command handlers: known hosts (keys.cpp:77-100).
+namespace bloodterm
+
+fn rep_cmd_known_hosts(mut s: RepState, id: str) -> bool needs { std.sys.Fs } {
+    if id == "known:dialog" {
+        return true
+    }
+    if id.starts_with("known-del-ask:") {
+        let kid = id[14u64..].clone()
+        if rep_known_index(s, kid.clone()) >= 0i64 {
+            s.known_del_ask = kid
+        }
+        return true
+    }
+    if id == "known-del-cancel" {
+        s.known_del_ask = ""
+        return true
+    }
+    if id == "known-del-confirm" {
+        if !s.known_del_ask.is_empty() {
+            let kid = s.known_del_ask.clone()
+            let i = rep_known_index(s, kid.clone())
+            s.known_del_ask = ""
+            if i >= 0i64 {
+                if !s.demo {
+                    // Live: delete the trusted key in the vault and reload the lists.
+                    let vs = rep_vault_session(s)
+                    match (try bloodterm.vault.delete_known_host(vs, kid.clone())) {
+                        .Ok(_) => {
+                            rep_live_reload(mut s)
+                            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted key removed")
+                        }
+                        .Err(e) => {
+                            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't remove the trusted key: ${rep_vault_error_text(e)}")
+                        }
+                    }
+                    return true
+                }
+                let ix = i.to_u64()
+                let keep: Vec<bloodterm.model.KnownHost> = []
+                let k = 0u64
+                while k < s.known.len() {
+                    if k != ix {
+                        keep.push(s.known[k].clone())
+                    }
+                    k += 1u64
+                }
+                s.known = keep
+                rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted key removed")
+            }
+        }
+        return true
+    }
+    false
+}

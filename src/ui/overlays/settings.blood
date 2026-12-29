@@ -1,0 +1,877 @@
+/// Replica Settings overlay (CppTerm `src/ui/settings.cpp`): scrim + 760x640 dialog with a custom
+/// header (H1 title, wrapped subtitle, Ghost X, hairline_soft divider) and a scrollable body of
+/// sections (Appearance, Terminal, Security, Updates [live only], About) built from cards. Every
+/// visible string, control id and colour follows the C++ source; visible product strings say
+/// BloodTerm ("BloodTerm 0.2.1 · demo build" / "BloodTerm 0.2.1 · Blood rewrite").
+///
+/// Deviations / hooks:
+/// - The "Updates" card (`settings.cpp:204-330`) renders only in live mode (`!s.demo`, matching
+///   C++ `if (app.live)`), right after Security; demo scenes keep their byte-identical layout.
+///   Its copy/state come from `rep_upd_card(s)` in `src/app/live/updater.blood`.
+/// - CppTerm scrolls with a custom clipped offset and paints no scrollbar; `v.scroll` also paints
+///   no scrollbar and keeps its offset in engine state, so the body uses `v.scroll`.
+/// - The dialog shadow uses the engine's single Gaussian shadow (`rep_dialog_box_style`) instead
+///   of CppTerm's four stacked rounded layers.
+namespace bloodterm
+
+const REP_SET_VERSION: str = "0.2.1"
+const REP_SET_MOTION_HELP: str = "Snap transitions and reveals instead of sliding them."
+const REP_SET_FONT_HELP: str = "JetBrains Mono, measured in points. Applies to every open session immediately."
+const REP_SET_SB_HELP_LIVE: str = "Lines kept per terminal session. Older lines are dropped first."
+const REP_SET_SB_HELP_DEMO: str = "Lines kept per session. The demo shell keeps a short buffer; this value is stored for the real terminal."
+const REP_SET_LOCK_HELP_LIVE: str = "Lock the vault after this much idle time."
+const REP_SET_LOCK_HELP_DEMO: str = "Lock the vault after this much idle time. The demo stores the preference only."
+const REP_SET_DISC_HELP: str = "When the vault locks, open SSH sessions close and scrollback is cleared."
+const REP_SET_NOTE_TITLE: str = "Secrets stay sealed"
+const REP_SET_NOTE_BODY: str = "Host passwords, private keys and key passphrases are encrypted by the vault. They are never shown in the sidebar, terminal, exports or logs unless you unlock them."
+const REP_SET_ABOUT_SUB: str = "Montserrat & JetBrains Mono under SIL OFL 1.1 · No telemetry, no accounts, no cloud sync."
+const REP_SET_UPD_FOOTNOTE: str = "BloodTerm checks github.com/systemEDOM/bloodterm for releases. No telemetry or identifiers are sent; this is the only network request BloodTerm makes besides your SSH/SFTP connections."
+const REP_SET_UPD_CHECK_HELP: str = "Ask GitHub for a newer release after you unlock the vault, at most once every 24 hours."
+const REP_SET_UPD_AUTO_HELP: str = "Download, verify and stage new releases in the background. BloodTerm still restarts only when you choose Restart now."
+
+// ---------------------------------------------------------------------------
+// Small measure helpers (settings.cpp:41-72)
+// ---------------------------------------------------------------------------
+
+/// `switchRowHeight` (`settings.cpp:41-45`): 14 + 19 + (help ? 2 + wrapH(help, SMALL, w - 66) : 0).
+fn rep_set_switch_h<M>(mut v: ui.View<M>, help: str, w: f32) -> f32 {
+    rep_switch_row_h(mut v, help, w)
+}
+
+/// `settingRowHeight` (`settings.cpp:48-53`): max(label + helper text, control height).
+fn rep_set_row_h<M>(mut v: ui.View<M>, helper: str, block_w: f32, control_h: f32) -> f32 {
+    let block_h = 19.0
+    if !helper.is_empty() {
+        block_h = 19.0 + 2.0 + rep_wrap_h(mut v, helper, theme.small(), block_w)
+    }
+    std.num.max<f32>(block_h, control_h)
+}
+
+/// Right-elides `text` to `w` with U+2026 (CppTerm `TextFlags::Ellipsis`, `gfx_qt.cpp:820-834`).
+/// Same rule as `rep_elide` (unchanged when it fits `w`, longest prefix + "…" that fits), but
+/// strict: the result never exceeds `w`, so the engine's text layout cannot re-wrap it (the
+/// engine wraps narrowed text boxes instead of eliding them).
+fn rep_set_elide<M>(mut v: ui.View<M>, text: str, font: ui.Font, w: f32) -> str {
+    let full = v.measure_text(text.clone(), font)
+    if full <= w {
+        return text.clone()
+    }
+    let ew = v.measure_text("…", font)
+    if w <= ew {
+        return "…".clone()
+    }
+    let cut = 0u64
+    let i = text.len
+    loop {
+        if text.is_char_boundary(i) {
+            if v.measure_text(text[0u64..i], font) + ew <= w {
+                cut = i
+                break
+            }
+        }
+        if i == 0u64 {
+            break
+        }
+        i -= 1u64
+    }
+    let head = text[0u64..cut]
+    "${head}…"
+}
+
+/// Wrapped text at the theme line pitch: `rep_wrap_split` + `rep_text_lines` (one single-line
+/// text node per wrapped line). The engine's own wrapped-text path uses the font's natural line
+/// height instead of the theme token's line height, so `rep_label_wrap` would tighten the leading.
+fn rep_set_wrap<M>(
+    mut v: ui.View<M>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, align, w)
+}
+
+/// `formatTermPx` (`settings.cpp:65-72`): "13 pt" for integers, "13.5 pt" for half steps.
+fn rep_set_fmt_px(px: f32) -> str {
+    let rounded = (px + 0.5).to_i64().to_f32()
+    let diff = px - rounded
+    if diff > 0.01 || diff < -0.01 {
+        "${std.text.fmt_f64_fixed(px.to_f64(), 1u64)} pt"
+    } else {
+        "${rounded.to_i64()} pt"
+    }
+}
+
+fn rep_set_absdiff(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+/// Nearest auto-lock option index among 5 / 15 / 30 / 60 minutes (`settings.cpp:185-193`).
+fn rep_set_lock_index(minutes: u64) -> u64 {
+    let idx = 0u64
+    let best = rep_set_absdiff(minutes, 5u64)
+    let d1 = rep_set_absdiff(minutes, 15u64)
+    if d1 < best {
+        best = d1
+        idx = 1u64
+    }
+    let d2 = rep_set_absdiff(minutes, 30u64)
+    if d2 < best {
+        best = d2
+        idx = 2u64
+    }
+    let d3 = rep_set_absdiff(minutes, 60u64)
+    if d3 < best {
+        best = d3
+        idx = 3u64
+    }
+    idx
+}
+
+/// Scrollback segmented index (`settings.cpp:153-159`): 2000 -> 0, 50000 -> 2, else 1.
+fn rep_set_scrollback_index(lines: u64) -> u64 {
+    if lines == 2000u64 {
+        0u64
+    } else if lines == 50000u64 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry: scrim + centered panel (`paintSettings` 389-431)
+// ---------------------------------------------------------------------------
+
+pub fn rep_settings_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(760.0, vw - 32.0)
+    let dh = std.num.min<f32>(640.0, vh - 32.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-settings-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-settings-scrim", t, .Some(.Cmd("overlay:scrim")))
+        v.col("rep-settings-anchor", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: dx,
+                top: dy,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_settings_panel(s, t, dw, dh, mut v)
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+}
+
+fn rep_settings_panel(s: RepState, t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let live = !s.demo
+    let subtitle = if live {
+        "Appearance, terminal defaults, security and updates. Changes apply immediately."
+    } else {
+        "Appearance, terminal defaults and vault behaviour. Changes apply immediately in the demo."
+    }
+    let close_size = 30.0
+    let hx = 24.0
+    let hy = 20.0
+    let text_w = std.num.max<f32>(0.0, dw - 48.0 - close_size - 8.0)
+    let sub_h = rep_wrap_h(mut v, subtitle, theme.small(), text_w)
+    let header_bottom = hy + 27.0 + 3.0 + sub_h + 14.0
+    let header_h = header_bottom + 1.0
+    let body_h = std.num.max<f32>(0.0, dh - header_h)
+    let cw = dw - 48.0
+    rep_dialog_box(mut v, "settings:dialog", dw, dh, t, false) { mut v =>
+        // Swallow clicks on the panel surface so only the scrim outside closes the overlay.
+        v.on_click(.Cmd("settings:dialog"))
+        rep_settings_header(t, dw, header_h, hx, hy, text_w, subtitle, mut v)
+        v.scroll("settings-scroll", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(body_h),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("settings-body", ui.Box {
+                w: .Fixed(dw),
+                h: .Hug,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 24.0,
+                    top: 18.0,
+                    right: 24.0,
+                    bottom: 18.0,
+                },
+            }) { mut v =>
+                rep_settings_sections(s, t, cw, mut v)
+            }
+        }
+    }
+}
+
+/// Custom header band (`settings.cpp:403-417`): title H1 at (24, 20), SMALL muted subtitle at
+/// +30 wrapped to `dw - 86`, Ghost 30x30 X at (dw - 46, 14), 1 px hairline_soft divider.
+fn rep_settings_header(
+    t: theme.Palette,
+    dw: f32,
+    header_h: f32,
+    hx: f32,
+    hy: f32,
+    text_w: f32,
+    subtitle: str,
+    mut v: ui.View<RepMsg>,
+) {
+    v.stack("settings-header", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(header_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("settings-header-text", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(header_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: hx,
+                top: hy,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "title", "Settings", theme.h1(), t.text, .Left, text_w)
+            rep_gap_h(mut v, "sg", 3.0)
+            rep_set_wrap(mut v, "sub", subtitle, theme.small(), t.muted, .Left, text_w)
+        }
+        v.col("settings-header-close", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(header_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: dw - 16.0 - 30.0,
+                top: 14.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon_btn(
+                mut v,
+                "overlay:close",
+                .X,
+                30.0,
+                30.0,
+                .Ghost,
+                t,
+                17.0,
+                t.panel,
+                .Some(.Cmd("overlay:close")),
+            )
+        }
+        v.col("settings-header-div", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(header_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: header_h - 1.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cards + setting rows (`settingsBody` 78-381)
+// ---------------------------------------------------------------------------
+
+/// Section card: R_MD `raised` fill + 1 px hairline_soft border (composited over `raised`),
+/// 12 px padding, 6 px row gap (`settings.cpp:97-98`).
+fn rep_settings_card<M>(
+    mut v: ui.View<M>,
+    key: str,
+    cw: f32,
+    card_h: f32,
+    t: theme.Palette,
+    body: |mut ui.View<M>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.raised)),
+    })
+    v.col(key, ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 6.0,
+        pad: ui.Insets.all(12.0),
+        style: st,
+    }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// `drawSettingText` + right-aligned control (`settings.cpp:55-63, 113-121`): label BODY_MEDIUM
+/// `text` with SMALL `muted` helper wrapped below at `block_w`; control of `ctl_w` x `ctl_h`
+/// vertically centred in the row, flush with the card's inner right edge.
+fn rep_set_row<M>(
+    mut v: ui.View<M>,
+    key: str,
+    inner_w: f32,
+    row_h: f32,
+    block_w: f32,
+    label: str,
+    helper: str,
+    t: theme.Palette,
+    ctl_w: f32,
+    ctl_h: f32,
+    ctl: |mut ui.View<M>| -> (),
+) {
+    v.stack(key, ui.Box {
+        w: .Fixed(inner_w),
+        h: .Fixed(row_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("txt", ui.Box {
+            w: .Fixed(block_w),
+            h: .Fixed(row_h),
+            gap: 0.0,
+        }) { mut v =>
+            rep_label_w(mut v, "lbl", label, theme.body_medium(), t.text, .Left, block_w)
+            if !helper.is_empty() {
+                rep_gap_h(mut v, "hg", 2.0)
+                rep_set_wrap(mut v, "help", helper, theme.small(), t.muted, .Left, block_w)
+            }
+        }
+        let ctl_left = inner_w - ctl_w
+        let ctl_top = (row_h - ctl_h) * 0.5
+        v.col("ctl", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(row_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: ctl_left,
+                top: ctl_top,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            ctl(mut v)
+        }
+    }
+}
+
+fn rep_settings_sections(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let live = !s.demo
+    let inner_w = cw - 24.0
+    let st = s.settings
+    let sec_gap = 18.0
+    let title_gap = 8.0
+
+    // ---- Appearance: Blood Charcoal is the only theme, so only Reduce motion remains ----
+    let motion_h = rep_set_switch_h(mut v, REP_SET_MOTION_HELP, inner_w)
+    let app_h = 12.0 + motion_h + 12.0
+    rep_form_section(mut v, "settings-sec-appearance", "Appearance", cw, t)
+    rep_gap_h(mut v, "settings-gap-appearance", title_gap)
+    rep_settings_card(mut v, "settings-card-appearance", cw, app_h, t) { mut v =>
+        let _ = rep_switch_row(
+            mut v,
+            "settings-reduce-motion",
+            "Reduce motion",
+            REP_SET_MOTION_HELP,
+            inner_w,
+            st.reduce_motion,
+            true,
+            t,
+            t.raised,
+            .Some(.Cmd("settings-reduce-motion")),
+        )
+    }
+    rep_gap_h(mut v, "settings-gap-1", sec_gap)
+
+    // ---- Terminal (settings.cpp:126-163) ----
+    let font_ctrl_w = 28.0 + 6.0 + 52.0 + 6.0 + 28.0
+    let font_block_w = inner_w - 16.0 - font_ctrl_w
+    let font_row_h = rep_set_row_h(mut v, REP_SET_FONT_HELP, font_block_w, 28.0)
+    let sb_help = if live {
+        REP_SET_SB_HELP_LIVE
+    } else {
+        REP_SET_SB_HELP_DEMO
+    }
+    let sb_block_w = inner_w - 16.0 - 258.0
+    let sb_row_h = rep_set_row_h(mut v, sb_help, sb_block_w, 30.0)
+    let term_h = 12.0 + font_row_h + 6.0 + sb_row_h + 12.0
+    let font_text = rep_set_fmt_px(st.term_px)
+    let sb_idx = rep_set_scrollback_index(st.scrollback_lines)
+    rep_form_section(mut v, "settings-sec-terminal", "Terminal", cw, t)
+    rep_gap_h(mut v, "settings-gap-terminal", title_gap)
+    rep_settings_card(mut v, "settings-card-terminal", cw, term_h, t) { mut v =>
+        rep_set_row(
+            mut v,
+            "settings-row-font",
+            inner_w,
+            font_row_h,
+            font_block_w,
+            "Font size",
+            REP_SET_FONT_HELP,
+            t,
+            font_ctrl_w,
+            28.0,
+        ) { mut v =>
+            v.row("ctl-row", ui.Box {
+                w: .Fixed(font_ctrl_w),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_icon_btn(
+                    mut v,
+                    "settings-font-dec",
+                    .Minus,
+                    28.0,
+                    28.0,
+                    .Subtle,
+                    t,
+                    14.0,
+                    t.raised,
+                    .Some(.Cmd("settings-font-dec")),
+                )
+                rep_gap_w(mut v, "g1", 6.0)
+                v.row("font-val", ui.Box {
+                    w: .Fixed(52.0),
+                    h: .Fixed(28.0),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    rep_label_w(mut v, "t", font_text, theme.mono_medium(), t.text, .Center, 52.0)
+                }
+                rep_gap_w(mut v, "g2", 6.0)
+                rep_icon_btn(
+                    mut v,
+                    "settings-font-inc",
+                    .Plus,
+                    28.0,
+                    28.0,
+                    .Subtle,
+                    t,
+                    14.0,
+                    t.raised,
+                    .Some(.Cmd("settings-font-inc")),
+                )
+            }
+        }
+        rep_set_row(
+            mut v,
+            "settings-row-scrollback",
+            inner_w,
+            sb_row_h,
+            sb_block_w,
+            "Scrollback limit",
+            sb_help,
+            t,
+            258.0,
+            30.0,
+        ) { mut v =>
+            let opts: Vec<str> = ["2,000", "10,000", "50,000"]
+            rep_segmented(mut v, "settings-scrollback", 258.0, opts, sb_idx, t)
+        }
+    }
+    rep_gap_h(mut v, "settings-gap-2", sec_gap)
+
+    // ---- Security (settings.cpp:165-202) ----
+    let lock_help = if live {
+        REP_SET_LOCK_HELP_LIVE
+    } else {
+        REP_SET_LOCK_HELP_DEMO
+    }
+    let lock_block_w = inner_w - 16.0 - 258.0
+    let lock_row_h = rep_set_row_h(mut v, lock_help, lock_block_w, 30.0)
+    let disc_h = rep_set_switch_h(mut v, REP_SET_DISC_HELP, inner_w)
+    let note_h = rep_note_h(mut v, REP_SET_NOTE_TITLE, REP_SET_NOTE_BODY, inner_w)
+    let sec_h = 12.0 + lock_row_h + 6.0 + disc_h + 6.0 + note_h + 12.0
+    let lock_idx = rep_set_lock_index(st.auto_lock_min)
+    rep_form_section(mut v, "settings-sec-security", "Security", cw, t)
+    rep_gap_h(mut v, "settings-gap-security", title_gap)
+    rep_settings_card(mut v, "settings-card-security", cw, sec_h, t) { mut v =>
+        rep_set_row(
+            mut v,
+            "settings-row-autolock",
+            inner_w,
+            lock_row_h,
+            lock_block_w,
+            "Auto-lock",
+            lock_help,
+            t,
+            258.0,
+            30.0,
+        ) { mut v =>
+            let opts: Vec<str> = ["5 min", "15 min", "30 min", "60 min"]
+            rep_segmented(mut v, "settings-autolock", 258.0, opts, lock_idx, t)
+        }
+        let _ = rep_switch_row(
+            mut v,
+            "settings-lock-disconnect",
+            "Lock disconnects sessions",
+            REP_SET_DISC_HELP,
+            inner_w,
+            st.lock_disconnects,
+            true,
+            t,
+            t.raised,
+            .Some(.Cmd("settings-lock-disconnect")),
+        )
+        let _ = rep_note(
+            mut v,
+            "settings-note-secrets",
+            .Info,
+            .ShieldCheck,
+            REP_SET_NOTE_TITLE,
+            REP_SET_NOTE_BODY,
+            inner_w,
+            t,
+            t.raised,
+        )
+    }
+    rep_gap_h(mut v, "settings-gap-3", sec_gap)
+
+    // ---- Updates card (live only, settings.cpp:184-330) ----
+    if live {
+        rep_settings_updates(s, t, cw, inner_w, mut v)
+        rep_gap_h(mut v, "settings-gap-updates-after", sec_gap)
+    }
+
+    // ---- About (settings.cpp:352-378) ----
+    let about_title = if live {
+        "BloodTerm ${REP_SET_VERSION} · Blood rewrite"
+    } else {
+        "BloodTerm ${REP_SET_VERSION} · demo build"
+    }
+    let reset_label = "Reset demo data"
+    let reset_w = if live {
+        0.0
+    } else {
+        rep_btn_w(mut v, reset_label, true, true)
+    }
+    let btn_space = if live {
+        0.0
+    } else {
+        reset_w + 10.0
+    }
+    let text_w = std.num.max<f32>(0.0, inner_w - btn_space)
+    let about_sub_h = rep_wrap_h(mut v, REP_SET_ABOUT_SUB, theme.small(), text_w)
+    let text_h = 19.0 + 3.0 + about_sub_h
+    let about_row_h = if live {
+        text_h
+    } else {
+        std.num.max<f32>(text_h, 28.0)
+    }
+    let about_h = 12.0 + about_row_h + 12.0
+    rep_form_section(mut v, "settings-sec-about", "About", cw, t)
+    rep_gap_h(mut v, "settings-gap-about", title_gap)
+    rep_settings_card(mut v, "settings-card-about", cw, about_h, t) { mut v =>
+        v.stack("settings-row-about", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(about_row_h),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("txt", ui.Box {
+                w: .Fixed(text_w),
+                h: .Fixed(about_row_h),
+                gap: 0.0,
+            }) { mut v =>
+                let title_short = rep_set_elide(mut v, about_title, theme.body_medium(), text_w)
+                rep_label_w(mut v, "title", title_short, theme.body_medium(), t.text, .Left, text_w)
+                rep_gap_h(mut v, "g", 3.0)
+                rep_set_wrap(mut v, "sub", REP_SET_ABOUT_SUB, theme.small(), t.muted, .Left, text_w)
+            }
+            if !live {
+                v.col("btn-pos", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(about_row_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: inner_w - reset_w,
+                        top: (about_row_h - 28.0) * 0.5,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_btn(
+                        mut v,
+                        "settings:reset",
+                        reset_label,
+                        .Subtle,
+                        t,
+                        true,
+                        true,
+                        .Some(.Refresh),
+                        14.0,
+                        .Center,
+                        t.raised,
+                        reset_w,
+                        .Some(.Cmd("settings:reset")),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Updates card (live only; CppTerm settings.cpp:184-330)
+// ---------------------------------------------------------------------------
+
+/// Settings → Updates section: card with the current version row, phase icon + title/ellipsis,
+/// detail (danger colour on Error), release-notes preview (Available/Ready), the phase's
+/// primary (+ optional "Release notes") action, the two updater switches and the GitHub
+/// footnote. All copy and heights mirror `settings.cpp:184-330` (rowGap 6, cardPad 12).
+fn rep_settings_updates(s: RepState, t: theme.Palette, cw: f32, inner_w: f32, mut v: ui.View<RepMsg>) {
+    let card_model = rep_upd_card(s)
+    let phase = s.updater.phase.clone()
+    let detail_w = inner_w - 22.0
+    let version_row_h = 19.0 + 6.0
+    let title_row_h = 19.0 + 2.0
+    let detail_h = if card_model.detail.is_empty() {
+        0.0
+    } else {
+        rep_wrap_h(mut v, card_model.detail.clone(), theme.small(), detail_w)
+    }
+    let preview_h = if card_model.preview.is_empty() {
+        0.0
+    } else {
+        rep_wrap_h(mut v, card_model.preview.clone(), theme.small(), inner_w)
+    }
+    let action_h = if card_model.primary_label.is_empty() {
+        0.0
+    } else {
+        28.0
+    }
+    let check_toggle_h = rep_switch_row_h(mut v, REP_SET_UPD_CHECK_HELP, inner_w)
+    let auto_toggle_h = rep_switch_row_h(mut v, REP_SET_UPD_AUTO_HELP, inner_w)
+    let foot_h = rep_wrap_h(mut v, REP_SET_UPD_FOOTNOTE, theme.small(), inner_w)
+    let detail_block = if detail_h > 0.0 {
+        2.0 + detail_h
+    } else {
+        0.0
+    }
+    let preview_block = if preview_h > 0.0 {
+        6.0 + preview_h
+    } else {
+        0.0
+    }
+    let action_block = if action_h > 0.0 {
+        8.0 + action_h
+    } else {
+        0.0
+    }
+    let card_h = 12.0 + version_row_h + title_row_h + detail_block + preview_block + action_block + 10.0
+        + check_toggle_h + 6.0 + auto_toggle_h + 8.0 + foot_h + 12.0
+
+    rep_form_section(mut v, "settings-sec-updates", "Updates", cw, t)
+    rep_gap_h(mut v, "settings-gap-updates", 8.0)
+    rep_settings_card(mut v, "settings-card-updates", cw, card_h, t) { mut v =>
+        // One body column (gap 0) inside the 12 px card padding so explicit gaps reproduce the
+        // C++ vertical rhythm exactly; cardH = 12 + body + 12.
+        v.col("upd-body", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(card_h - 24.0),
+            gap: 0.0,
+        }) { mut v =>
+            // Current version row: label left, mono version right (80 px).
+            v.row("upd-ver-row", ui.Box {
+                w: .Fixed(inner_w),
+                h: .Fixed(19.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "ver-lbl", "Current version", theme.body_medium(), t.text, .Left, inner_w - 80.0)
+                rep_label_w(mut v, "ver-val", "v${bloodterm.updater.APP_VERSION}", theme.mono_medium(), t.muted, .Right, 80.0)
+            }
+            rep_gap_h(mut v, "upd-g0", 6.0)
+            // Phase icon (15 px at +2) + title (at +22, ellipsis).
+            let icon: RepIcon = .Refresh
+            let icon_col = t.muted
+            if phase == REP_UPD_UP_TO_DATE || phase == REP_UPD_READY {
+                icon = .Check
+                icon_col = t.success_text
+            } else if phase == REP_UPD_AVAILABLE || phase == REP_UPD_DOWNLOADING || phase == REP_UPD_MANUAL {
+                icon = .Download
+                icon_col = t.accent_text
+            } else if phase == REP_UPD_ERROR {
+                icon = .Warning
+                icon_col = t.danger_text
+            }
+            v.row("upd-title-row", ui.Box {
+                w: .Fixed(inner_w),
+                h: .Fixed(21.0),
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                v.col("upd-ic-slot", ui.Box {
+                    w: .Fixed(22.0),
+                    h: .Fixed(21.0),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 2.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_icon(mut v, "upd-ic", icon, 15.0, icon_col)
+                }
+                v.col("upd-title-slot", ui.Box {
+                    w: .Fixed(inner_w - 22.0),
+                    h: .Fixed(21.0),
+                    gap: 0.0,
+                }) { mut v =>
+                    let title_short = rep_set_elide(mut v, card_model.title.clone(), theme.body_medium(), inner_w - 22.0)
+                    rep_label_w(mut v, "upd-title", title_short, theme.body_medium(), t.text, .Left, inner_w - 22.0)
+                }
+            }
+            if detail_h > 0.0 {
+                rep_gap_h(mut v, "upd-g1", 2.0)
+                let dcol = if phase == REP_UPD_ERROR {
+                    t.danger_text
+                } else {
+                    t.muted
+                }
+                v.row("upd-detail-row", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(detail_h),
+                    gap: 0.0,
+                    align: .Start,
+                    pad: ui.Insets {
+                        left: 22.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    v.col("upd-detail-col", ui.Box {
+                        w: .Fixed(detail_w),
+                        h: .Fixed(detail_h),
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_set_wrap(mut v, "upd-detail", card_model.detail.clone(), theme.small(), dcol, .Left, detail_w)
+                    }
+                }
+            }
+            if preview_h > 0.0 {
+                rep_gap_h(mut v, "upd-g2", 6.0)
+                v.col("upd-preview", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(preview_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_set_wrap(mut v, "upd-preview-text", card_model.preview.clone(), theme.small(), t.muted, .Left, inner_w)
+                }
+            }
+            if action_h > 0.0 {
+                rep_gap_h(mut v, "upd-g3", 8.0)
+                let primary_w = rep_btn_w(mut v, card_model.primary_label.clone(), true, true)
+                v.row("upd-actions", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(28.0),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    let picon: RepIcon = if card_model.primary_is_download {
+                        .Download
+                    } else {
+                        .Refresh
+                    }
+                    rep_btn(
+                        mut v,
+                        "upd-primary",
+                        card_model.primary_label.clone(),
+                        .Primary,
+                        t,
+                        true,
+                        card_model.primary_enabled,
+                        .Some(picon),
+                        14.0,
+                        .Center,
+                        t.raised,
+                        primary_w,
+                        .Some(.Cmd(card_model.primary_id.clone())),
+                    )
+                    if !card_model.secondary_label.is_empty() {
+                        rep_gap_w(mut v, "upd-ag", 8.0)
+                        let secondary_w = rep_btn_w(mut v, card_model.secondary_label.clone(), true, false)
+                        rep_btn(
+                            mut v,
+                            "upd-secondary",
+                            card_model.secondary_label.clone(),
+                            .Ghost,
+                            t,
+                            true,
+                            true,
+                            .None,
+                            14.0,
+                            .Center,
+                            t.raised,
+                            secondary_w,
+                            .Some(.Cmd(card_model.secondary_id.clone())),
+                        )
+                    }
+                }
+            }
+            rep_gap_h(mut v, "upd-g4", 10.0)
+            let _ = rep_switch_row(
+                mut v,
+                "settings-check-updates",
+                "Check for updates on startup",
+                REP_SET_UPD_CHECK_HELP,
+                inner_w,
+                s.settings.check_updates_on_startup,
+                true,
+                t,
+                t.raised,
+                .Some(.Cmd("settings-check-updates")),
+            )
+            rep_gap_h(mut v, "upd-g5", 6.0)
+            let _ = rep_switch_row(
+                mut v,
+                "settings-auto-download",
+                "Download updates automatically",
+                REP_SET_UPD_AUTO_HELP,
+                inner_w,
+                s.settings.auto_download_updates,
+                true,
+                t,
+                t.raised,
+                .Some(.Cmd("settings-auto-download")),
+            )
+            rep_gap_h(mut v, "upd-g6", 8.0)
+            v.col("upd-foot", ui.Box {
+                w: .Fixed(inner_w),
+                h: .Fixed(foot_h),
+                gap: 0.0,
+            }) { mut v =>
+                rep_set_wrap(mut v, "upd-foot-text", REP_SET_UPD_FOOTNOTE.clone(), theme.small(), t.muted, .Left, inner_w)
+            }
+        }
+    }
+}

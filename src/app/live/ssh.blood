@@ -1,0 +1,1001 @@
+/// Replica live SSH layer: deferred connect flow (tab created at once, `connect_shell` on the
+/// next non-snap `.Tick`), vault auth resolution, host-key state mapping, keyboard input send,
+/// grid resize sync and close/lock cleanup. Demo mode (`s.demo`) never enters these paths.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+/// Human-readable text for an `SshFailure` (legacy `ssh_error_text`).
+fn rep_ssh_error_text(e: bloodterm.ssh.SshFailure) -> str {
+    match e {
+        .Network(m) => m.clone()
+        .Protocol(m) => m.clone()
+        .HostKeyUnknown(_) => "The server key isn't trusted yet."
+        .HostKeyMismatch(f) => "Server key changed - connection blocked. Trusted fingerprint: ${f}"
+        .AuthFailed(m) => m.clone()
+        .Unsupported(m) => m.clone()
+        .Closed => "Connection closed."
+    }
+}
+
+/// Parsed `HostKeyUnknown` payload: `host|port|key_type|public_key|fingerprint`.
+struct RepSshHostKeyInfo {
+    ok: bool = false,
+    hostname: str = "",
+    port: u16 = 22u16,
+    key_type: str = "",
+    public_key: str = "",
+    fingerprint: str = "",
+}
+
+fn rep_live_parse_host_key_payload(payload: str) -> RepSshHostKeyInfo {
+    let parts = payload.split("|")
+    if parts.len() < 5u64 {
+        return RepSshHostKeyInfo {}
+    }
+    let port_n = std.num.parse_u64(parts[1u64].clone()) ?? 0u64
+    let port = if port_n >= 1u64 && port_n <= 65535u64 {
+        port_n.to_u16()
+    } else {
+        22u16
+    }
+    RepSshHostKeyInfo {
+        ok: true,
+        hostname: parts[0u64].clone(),
+        port,
+        key_type: parts[2u64].clone(),
+        public_key: parts[3u64].clone(),
+        fingerprint: parts[4u64].clone(),
+    }
+}
+
+/// Grid size (cols, rows) that fits the terminal pane for `tab_id` at the current window size.
+/// Mirrors `rep_terminal_area` / `rep_demo_surface` geometry: sidebar width, tab strip + status
+/// bar, split pane width/28 px header and the 14/14/16/12 surface padding.
+fn rep_live_grid_dims(s: RepState, tab_id: u64) -> (u16, u16) {
+    let px = std.num.max<f32>(s.settings.term_px, 6.0)
+    let lh = px * 1.52
+    let cell_w = px * 0.6
+    let side_w = if s.sidebar_collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let area_w = s.width - side_w
+    let area_h = s.height - theme.STATUS_H - theme.TAB_STRIP_H
+    let ai = rep_tab_index(s, s.active_tab)
+    let bi = rep_tab_index(s, s.split_tab)
+    let split = ai >= 0i64 && bi >= 0i64 && ai != bi
+    let pane_w = if split {
+        let left_w = ((area_w - 1.0) * 0.5).to_i64().to_f32()
+        let right_w = area_w - left_w - 1.0
+        if s.split_tab == tab_id.to_i64() {
+            right_w
+        } else {
+            left_w
+        }
+    } else {
+        area_w
+    }
+    let pane_h = if split {
+        area_h - 28.0
+    } else {
+        area_h
+    }
+    let view_w = pane_w - 30.0
+    let view_h = pane_h - 26.0
+    let cols_i = if view_w <= cell_w {
+        1i64
+    } else {
+        (view_w / cell_w).to_i64()
+    }
+    let rows_i = if view_h <= lh {
+        1i64
+    } else {
+        (view_h / lh).to_i64()
+    }
+    (
+        rep_clamp_i64(cols_i, 1i64, 65535i64).to_u16(),
+        rep_clamp_i64(rows_i, 1i64, 65535i64).to_u16(),
+    )
+}
+
+/// First saved host with the same natural key as `user@host:port` (`` -1 `` when none).
+fn rep_live_quick_host_index(s: RepState, user: str, host: str, port: u16) -> i64 {
+    let nat = bloodterm.model.host_natural_key(host.clone(), port, user.clone())
+    let i = 0u64
+    while i < s.hosts.len() {
+        if bloodterm.model.host_natural_key(
+            s.hosts[i].hostname.clone(),
+            s.hosts[i].port,
+            s.hosts[i].username.clone(),
+        ) == nat {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Tab id that owns keyboard input: the focused split pane's tab, else the active tab.
+fn rep_live_focused_tab_id(s: RepState) -> u64 {
+    if s.focus_pane == 1u8 && s.split_tab >= 0i64 {
+        return s.split_tab.to_u64()
+    }
+    if s.active_tab >= 0i64 {
+        return s.active_tab.to_u64()
+    }
+    s.focused_terminal
+}
+
+fn rep_live_session_index(s: RepState, tab_id: u64) -> i64 {
+    let i = 0u64
+    while i < s.live_sessions.len() {
+        if s.live_sessions[i].tab_id == tab_id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_live_has_open(s: RepState, tab_id: u64) -> bool {
+    for op in s.live_opens {
+        if op.tab_id == tab_id {
+            return true
+        }
+    }
+    false
+}
+
+fn rep_live_has_pending(s: RepState, tab_id: u64) -> bool {
+    for p in s.live_pending {
+        if p.tab_id == tab_id {
+            return true
+        }
+    }
+    false
+}
+
+fn rep_live_tab_new(
+    id: u64,
+    host_id: str,
+    label: str,
+    hostname: str,
+    port: u16,
+    username: str,
+) -> RepTab {
+    let home = if username == "root" {
+        "/root".clone()
+    } else {
+        "/home/${username}"
+    }
+    RepTab {
+        id,
+        host_id: host_id.clone(),
+        label: label.clone(),
+        hostname: hostname.clone(),
+        port,
+        username: username.clone(),
+        home,
+        status: .Connecting,
+        connect_at_ms: 0i64,
+        lines: [],
+        input: "",
+        live: true,
+        error: "",
+        connected_at_ms: 0i64,
+        recording: false,
+        cols: 120u16,
+        rows: 34u16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open / reconnect (called from `rep_open_host`, `rep_live_quick_connect`; no effects)
+// ---------------------------------------------------------------------------
+/// Live `openHost`: checks auth kinds that need no vault read (Agent / Key without a key),
+/// otherwise creates the tab at once and queues a vault-auth open for `rep_live_prepare`.
+fn rep_live_open_host(mut s: RepState, host_index: u64) {
+    if host_index >= s.hosts.len() {
+        return
+    }
+    let h = s.hosts[host_index].clone()
+    if h.auth_method is .Agent {
+        rep_push_toast(mut s, REP_TOAST_INFO, "SSH agent authentication is not available in this build yet.")
+        return
+    }
+    if h.auth_method is .Key && h.key_id.is_empty() {
+        rep_push_toast(mut s, REP_TOAST_INFO, "This host has no SSH key assigned. Edit the host to pick one.")
+        return
+    }
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let tab = rep_live_tab_new(
+        id,
+        h.id.clone(),
+        h.label.clone(),
+        h.hostname.clone(),
+        h.port,
+        h.username.clone(),
+    )
+    s.tabs.push(tab)
+    s.active_tab = id.to_i64()
+    s.focused_terminal = id
+    s.focus_pane = 0u8
+    s.overlay = .None
+    s.live_opens.push(RepLiveOpen { tab_id: id, new_tab: true })
+}
+
+/// Existing live tab activated from its host row: when it is offline (`.Disconnected` / `.Failed`
+/// / `.WaitingHostKey`) with no session and no queued connect, queue a fresh connect on it.
+fn rep_live_reconnect_tab(mut s: RepState, tab_id: i64, host_index: u64) {
+    let ti = rep_tab_index(s, tab_id)
+    if ti < 0i64 || host_index >= s.hosts.len() {
+        return
+    }
+    let tix = ti.to_u64()
+    if !s.tabs[tix].live {
+        return
+    }
+    let st = s.tabs[tix].status
+    if st is .Connected || st is .Connecting {
+        return
+    }
+    let tid = s.tabs[tix].id
+    if rep_live_session_index(s, tid) >= 0i64 {
+        return
+    }
+    if rep_live_has_open(s, tid) || rep_live_has_pending(s, tid) {
+        return
+    }
+    let h = s.hosts[host_index].clone()
+    if h.auth_method is .Agent {
+        rep_push_toast(mut s, REP_TOAST_INFO, "SSH agent authentication is not available in this build yet.")
+        return
+    }
+    if h.auth_method is .Key && h.key_id.is_empty() {
+        rep_push_toast(mut s, REP_TOAST_INFO, "This host has no SSH key assigned. Edit the host to pick one.")
+        return
+    }
+    s.tabs[tix].status = .Connecting
+    s.tabs[tix].error = ""
+    s.live_opens.push(RepLiveOpen { tab_id: tid, new_tab: false })
+}
+
+/// Re-queues an existing live tab (ephemeral quick connect / trust retry after host-key prompt).
+fn rep_live_retry_tab(mut s: RepState, tab_id: u64) {
+    let ti = rep_tab_index(s, tab_id.to_i64())
+    if ti < 0i64 {
+        return
+    }
+    let tix = ti.to_u64()
+    if !s.tabs[tix].live {
+        return
+    }
+    if rep_live_session_index(s, tab_id) >= 0i64 {
+        return
+    }
+    if rep_live_has_open(s, tab_id) || rep_live_has_pending(s, tab_id) {
+        return
+    }
+    s.tabs[tix].status = .Connecting
+    s.tabs[tix].error = ""
+    s.live_opens.push(RepLiveOpen { tab_id, new_tab: false })
+}
+
+/// Live quick connect: a saved host with the same (hostname, port, username) routes through
+/// `rep_open_host`; otherwise an ephemeral live tab (`host_id = ""`, password auth with empty
+/// password) is created and queued for the deferred connect.
+fn rep_live_quick_connect(mut s: RepState, user: str, host: str, port: u16) {
+    let hi = rep_live_quick_host_index(s, user.clone(), host.clone(), port)
+    if hi >= 0i64 {
+        let hid = s.hosts[hi.to_u64()].id.clone()
+        rep_open_host(mut s, hid)
+        return
+    }
+    if host.is_empty() {
+        return
+    }
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let label = "${user}@${host}"
+    s.tabs.push(rep_live_tab_new(id, "", label, host, port, user))
+    s.active_tab = id.to_i64()
+    s.focused_terminal = id
+    s.focus_pane = 0u8
+    s.overlay = .None
+    s.live_opens.push(RepLiveOpen { tab_id: id, new_tab: true })
+}
+
+// ---------------------------------------------------------------------------
+// Vault auth resolution (called from `rep_update` where `std.sys.Fs` is held)
+// ---------------------------------------------------------------------------
+/// Drains `s.live_opens`: resolves the host's auth material from the vault and moves the
+/// request into `s.live_pending`; failures toast and remove a newly created tab (or leave an
+/// existing tab `.Disconnected`).
+fn rep_live_prepare(mut s: RepState) needs { std.sys.Fs } {
+    if s.live_opens.is_empty() {
+        return
+    }
+    let opens = s.live_opens.clone()
+    s.live_opens = []
+    for op in opens {
+        let tid = op.tab_id
+        let ti = rep_tab_index(s, tid.to_i64())
+        if ti < 0i64 {
+            continue
+        }
+        if rep_live_session_index(s, tid) >= 0i64 {
+            continue
+        }
+        if rep_live_has_pending(s, tid) {
+            continue
+        }
+        let tix = ti.to_u64()
+        let host_id = s.tabs[tix].host_id.clone()
+        let ok = false
+        if host_id.is_empty() {
+            // Ephemeral quick connect: password auth, empty password.
+            s.live_pending.push(RepPendingConnect { tab_id: tid, auth: .Password, password: "" })
+            ok = true
+        } else {
+            let hi = rep_host_index(s, host_id.clone())
+            if hi >= 0i64 {
+                let h = s.hosts[hi.to_u64()].clone()
+                if h.auth_method is .Password {
+                    let vs = rep_vault_session(s)
+                    match (try bloodterm.vault.host_password(vs, h.id.clone())) {
+                        .Ok(pw) => {
+                            if pw.is_empty() {
+                                rep_push_toast(
+                                    mut s,
+                                    REP_TOAST_INFO,
+                                    "No saved password for ${h.label}. Edit the host to add one.",
+                                )
+                            } else {
+                                s.live_pending.push(RepPendingConnect {
+                                    tab_id: tid,
+                                    auth: .Password,
+                                    password: pw,
+                                })
+                                ok = true
+                            }
+                        }
+                        .Err(e) => {
+                            rep_push_toast(mut s, REP_TOAST_DANGER, rep_vault_error_text(e))
+                        }
+                    }
+                } else if h.auth_method is .Key {
+                    if h.key_id.is_empty() {
+                        rep_push_toast(
+                            mut s,
+                            REP_TOAST_INFO,
+                            "This host has no SSH key assigned. Edit the host to pick one.",
+                        )
+                    } else {
+                        let vs = rep_vault_session(s)
+                        match (try bloodterm.vault.key_private_material(vs, h.key_id.clone())) {
+                            .Ok(mat) => {
+                                s.live_pending.push(RepPendingConnect {
+                                    tab_id: tid,
+                                    auth: .Key,
+                                    private_key: mat.0,
+                                    passphrase: mat.1,
+                                })
+                                ok = true
+                            }
+                            .Err(e) => {
+                                rep_push_toast(mut s, REP_TOAST_DANGER, rep_vault_error_text(e))
+                            }
+                        }
+                    }
+                } else {
+                    rep_push_toast(
+                        mut s,
+                        REP_TOAST_INFO,
+                        "SSH agent authentication is not available in this build yet.",
+                    )
+                }
+            }
+        }
+        if ok {
+            let tj = rep_tab_index(s, tid.to_i64())
+            if tj >= 0i64 {
+                let j = tj.to_u64()
+                s.tabs[j].status = .Connecting
+                s.tabs[j].error = ""
+            }
+        } else if op.new_tab {
+            rep_close_tab(mut s, tid.to_i64())
+        } else {
+            let tj = rep_tab_index(s, tid.to_i64())
+            if tj >= 0i64 {
+                let j = tj.to_u64()
+                s.tabs[j].status = .Disconnected
+                s.tabs[j].error = ""
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-key failure mapping (pure state fillers; `rep_live_connect_failed` drives them)
+// ---------------------------------------------------------------------------
+/// Populates `s.host_key` from a real `HostKeyUnknown` payload and opens the TOFU dialog.
+fn rep_live_hostkey_unknown(
+    mut s: RepState,
+    tab_id: u64,
+    payload: str,
+    fallback_host: str,
+    fallback_port: u16,
+    username: str,
+) {
+    let parsed = rep_live_parse_host_key_payload(payload.clone())
+    let host = if parsed.ok && !parsed.hostname.is_empty() {
+        parsed.hostname.clone()
+    } else {
+        fallback_host.clone()
+    }
+    let port = if parsed.ok && parsed.port != 0u16 {
+        parsed.port
+    } else {
+        fallback_port
+    }
+    let key_type = if parsed.ok && !parsed.key_type.is_empty() {
+        parsed.key_type.clone()
+    } else {
+        "ssh-ed25519".clone()
+    }
+    let fingerprint = if parsed.ok && !parsed.fingerprint.is_empty() {
+        parsed.fingerprint.clone()
+    } else {
+        payload.clone()
+    }
+    let ti = rep_tab_index(s, tab_id.to_i64())
+    let host_id = if ti >= 0i64 {
+        s.tabs[ti.to_u64()].host_id.clone()
+    } else {
+        ""
+    }
+    let label = if ti >= 0i64 {
+        s.tabs[ti.to_u64()].label.clone()
+    } else {
+        host.clone()
+    }
+    s.host_key = RepHostKeyState {}
+    s.host_key.active = true
+    s.host_key.host_id = host_id
+    s.host_key.host_label = label
+    s.host_key.target = rep_host_target_full(host.clone(), port, username.clone())
+    s.host_key.key_type = key_type
+    s.host_key.fingerprint = fingerprint
+    s.host_key.public_key = if parsed.ok {
+        parsed.public_key.clone()
+    } else {
+        ""
+    }
+    s.host_key.hostname = host
+    s.host_key.port = port
+    s.host_key.username = username.clone()
+    s.host_key.tab_id = tab_id
+    s.host_key.mismatch = false
+    s.host_key.ack = false
+    s.host_key.trusted_fp = ""
+    s.host_key.trusted_type = ""
+    if ti >= 0i64 {
+        let tix = ti.to_u64()
+        s.tabs[tix].status = .WaitingHostKey
+        s.tabs[tix].error = rep_ssh_error_text(.HostKeyUnknown(payload.clone()))
+    }
+    s.overlay = .HostKey
+}
+
+/// Populates the blocked "host key changed" state: trusted fingerprint/type plus the presented
+/// key learned from the probe connect, toasts the change and opens the mismatch dialog.
+fn rep_live_hostkey_mismatch(
+    mut s: RepState,
+    tab_id: u64,
+    hostname: str,
+    port: u16,
+    username: str,
+    trusted_fp: str,
+    key_type: str,
+    public_key: str,
+    fingerprint: str,
+) {
+    let ti = rep_tab_index(s, tab_id.to_i64())
+    let host_id = if ti >= 0i64 {
+        s.tabs[ti.to_u64()].host_id.clone()
+    } else {
+        ""
+    }
+    let label = if ti >= 0i64 {
+        s.tabs[ti.to_u64()].label.clone()
+    } else {
+        hostname.clone()
+    }
+    let prev = rep_known_for_index(s, hostname.clone(), port)
+    let trusted_type = if prev >= 0i64 {
+        s.known[prev.to_u64()].key_type.clone()
+    } else {
+        "ssh-ed25519".clone()
+    }
+    s.host_key = RepHostKeyState {}
+    s.host_key.active = true
+    s.host_key.host_id = host_id
+    s.host_key.host_label = label
+    s.host_key.target = rep_host_target_full(hostname.clone(), port, username.clone())
+    s.host_key.key_type = key_type.clone()
+    s.host_key.fingerprint = fingerprint.clone()
+    s.host_key.public_key = public_key.clone()
+    s.host_key.hostname = hostname.clone()
+    s.host_key.port = port
+    s.host_key.username = username.clone()
+    s.host_key.tab_id = tab_id
+    s.host_key.mismatch = true
+    s.host_key.ack = false
+    s.host_key.trusted_fp = trusted_fp.clone()
+    s.host_key.trusted_type = trusted_type
+    let msg = rep_ssh_error_text(.HostKeyMismatch(trusted_fp.clone()))
+    if ti >= 0i64 {
+        let tix = ti.to_u64()
+        s.tabs[tix].status = .Failed
+        s.tabs[tix].error = msg
+    }
+    s.overlay = .HostKey
+    rep_push_toast(mut s, REP_TOAST_DANGER, "Server key changed for ${hostname}:${port}. Trusted fingerprint ${trusted_fp}")
+}
+
+/// Maps a failed `connect_shell` attempt onto the tab and UI: `HostKeyUnknown` fills the TOFU
+/// dialog from the real payload; `HostKeyMismatch` probes once with this host removed from the
+/// known list to learn the presented key, then fills the blocked dialog; other failures mark
+/// the tab `.Failed`, store readable text and toast it.
+fn rep_live_connect_failed(
+    mut s: RepState,
+    tab_id: u64,
+    e: bloodterm.ssh.SshFailure,
+    target: bloodterm.ssh.SshTarget,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } {
+    let ti = rep_tab_index(s, tab_id.to_i64())
+    if ti < 0i64 {
+        return
+    }
+    let tix = ti.to_u64()
+    let hostname = if target.hostname.is_empty() {
+        s.tabs[tix].hostname.clone()
+    } else {
+        target.hostname.clone()
+    }
+    let port = if target.port == 0u16 {
+        s.tabs[tix].port
+    } else {
+        target.port
+    }
+    let username = if target.username.is_empty() {
+        s.tabs[tix].username.clone()
+    } else {
+        target.username.clone()
+    }
+    let cols = s.tabs[tix].cols
+    let rows = s.tabs[tix].rows
+    match e {
+        .HostKeyUnknown(payload) => {
+            rep_live_hostkey_unknown(mut s, tab_id, payload, hostname, port, username)
+        }
+        .HostKeyMismatch(trusted_fp) => {
+            // Learn the presented key: one probe connect with this host removed from `known`
+            // fails `HostKeyUnknown` with the full presented-key payload.
+            let kept: Vec<bloodterm.model.KnownHost> = []
+            let i = 0u64
+            while i < s.known.len() {
+                if !(s.known[i].port == port
+                    && rep_ascii_lower(s.known[i].hostname.clone()) == rep_ascii_lower(hostname.clone())) {
+                    kept.push(s.known[i].clone())
+                }
+                i += 1u64
+            }
+            let ptype = "ssh-ed25519".clone()
+            let ppub = ""
+            let pfp = ""
+            match (try bloodterm.ssh.connect_shell(target.clone(), kept, cols, rows)) {
+                .Ok(conn) => {
+                    let c = conn
+                    bloodterm.ssh.close_conn(mut c)
+                }
+                .Err(pe) => {
+                    match pe {
+                        .HostKeyUnknown(payload) => {
+                            let parsed = rep_live_parse_host_key_payload(payload)
+                            if parsed.ok {
+                                ptype = parsed.key_type.clone()
+                                ppub = parsed.public_key.clone()
+                                pfp = parsed.fingerprint.clone()
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            rep_live_hostkey_mismatch(
+                mut s,
+                tab_id,
+                hostname,
+                port,
+                username,
+                trusted_fp,
+                ptype,
+                ppub,
+                pfp,
+            )
+        }
+        _ => {
+            let msg = rep_ssh_error_text(e)
+            s.tabs[tix].status = .Failed
+            s.tabs[tix].error = msg.clone()
+            rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live host-key persistence (host-key overlay live trust/replace)
+// ---------------------------------------------------------------------------
+/// Upserts a real host key through the vault and updates `s.known` in place. On failure toasts
+/// and returns false.
+fn rep_live_remember_host_key(
+    mut s: RepState,
+    hostname: str,
+    port: u16,
+    key_type: str,
+    public_key: str,
+    fingerprint: str,
+) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let info = bloodterm.model.HostKeyInfo {
+        hostname: hostname.clone(),
+        port,
+        key_type: key_type.clone(),
+        public_key: public_key.clone(),
+        fingerprint_sha256: fingerprint.clone(),
+    }
+    let vs = rep_vault_session(s)
+    match (try bloodterm.vault.remember_host_key(vs, info)) {
+        .Ok(k) => {
+            let kept: Vec<bloodterm.model.KnownHost> = []
+            let replaced = false
+            let i = 0u64
+            while i < s.known.len() {
+                let cur = s.known[i].clone()
+                if cur.port == port
+                    && rep_ascii_lower(cur.hostname.clone()) == rep_ascii_lower(hostname.clone()) {
+                    if !replaced {
+                        kept.push(k.clone())
+                        replaced = true
+                    }
+                } else {
+                    kept.push(cur)
+                }
+                i += 1u64
+            }
+            if !replaced {
+                kept.push(k)
+            }
+            s.known = kept
+            true
+        }
+        .Err(e) => {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save the host key: ${rep_vault_error_text(e)}")
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tick pump: deferred connect, poll + vt feed, resize sync, close cleanup
+// ---------------------------------------------------------------------------
+fn rep_live_wants_tick(s: RepState) -> bool {
+    if s.snap {
+        return false
+    }
+    !s.live_opens.is_empty() || !s.live_pending.is_empty() || !s.live_sessions.is_empty()
+}
+
+/// Arms one 16 ms `.Tick` when live connects/sessions exist and none is armed yet. The demo
+/// SFTP chain and the live chain share one pending timer: when `sftp_tick_armed` is already set
+/// the pending `.Tick` drives this pump too (never schedules a second 16 ms chain).
+fn rep_live_arm_tick(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.live_tick_armed || !rep_live_wants_tick(s) {
+        return
+    }
+    s.live_tick_armed = true
+    if s.sftp_tick_armed {
+        return
+    }
+    cmds.after(std.time.millis(16i64), .Tick)
+}
+
+/// Runs the deferred connects, polls every live session, feeds vt output, drops closed
+/// connections and syncs the terminal grids to their panes. Never called in snap runs.
+fn rep_live_pump(mut s: RepState) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    rep_live_prepare(mut s)
+    if !s.live_pending.is_empty() {
+        let pend = s.live_pending.clone()
+        s.live_pending = []
+        for p in pend {
+            let ti = rep_tab_index(s, p.tab_id.to_i64())
+            if ti < 0i64 {
+                continue
+            }
+            if rep_live_session_index(s, p.tab_id) >= 0i64 {
+                continue
+            }
+            let tab = s.tabs[ti.to_u64()].clone()
+            let cols = tab.cols
+            let rows = tab.rows
+            let target = bloodterm.ssh.SshTarget {
+                label: tab.label.clone(),
+                hostname: tab.hostname.clone(),
+                port: tab.port,
+                username: tab.username.clone(),
+                password: p.password.clone(),
+                private_key: p.private_key.clone(),
+                passphrase: p.passphrase.clone(),
+                auth: p.auth,
+            }
+            let connected = try bloodterm.ssh.connect_shell(target.clone(), s.known.clone(), cols, rows)
+            match connected {
+                .Ok(conn) => {
+                    let tj = rep_tab_index(s, p.tab_id.to_i64())
+                    if tj < 0i64 {
+                        // Tab closed while the blocking connect ran: close the fresh connection.
+                        let c = conn
+                        bloodterm.ssh.close_conn(mut c)
+                    } else {
+                        let j = tj.to_u64()
+                        s.tabs[j].status = .Connected
+                        s.tabs[j].error = ""
+                        s.tabs[j].connected_at_ms = s.now_ms
+                        s.live_sessions.push(RepLiveSession {
+                            tab_id: p.tab_id,
+                            conn,
+                            term: vt.Terminal.new(rows.to_u64(), cols.to_u64()),
+                        })
+                        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Connected to ${tab.label}")
+                    }
+                }
+                .Err(e) => {
+                    rep_live_connect_failed(mut s, p.tab_id, e, target)
+                }
+            }
+        }
+    }
+    let i = 0u64
+    while i < s.live_sessions.len() {
+        bloodterm.ssh.poll(mut s.live_sessions[i].conn)
+        let out = bloodterm.ssh.take_output(mut s.live_sessions[i].conn)
+        if out.len() > 0u64 {
+            s.live_sessions[i].term.feed(out)
+        }
+        i += 1u64
+    }
+    // Remove closed sessions only when one exists: drain with `pop` so surviving sessions move
+    // instead of deep-cloning their vt page state on every tick.
+    let has_dead = false
+    let k = 0u64
+    while k < s.live_sessions.len() {
+        if !s.live_sessions[k].conn.open {
+            has_dead = true
+        }
+        k += 1u64
+    }
+    if has_dead {
+        let kept: Vec<RepLiveSession> = []
+        let count = s.live_sessions.len()
+        let q = 0u64
+        while q < count {
+            match (try s.live_sessions.pop()) {
+                .Ok(sess) => {
+                    if sess.conn.open {
+                        kept.push(sess)
+                    } else {
+                        let failed = sess.conn.failed
+                        let reason = if sess.conn.close_reason.is_empty() {
+                            "Connection closed.".clone()
+                        } else {
+                            sess.conn.close_reason.clone()
+                        }
+                        let tid = sess.tab_id
+                        bloodterm.ssh.close_conn(mut sess.conn)
+                        let ti = rep_tab_index(s, tid.to_i64())
+                        if ti >= 0i64 {
+                            let tix = ti.to_u64()
+                            s.tabs[tix].error = reason.clone()
+                            if failed {
+                                s.tabs[tix].status = .Failed
+                                rep_push_toast(mut s, REP_TOAST_DANGER, reason)
+                            } else {
+                                s.tabs[tix].status = .Disconnected
+                                rep_push_toast(mut s, REP_TOAST_INFO, reason)
+                            }
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+            q += 1u64
+        }
+        // `kept` holds the survivors in reverse order; pop back into original order.
+        let m = kept.len()
+        let r = 0u64
+        while r < m {
+            match (try kept.pop()) {
+                .Ok(sess) => s.live_sessions.push(sess)
+                .Err(_) => ()
+            }
+            r += 1u64
+        }
+    }
+    rep_live_sync_sizes(mut s)
+}
+
+/// Fits every live session's vt grid + PTY size to its pane (`rep_live_grid_dims`).
+fn rep_live_sync_sizes(mut s: RepState) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let i = 0u64
+    while i < s.live_sessions.len() {
+        let tid = s.live_sessions[i].tab_id
+        let ti = rep_tab_index(s, tid.to_i64())
+        if ti >= 0i64 {
+            let tix = ti.to_u64()
+            let want = rep_live_grid_dims(s, tid)
+            if s.tabs[tix].cols != want.0 || s.tabs[tix].rows != want.1 {
+                s.tabs[tix].cols = want.0
+                s.tabs[tix].rows = want.1
+                s.live_sessions[i].term.resize(want.1.to_u64(), want.0.to_u64())
+                let _ = try {
+                    bloodterm.ssh.send_resize(mut s.live_sessions[i].conn, want.0, want.1)?
+                    0u8
+                } catch {
+                    _ => 1u8
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Closes sessions moved to `s.live_closing` by tab close / lock (needs Net for the close packet).
+fn rep_live_reap(mut s: RepState) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let count = s.live_closing.len()
+    let k = 0u64
+    while k < count {
+        match (try s.live_closing.pop()) {
+            .Ok(sess) => bloodterm.ssh.close_conn(mut sess.conn)
+            .Err(_) => ()
+        }
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input, tab close and lock cleanup
+// ---------------------------------------------------------------------------
+/// Sends UTF-8 input bytes to the focused live tab's shell connection (no-op unless a live,
+/// connected, unlocked terminal is focused and no overlay is open).
+fn rep_live_send_input(mut s: RepState, text: str) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    if text.is_empty() || s.snap {
+        return
+    }
+    if !(s.mode is .Unlocked) || !(s.overlay is .None) {
+        return
+    }
+    let tid = rep_live_focused_tab_id(s)
+    if tid == 0u64 {
+        return
+    }
+    let ti = rep_tab_index(s, tid.to_i64())
+    if ti < 0i64 {
+        return
+    }
+    let tix = ti.to_u64()
+    if !s.tabs[tix].live || !(s.tabs[tix].status is .Connected) {
+        return
+    }
+    let si = rep_live_session_index(s, tid)
+    if si < 0i64 {
+        return
+    }
+    let raw = std.bytes.of_str(text)
+    let _ = try {
+        bloodterm.ssh.send_input(mut s.live_sessions[si.to_u64()].conn, raw.view_of())?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// Forgets a closing tab's queued opens/pending connects and moves its session to the
+/// deferred-close queue (no effects; `rep_live_reap` closes the socket).
+fn rep_live_forget_tab(mut s: RepState, tab_id: u64) {
+    let opens: Vec<RepLiveOpen> = []
+    let i = 0u64
+    while i < s.live_opens.len() {
+        if s.live_opens[i].tab_id != tab_id {
+            opens.push(s.live_opens[i].clone())
+        }
+        i += 1u64
+    }
+    s.live_opens = opens
+    let pend: Vec<RepPendingConnect> = []
+    let p = 0u64
+    while p < s.live_pending.len() {
+        if s.live_pending[p].tab_id != tab_id {
+            pend.push(s.live_pending[p].clone())
+        }
+        p += 1u64
+    }
+    s.live_pending = pend
+    let found = false
+    let k = 0u64
+    while k < s.live_sessions.len() {
+        if s.live_sessions[k].tab_id == tab_id {
+            found = true
+        }
+        k += 1u64
+    }
+    if found {
+        let kept: Vec<RepLiveSession> = []
+        let count = s.live_sessions.len()
+        let q = 0u64
+        while q < count {
+            match (try s.live_sessions.pop()) {
+                .Ok(sess) => {
+                    if sess.tab_id == tab_id {
+                        s.live_closing.push(sess)
+                    } else {
+                        kept.push(sess)
+                    }
+                }
+                .Err(_) => ()
+            }
+            q += 1u64
+        }
+        // `kept` holds the survivors in reverse order; pop back into original order.
+        let m = kept.len()
+        let r = 0u64
+        while r < m {
+            match (try kept.pop()) {
+                .Ok(sess) => s.live_sessions.push(sess)
+                .Err(_) => ()
+            }
+            r += 1u64
+        }
+    }
+}
+
+/// Lock/boot cleanup: clears queued opens + pending connects and moves every live session to
+/// the deferred-close queue.
+fn rep_live_shutdown(mut s: RepState) {
+    let count = s.live_sessions.len()
+    let k = 0u64
+    while k < count {
+        match (try s.live_sessions.pop()) {
+            .Ok(sess) => s.live_closing.push(sess)
+            .Err(_) => ()
+        }
+        k += 1u64
+    }
+    s.live_pending = []
+    s.live_opens = []
+    s.live_tick_armed = false
+}

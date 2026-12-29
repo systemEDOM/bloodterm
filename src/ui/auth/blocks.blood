@@ -1,0 +1,351 @@
+/// Replica auth — right-column building blocks (split from `auth.blood`): wrapped paragraph,
+/// switch row, toggle/link rows (CppTerm `toggleLink`), auth buttons, secure labelled field with
+/// reveal toggle (CppTerm `measureLabeledField`) and the three-bar password strength meter.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Auth building blocks (right column)
+// ---------------------------------------------------------------------------
+
+/// Wrapped paragraph composed from single-line boxes (`rep_text_lines`), one per wrapped line
+/// from `rep_wrap_split`, so every line advances by the theme line height (BODY 19, SMALL 17,
+/// like CppTerm's wrapped `drawText`). The engine's own multi-line wrapped run ignores the
+/// theme line height, so copy that wraps is emitted line by line here.
+fn rep_auth_wrap(mut v: ui.View<RepMsg>, key: str, text: str, font: ui.Font, color: ui.Color, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, .Left, w)
+}
+
+/// Switch row (CppTerm `ui.cpp` switchRow, same recipe as `rep_switch_row`): label BODY_MEDIUM
+/// at +10,+7 (ellipsis), help SMALL muted wrapped below (each line at the SMALL 17 px pitch),
+/// 34x20 switch right-aligned at w-44 and v-centred; the whole row is the hit with radius-6
+/// hover/press fill when enabled.
+fn rep_auth_switch_row(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    help: str,
+    w: f32,
+    on: bool,
+    enabled: bool,
+    t: theme.Palette,
+    back: ui.Color,
+    cmd: str,
+) -> f32 {
+    let content_w = w - 66.0
+    let has_help = !help.is_empty()
+    let help_h = if has_help {
+        rep_wrap_h(mut v, help, theme.small(), content_w)
+    } else {
+        0.0
+    }
+    let h = if has_help {
+        14.0 + 19.0 + 2.0 + help_h
+    } else {
+        14.0 + 19.0
+    }
+    let st = if enabled {
+        v.style(ui.Style {
+            bg: .None,
+            hover_bg: .Some(rep_flat(t.hover, back)),
+            pressed_bg: .Some(rep_flat(t.press, back)),
+            radius: theme.R_SM,
+        })
+    } else {
+        v.style(ui.Style { bg: .None })
+    }
+    let label_col = if enabled {
+        t.text
+    } else {
+        rep_flat(t.disabled, back)
+    }
+    v.row(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(h),
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets {
+            left: 10.0,
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+        },
+        style: st,
+    }) { mut v =>
+        v.col("txt", ui.Box {
+            w: .Fixed(content_w),
+            h: .Fixed(h),
+            gap: 0.0,
+            align: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 7.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "lbl", label, theme.body_medium(), label_col, .Left, content_w)
+            if has_help {
+                rep_gap_h(mut v, "hg", 2.0)
+                rep_auth_wrap(mut v, "help", help, theme.small(), t.muted, content_w)
+            }
+        }
+        v.space()
+        v.col("sw-col", ui.Box {
+            w: .Fixed(34.0),
+            h: .Fixed(h),
+            gap: 0.0,
+            justify: .Center,
+        }) { mut v =>
+            rep_switch_visual(mut v, "sw", on, enabled, t, back)
+        }
+    }
+    if enabled {
+        v.on_click(.Cmd(cmd.clone()))
+    }
+    h
+}
+
+/// Toggle link (CppTerm `toggleLink`): SMALL_MEDIUM accent_text centred in (textW+8) x 24,
+/// radius 4; hover accent_soft / press press (pre-composited over `t.bg`). Emits `.Cmd(cmd)`.
+fn rep_auth_toggle_link(mut v: ui.View<RepMsg>, key: str, label: str, cmd: str, t: theme.Palette) {
+    let tw = v.measure_text(label, theme.small_medium())
+    let st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(rep_flat(t.accent_soft, t.bg)),
+        pressed_bg: .Some(rep_flat(t.press, t.bg)),
+        radius: theme.R_XS,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(tw + 8.0),
+        h: .Fixed(REP_AUTH_ROW_H),
+        gap: 0.0,
+        align: .Center,
+        justify: .Center,
+        style: st,
+    }) { mut v =>
+        rep_label_w(mut v, "t", label, theme.small_medium(), t.accent_text, .Center, tw + 2.0)
+    }
+    v.on_click(.Cmd(cmd.clone()))
+}
+
+/// Centred footer row: `question` SMALL muted + 4 + toggle link SMALL_MEDIUM accent_text.
+fn rep_auth_link_row(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    question: str,
+    link: str,
+    cmd: str,
+    content_w: f32,
+    t: theme.Palette,
+) {
+    let qw = v.measure_text(question, theme.small())
+    let lw = v.measure_text(link, theme.small_medium())
+    let total_w = qw + 4.0 + lw + 8.0
+    let lead = (content_w - total_w) * 0.5
+    v.row(key, ui.Box {
+        w: .Fixed(content_w),
+        h: .Fixed(REP_AUTH_ROW_H),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        rep_label_w(mut v, "q", question, theme.small(), t.muted, .Left, qw + 2.0)
+        rep_gap_w(mut v, "g", 2.0)
+        rep_auth_toggle_link(mut v, "link", link, cmd, t)
+    }
+}
+
+/// Full-width auth button (CppTerm `widgets::btn` with the auth rect height 38 / 36): radius 6,
+/// LABEL label, padX 12, state paints from `rep_btn_paint`; emits `.Cmd(cmd)`.
+fn rep_auth_btn(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    kind: RepBtnKind,
+    h: f32,
+    width: f32,
+    t: theme.Palette,
+    back: ui.Color,
+    cmd: str,
+) {
+    let p = rep_btn_paint(kind, t, true, back)
+    let font = theme.label()
+    let tw = v.measure_text(label, font)
+    let lead = (width - tw) * 0.5
+    let bw = if p.border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    let st = v.style(ui.Style {
+        bg: p.bg,
+        hover_bg: p.hover,
+        pressed_bg: p.press,
+        border_w: bw,
+        border: p.border,
+        radius: theme.R_SM,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(width),
+        h: .Fixed(h),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+        style: st,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        rep_label_w(mut v, "lbl", label, font, p.fg, .Left, tw + 2.0)
+    }
+    v.on_click(.Cmd(cmd.clone()))
+}
+
+/// Labelled secure field block: LABEL (danger_text when invalid) -> +5 -> input (w-36) x 34
+/// with a 30x30 Subtle eye button 6 px after it (top-aligned) -> optional +3 + wrapped error
+/// SMALL danger_text. `edit_field` is the `.Edit` field id; `show_cmd` toggles the reveal.
+fn rep_auth_pw_field(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    error: str,
+    invalid: bool,
+    show: bool,
+    edit_field: str,
+    show_cmd: str,
+    content_w: f32,
+    t: theme.Palette,
+) {
+    let input_w = content_w - 36.0
+    let has_err = !error.is_empty()
+    let edit_id = edit_field.clone()
+    let lab_col = if invalid {
+        t.danger_text
+    } else {
+        t.text_soft
+    }
+    v.col("f-${key}", ui.Box {
+        w: .Fixed(content_w),
+        h: .Hug,
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        v.row("lab", ui.Box {
+            w: .Fixed(content_w),
+            h: .Fixed(REP_AUTH_LABEL_H),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            rep_label_w(mut v, "t", label, theme.label(), lab_col, .Left, content_w)
+        }
+        rep_gap_h(mut v, "g1", REP_AUTH_FIELD_GAP)
+        v.row("in-row", ui.Box {
+            w: .Fixed(content_w),
+            h: .Fixed(REP_AUTH_INPUT_H),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_field(
+                mut v,
+                key,
+                label,
+                value,
+                placeholder,
+                RepFieldSpec {
+                    w: input_w,
+                    h: REP_AUTH_INPUT_H,
+                    secure: true,
+                    revealed: show,
+                    invalid,
+                },
+                t,
+                { move x => .Edit(edit_id.clone(), x) },
+            )
+            rep_gap_w(mut v, "g2", REP_AUTH_EYE_GAP)
+            rep_icon_btn(
+                mut v,
+                "${key}-eye",
+                if show {
+                    .EyeOff
+                } else {
+                    .Eye
+                },
+                REP_AUTH_EYE,
+                REP_AUTH_EYE,
+                .Subtle,
+                t,
+                17.0,
+                t.bg,
+                move .Some(.Cmd(show_cmd.clone())),
+            )
+        }
+        if has_err {
+            rep_gap_h(mut v, "g3", 3.0)
+            rep_auth_wrap(mut v, "err", error, theme.small(), t.danger_text, content_w)
+        }
+    }
+}
+
+/// Strength meter (CppTerm `paintAuth` 236-250): 3 x 3 px bars (R 1.5, gap 5) filling
+/// barsW = contentW-10-labelW, label SMALL right after 10 px. Colours: score <= 1 danger,
+/// 2 accent, 3 success; unfilled bars hairline_soft (pre-composited); label muted at score 0.
+fn rep_auth_meter(pw: str, content_w: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let (score, slabel) = rep_auth_strength(pw)
+    let meter_label = if pw.is_empty() {
+        "Use at least 10 characters"
+    } else {
+        "Strength: ${slabel}"
+    }
+    let col = if score <= 1u8 {
+        t.danger
+    } else if score == 2u8 {
+        t.accent
+    } else {
+        t.success
+    }
+    let label_col = if score == 0u8 {
+        t.muted
+    } else {
+        col
+    }
+    let label_w = v.measure_text(meter_label, theme.small())
+    let bars_w = content_w - 10.0 - label_w
+    let bw = (bars_w - 10.0) / 3.0
+    let empty_col = rep_flat(t.hairline_soft, t.bg)
+    v.row("meter", ui.Box {
+        w: .Fixed(content_w),
+        h: .Fixed(REP_AUTH_METER_H),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        v.row("bars", ui.Box {
+            w: .Fixed(bars_w),
+            h: .Fixed(REP_AUTH_METER_H),
+            gap: 5.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            for i in 0..3u64 {
+                let bc = if i < score.to_u64() {
+                    col
+                } else {
+                    empty_col
+                }
+                v.rect("b${i}", ui.Box {
+                    w: .Fixed(bw),
+                    h: .Fixed(3.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(bc),
+                        radius: 1.5,
+                    }),
+                })
+            }
+        }
+        rep_gap_w(mut v, "mg", 10.0)
+        rep_label_w(mut v, "ml", meter_label, theme.small(), label_col, .Left, label_w + 2.0)
+    }
+}

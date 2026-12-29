@@ -1,0 +1,65 @@
+/// Replica motion vocabulary for Blood Charcoal. Four critically damped springs (bounce 0)
+/// whose duration is the settle time; the engine resolves them as closed-form curves (the
+/// equivalent of OutCubic/OutQuad, without overshoot: text and terminals never bounce).
+///
+/// Everything is engine-native: nodes opt in with `Style.fade_enter` / `Style.enter_dy` /
+/// `Style.transition: .Curve(...)` / `Style.fade_exit`, and `View.spring` drives a number the
+/// draw computes itself. There are no app timers, no tick chains and no RepState fields:
+/// - `MotionPref.Instant` (Settings > Reduce motion, and every snapshot run) snaps all of it:
+///   no tracks start, no exit ghosts spawn, `View.spring` lands on its target.
+/// - Only the outermost newly mounted node animates (engine rule: a child whose parent is also
+///   new skips `fade_enter`/`enter_dy`), so overlay layers, toast roots and the launcher root
+///   are the animation roots; bars fade via their always-present wrapper row.
+namespace bloodterm
+
+/// Small controls answering a click: switch knob, segmented indicator, tab fill, focus bars.
+pub const MOTION_TOUCH: motion.Token = motion.Token { enter: motion.Spring { duration: 0.14, bounce: 0.0 }, exit: motion.Spring { duration: 0.12, bounce: 0.0 } }
+
+/// Presence of surfaces: overlay layers, confirm bars, terminal / SFTP / auth fades.
+pub const MOTION_PRESENCE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.17, bounce: 0.0 }, exit: motion.Spring { duration: 0.13, bounce: 0.0 } }
+
+/// Bottom-right toasts and the launcher settle.
+pub const MOTION_RISE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.20, bounce: 0.0 }, exit: motion.Spring { duration: 0.16, bounce: 0.0 } }
+
+/// Sidebar <-> main: `rep-main` slides 292 px when the sidebar collapses or expands.
+pub const MOTION_GLIDE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.26, bounce: 0.0 }, exit: motion.Spring { duration: 0.20, bounce: 0.0 } }
+
+/// Overlay layer enter: the whole layer (scrim + dialog/sheet/popover) fades 0 -> 1 and rises
+/// 6 px. The layer is the outermost newly mounted node, so it owns the enter animation. Leave
+/// (`fade_exit`) fades the subtree out on the same curve as an engine exit ghost: the ghost keeps
+/// painting the exited quads and text but is out of hit testing, focus, accessibility and modal
+/// backdrop routing (`ui` projection builds hits and `blocks_input` backdrops from live rows
+/// only), so the shell under a closing modal is interactive again the frame the overlay closes:
+/// the close click was already consumed, and a later click never lands on the ghost.
+/// `MotionPref.Instant` (Reduce motion, snapshot runs) starts no tracks and spawns no ghosts, so
+/// snapshots keep the settled end state. Merge into an existing style with `..m_layer_style()`.
+pub fn m_layer_style() -> ui.Style {
+    ui.Style {
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 6.0,
+        transition: .Curve(MOTION_PRESENCE.enter),
+    }
+}
+
+/// Fade-only enter (auth screen, terminal surface, SFTP view): no vertical travel, so text
+/// never slides.
+pub fn m_fade_style() -> ui.Style {
+    ui.Style {
+        fade_enter: true,
+        transition: .Curve(MOTION_PRESENCE.enter),
+    }
+}
+
+/// Confirm-bar enter: fade + a small rise (4 px), merged into the bar's existing style. On
+/// dismissal (`fade_exit`) the bar and its labels fade out in place as a non-interactive exit
+/// ghost, so its Cancel/Delete buttons stop accepting clicks immediately; the always-present row
+/// that holds the bar keeps the surrounding layout from jumping.
+pub fn m_rise_style(rise: f32) -> ui.Style {
+    ui.Style {
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: rise,
+        transition: .Curve(MOTION_PRESENCE.enter),
+    }
+}

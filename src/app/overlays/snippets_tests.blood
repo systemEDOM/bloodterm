@@ -1,0 +1,182 @@
+/// Phase 2 overlay command tests (demo mode): snippets save/row delete/paste/run.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Snippets
+// ---------------------------------------------------------------------------
+test "rep snippet save row delete" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "snippets")
+        assert s.overlay is .Snippets
+        assert s.snippet.editing_id == "sn-du"
+        rep_o_cmd(mut s, "snippets:dialog")
+        rep_o_cmd(mut s, "snippet-row:sn-api")
+        assert s.snippet.editing_id == "sn-api"
+        assert s.snippet.name == "API service journal"
+        assert s.snippet.command == "sudo journalctl -u cppterm-api -n 40 --no-pager"
+        assert s.snippet.description == "Last 40 log lines from the API unit."
+        rep_o_cmd(mut s, "snippet:new")
+        assert s.snippet.editing_id == ""
+        assert s.snippet.name == ""
+        assert s.snippet.command == ""
+        // Validation.
+        rep_o_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "Give this snippet a name."
+        rep_edit(mut s, "snippets:name", "Tail nginx")
+        rep_o_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "Add the command this snippet should run."
+        rep_edit(mut s, "snippets:command", "echo hi")
+        rep_edit(mut s, "snippets:description", "desc")
+        rep_o_cmd(mut s, "snippet:save")
+        assert s.snippet.error == ""
+        assert s.snippets.len() == 6u64
+        let nk = s.snippets[5u64].clone()
+        assert nk.name == "Tail nginx"
+        assert nk.command == "echo hi"
+        assert nk.description == "desc"
+        assert nk.id.len() == 36u64
+        assert s.snippet.editing_id == nk.id
+        assert rep_o_last_toast(s) == "Snippet saved"
+        // Duplicate names are rejected case-insensitively, excluding self.
+        rep_o_cmd(mut s, "snippet:new")
+        rep_edit(mut s, "snippets:name", "disk usage by directory")
+        rep_edit(mut s, "snippets:command", "ls")
+        rep_o_cmd(mut s, "snippet:save")
+        assert s.snippet.error == "A snippet with this name already exists."
+        assert s.snippets.len() == 6u64
+        // Update via submit id trims fields.
+        rep_o_cmd(mut s, "snippet-row:sn-api")
+        rep_edit(mut s, "snippets:name", "  API journal  ")
+        rep_edit(mut s, "snippets:command", "  journalctl -u cppterm-api  ")
+        rep_o_cmd(mut s, "submit:snippets:command")
+        let ai = rep_snippet_index(s, "sn-api").to_u64()
+        assert s.snippets[ai].name == "API journal"
+        assert s.snippets[ai].command == "journalctl -u cppterm-api"
+        assert s.snippet.name == "API journal"
+        assert s.snippet.error == ""
+        assert s.snippets.len() == 6u64
+        // Delete: first remaining snippet loads into the form.
+        rep_o_cmd(mut s, "snippet-row:sn-who")
+        assert s.snippet.editing_id == "sn-who"
+        rep_o_cmd(mut s, "snippet:delete-ask")
+        assert s.snippet.confirm_delete
+        rep_o_cmd(mut s, "snippet:delete-cancel")
+        assert s.snippet.confirm_delete == false
+        rep_o_cmd(mut s, "snippet:delete-ask")
+        rep_o_cmd(mut s, "snippet:delete-confirm")
+        assert rep_snippet_index(s, "sn-who") == -1i64
+        assert s.snippets.len() == 5u64
+        assert s.snippet.editing_id == s.snippets[0u64].id
+        assert s.snippet.editing_id == "sn-du"
+        assert s.snippet.confirm_delete == false
+        assert rep_o_last_toast(s) == "Snippet deleted"
+        // Delete the only remaining snippet -> empty list clears the form.
+        apply_scene(mut s, "snippets")
+        s.snippets = []
+        rep_o_cmd(mut s, "snippet-row:sn-du")
+        s.snippet.editing_id = "sn-du".clone()
+        rep_o_cmd(mut s, "snippet:delete-confirm")
+        assert s.snippets.is_empty()
+        assert s.snippet.editing_id == ""
+        assert s.snippet.name == ""
+        assert s.snippet.command == ""
+        assert rep_o_last_toast(s) == "Snippet deleted"
+    }
+}
+
+test "rep snippet paste and run" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        // Paste inserts at the cursor of the focused connected tab and closes the overlay.
+        apply_scene(mut s, "snippets")
+        s.tabs[0u64].input = "ab".clone()
+        s.tabs[0u64].cursor = 1u64
+        let cmd = "du -xh --max-depth=1 / | sort -rh | head -20"
+        rep_o_cmd(mut s, "snippet:paste")
+        assert s.tabs[0u64].input == "a${cmd}b"
+        assert s.tabs[0u64].cursor == 1u64 + cmd.len()
+        assert s.tabs[0u64].hist_pos == -1i64
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_o_last_toast(s) == "Snippet pasted — press Enter to run"
+        // Paste with empty command -> error, overlay stays.
+        apply_scene(mut s, "snippets")
+        rep_o_cmd(mut s, "snippet:new")
+        rep_o_cmd(mut s, "snippet:paste")
+        assert s.snippet.error == "Add the command this snippet should run."
+        assert s.overlay is .Snippets
+        // Paste with no connected session -> info toast.
+        apply_scene(mut s, "empty-session")
+        rep_open_snippets(mut s, "sn-du", "tool-snippets")
+        rep_o_cmd(mut s, "snippet:paste")
+        assert s.overlay is .Snippets
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_o_last_toast(s) == "Connect to a host before running snippets"
+        // Run with confirm bar: confirm executes on the focused demo tab.
+        apply_scene(mut s, "snippets")
+        assert s.tabs[0u64].lines.len() == 30u64
+        rep_o_cmd(mut s, "snippet:run")
+        assert s.snippet.run_confirm
+        assert s.tabs[0u64].lines.len() == 30u64
+        rep_o_cmd(mut s, "snippet:run-cancel")
+        assert s.snippet.run_confirm == false
+        rep_o_cmd(mut s, "snippet:run")
+        assert s.snippet.run_confirm
+        rep_o_cmd(mut s, "snippet:run-confirm")
+        assert s.snippet.run_confirm == false
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        // echo prompt line + 5 du output lines.
+        assert s.tabs[0u64].lines.len() == 36u64
+        assert s.tabs[0u64].lines[30u64].runs[4u64].text == cmd
+        assert s.tabs[0u64].lines[35u64].runs[1u64].text == "/etc"
+        // confirm_snippet_run = false -> executes immediately.
+        apply_scene(mut s, "snippets")
+        s.settings.confirm_snippet_run = false
+        rep_o_cmd(mut s, "snippet:run")
+        assert s.snippet.run_confirm == false
+        assert s.overlay is .None
+        assert s.tabs[0u64].lines.len() == 36u64
+        // Multi-line command joins newlines with spaces before running.
+        apply_scene(mut s, "snippets")
+        rep_o_cmd(mut s, "snippet:new")
+        rep_edit(mut s, "snippets:name", "Two lines")
+        rep_edit(mut s, "snippets:command", "echo one\necho two")
+        rep_o_cmd(mut s, "snippet:save")
+        rep_o_cmd(mut s, "snippet:run")
+        rep_o_cmd(mut s, "snippet:run-confirm")
+        let n = s.tabs[0u64].lines.len()
+        assert n == 32u64
+        assert s.tabs[0u64].lines[30u64].runs[4u64].text == "echo one echo two"
+        assert s.tabs[0u64].lines[31u64].runs[0u64].text == "zsh: command not found: echo  ·  type help for demo commands"
+        // `exit` closes the tab when run.
+        apply_scene(mut s, "snippets")
+        rep_o_cmd(mut s, "snippet:new")
+        rep_edit(mut s, "snippets:name", "Exit")
+        rep_edit(mut s, "snippets:command", "exit")
+        rep_o_cmd(mut s, "snippet:save")
+        rep_o_cmd(mut s, "snippet:run")
+        rep_o_cmd(mut s, "snippet:run-confirm")
+        assert s.tabs.len() == 0u64
+        assert s.overlay is .None
+        assert s.view is .Terminal
+        // Run with no connected session -> info toast, no confirm bar.
+        apply_scene(mut s, "empty-session")
+        rep_open_snippets(mut s, "sn-du", "tool-snippets")
+        rep_o_cmd(mut s, "snippet:run")
+        assert s.snippet.run_confirm == false
+        assert s.overlay is .Snippets
+        assert rep_o_last_toast(s) == "Connect to a host before running snippets"
+        // Focused split pane is used when focus_pane == 1 and focused_terminal is cleared.
+        apply_scene(mut s, "split")
+        rep_open_snippets(mut s, "sn-du", "tool-snippets")
+        s.focused_terminal = 0u64
+        s.settings.confirm_snippet_run = false
+        rep_o_cmd(mut s, "snippet:run")
+        assert s.tabs[1u64].lines.len() > 14u64
+        assert s.tabs[0u64].lines.len() == 30u64
+        assert s.overlay is .None
+    }
+}

@@ -1,0 +1,38 @@
+/// BloodTerm - entry point.
+namespace bloodterm
+
+fn register_fonts<FontMsg>(mut r: ui.app.Runner<ui.app.Main, FontMsg>, base: str) needs { ui.WindowHost } {
+    let _ = r.font(theme.F_REG, "${base}Montserrat-Regular.ttf", 0u8)
+    let _ = r.font(theme.F_MED, "${base}Montserrat-Medium.ttf", 0u8)
+    let _ = r.font(theme.F_SEMI, "${base}Montserrat-SemiBold.ttf", 0u8)
+    let _ = r.font(theme.F_BOLD, "${base}Montserrat-Bold.ttf", 0u8)
+    let _ = r.font(theme.F_MONO, "${base}JetBrainsMono-Regular.ttf", 0u8)
+    let _ = r.font(theme.F_MONO_MED, "${base}JetBrainsMono-Medium.ttf", 0u8)
+    let _ = r.font(theme.F_MONO_BOLD, "${base}JetBrainsMono-Bold.ttf", 0u8)
+}
+
+fn fonts_base() -> str needs { std.sys.Fs } {
+    let direct = "assets\\fonts\\"
+    let up = "..\\assets\\fonts\\"
+    let home = "C:\\Users\\edom_\\BloodProjects\\bloodterm\\assets\\fonts\\"
+    if (std.sys.Fs.exists("${direct}Montserrat-Regular.ttf") ?? false) {
+        direct
+    } else if (std.sys.Fs.exists("${up}Montserrat-Regular.ttf") ?? false) {
+        up
+    } else {
+        home
+    }
+}
+
+/// Entry point: the replica is the only app (BloodTerm v0.0.26, pure Blood).
+/// With no arguments the app boots live against the real vault; demo scenes/captures use
+/// `--scene NAME` / `--demo` (see src/app/args.blood).
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, WinSys } {
+        // Process-local RAM defaults (BLOOD_UI_CLEARTYPE=0, BLOODTERM_LOW_MEMORY -> WARP)
+        // must be in place before any Runner opens a window.
+        let _ = win_prepare_env()
+        let args = std.os.args()
+        run_rep(move args)
+    }
+}

@@ -1,0 +1,788 @@
+/// Pure-Blood Win32 platform layer: process environment defaults, native window chrome,
+/// Windows Credential Manager secrets, CF_UNICODETEXT clipboard and the native Save dialog.
+///
+/// `WinSys` is the raw `extern service` (kernel32 / user32 / advapi32 / dwmapi / comdlg32
+/// imports; no C sources). The `win_*` functions are the wrappers used by the app. Wire
+/// `WinSys` at the program root or test (`provide { ..., WinSys }`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Raw Win32 imports. package.blood's `windows: Link { libs: [...] }` links dwmapi,
+// advapi32, user32 and comdlg32; kernel32 is implicit. `symbols` lists every import.
+// ---------------------------------------------------------------------------
+
+/// Win64 `CREDENTIALW` (80 bytes), matching `<wincred.h>`:
+/// Flags, Type, TargetName, Comment, LastWritten, CredentialBlobSize, CredentialBlob,
+/// Persist, AttributeCount, Attributes, TargetAlias, UserName. Pointer/length fields are
+/// raw addresses because Blood's FFI has no address-of-local or slice-to-pointer.
+@derive(Copy)
+@repr(C)
+pub struct CredentialW {
+    pub flags: u32,
+    pub cred_type: u32,
+    pub target_name: u64,
+    pub comment: u64,
+    pub last_written: u64,
+    pub blob_size: u32,
+    pub pad0: u32,
+    pub blob: u64,
+    pub persist: u32,
+    pub attribute_count: u32,
+    pub attributes: u64,
+    pub target_alias: u64,
+    pub user_name: u64,
+}
+
+/// Win64 `OPENFILENAMEW` (152 bytes), matching `<commdlg.h>` with explicit alignment pads:
+/// u32 lStructSize + pad, u64 hwndOwner, u64 hInstance, u64 lpstrFilter, u64 lpstrCustomFilter,
+/// u32 nMaxCustFilter, u32 nFilterIndex, u64 lpstrFile, u32 nMaxFile + pad, u64 lpstrFileTitle,
+/// u32 nMaxFileTitle + pad, u64 lpstrInitialDir, u64 lpstrTitle, u32 flags, u16 nFileOffset,
+/// u16 nFileExtension, u64 lpstrDefExt, u64 lCustData, u64 lpfnHook, u64 lpTemplateName,
+/// u64 pvReserved, u32 dwReserved, u32 flagsEx. Pointer fields are raw addresses because
+/// Blood's FFI has no address-of-local or slice-to-pointer; `mut ofn: OpenFileNameW` in the
+/// extern service passes `LPOPENFILENAMEW`.
+@derive(Copy)
+@repr(C)
+pub struct OpenFileNameW {
+    pub l_struct_size: u32,
+    pub pad0: u32,
+    pub hwnd_owner: u64,
+    pub h_instance: u64,
+    pub lpstr_filter: u64,
+    pub lpstr_custom_filter: u64,
+    pub n_max_cust_filter: u32,
+    pub n_filter_index: u32,
+    pub lpstr_file: u64,
+    pub n_max_file: u32,
+    pub pad1: u32,
+    pub lpstr_file_title: u64,
+    pub n_max_file_title: u32,
+    pub pad2: u32,
+    pub lpstr_initial_dir: u64,
+    pub lpstr_title: u64,
+    pub flags: u32,
+    pub n_file_offset: u16,
+    pub n_file_extension: u16,
+    pub lpstr_def_ext: u64,
+    pub l_cust_data: u64,
+    pub lpfn_hook: u64,
+    pub lp_template_name: u64,
+    pub pv_reserved: u64,
+    pub dw_reserved: u32,
+    pub flags_ex: u32,
+}
+
+pub extern service WinSys {
+    // kernel32: process heap, environment, process id, sleep.
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, ptr: u64) -> i32 = "HeapFree"
+    fn get_environment_variable_w(@ptr name: [u16], @ptr mut buf: [u16], size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn set_environment_variable_w(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_current_process() -> u64 = "GetCurrentProcess"
+    fn k32_empty_working_set(process: u64) -> i32 = "K32EmptyWorkingSet"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn sleep(ms: u32) = "Sleep"
+
+    // kernel32: global memory (clipboard storage).
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(handle: u64) -> u64 = "GlobalLock"
+    fn global_unlock(handle: u64) -> i32 = "GlobalUnlock"
+    fn global_size(handle: u64) -> u64 = "GlobalSize"
+    fn global_free(handle: u64) -> u64 = "GlobalFree"
+
+    // user32: window discovery, frame refresh, clipboard.
+    fn find_window_ex_w(parent: u64, child_after: u64, @ptr class_name: [u16], @ptr window_name: Option<[u16]>) -> u64 = "FindWindowExW"
+    fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW"
+    fn set_window_pos(hwnd: u64, insert_after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn open_clipboard(owner: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard_data(format: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn get_clipboard_data(format: u32) -> u64 = "GetClipboardData"
+
+    // kernel32: memory copies in the shapes needed to fill/copy raw buffers without
+    // `std.Unsafe`. RtlZeroMemory clears credential blobs before CredFree.
+    fn rtl_move_memory_u16(dst: u64, @ptr src: [u16], len: u64) = "RtlMoveMemory"
+    fn rtl_move_memory_u8(dst: u64, @ptr src: [u8], len: u64) = "RtlMoveMemory"
+    fn rtl_move_memory_to_u8(@ptr mut dst: [u8], src: u64, len: u64) = "RtlMoveMemory"
+    fn rtl_move_memory_to_u16(@ptr mut dst: [u16], src: u64, len: u64) = "RtlMoveMemory"
+    fn rtl_move_memory_to_cred(mut dst: CredentialW, src: u64, len: u64) = "RtlMoveMemory"
+    fn rtl_zero_memory(dst: u64, len: u64) = "RtlZeroMemory"
+
+    // advapi32: Windows Credential Manager (generic secrets).
+    fn cred_write_w(mut cred: CredentialW, flags: u32) -> i32 = "CredWriteW"
+    fn cred_read_w(@ptr target: [u16], cred_type: u32, flags: u32, mut out_cred: u64) -> i32 = "CredReadW"
+    fn cred_delete_w(@ptr target: [u16], cred_type: u32, flags: u32) -> i32 = "CredDeleteW"
+    fn cred_free(cred: u64) = "CredFree"
+
+    // dwmapi: dark title bar + caption/text/border colors.
+    fn dwm_set_window_attribute(hwnd: u64, attr: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+
+    // comdlg32: native Save dialog (`mut ofn` passes LPOPENFILENAMEW).
+    fn get_save_file_name_w(mut ofn: OpenFileNameW) -> i32 = "GetSaveFileNameW"
+}
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 values).
+// ---------------------------------------------------------------------------
+
+// wincred.h
+const WIN_CRED_TYPE_GENERIC: u32 = 1u32
+const WIN_CRED_PERSIST_LOCAL_MACHINE: u32 = 2u32
+const WIN_CRED_MAX_BLOB: u64 = 2560u64 // CRED_MAX_CREDENTIAL_BLOB_SIZE (5 * 512)
+const WIN_ERROR_NOT_FOUND: u32 = 1168u32
+const WIN_CRED_TARGET_PREFIX: str = "RustyTerm:vault:"
+const WIN_CRED_USER_PREFIX: str = "vault:"
+
+// winuser.h / winbase.h clipboard + window
+const WIN_CF_UNICODETEXT: u32 = 13u32
+const WIN_GMEM_MOVEABLE: u32 = 2u32
+const WIN_GW_OWNER: u32 = 4u32
+const WIN_CLIP_MAX_UNITS: u64 = 0x4000000u64 // 64M wchar scan bound (old wcsnlen limit)
+
+// dwmapi.h (Windows 11) + Blood Charcoal chrome colors (COLORREF is 0x00BBGGRR)
+const WIN_DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+const WIN_DWMWA_BORDER_COLOR: u32 = 34u32
+const WIN_DWMWA_CAPTION_COLOR: u32 = 35u32
+const WIN_DWMWA_TEXT_COLOR: u32 = 36u32
+const WIN_CAPTION_COLORREF: u32 = 0x00100D0Du32 // #0D0D10
+const WIN_TEXT_COLORREF: u32 = 0x00F5F4F4u32 // #F4F4F5
+const WIN_BORDER_COLORREF: u32 = 0x002A2727u32 // #27272A
+// SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+const WIN_SWP_REFRESH: u32 = 0x37u32
+
+// commdlg.h OPENFILENAMEW flags + file buffer capacity (UTF-16 code units)
+const WIN_OFN_OVERWRITEPROMPT: u32 = 0x2u32
+const WIN_OFN_HIDEREADONLY: u32 = 0x4u32
+const WIN_OFN_NOCHANGEDIR: u32 = 0x8u32
+const WIN_OFN_PATHMUSTEXIST: u32 = 0x800u32
+const WIN_OFN_EXPLORER: u32 = 0x80000u32
+const WIN_SAVE_FILE_MAX_UNITS: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Process environment defaults (old bloodterm_prepare_env semantics)
+// ---------------------------------------------------------------------------
+
+/// First UTF-16 code unit of the named process environment variable, or 0 when the
+/// variable is unset or empty. Values longer than the 64-unit stack buffer are re-read
+/// into a sized buffer (the first read returns the required size including the NUL).
+fn win_env_first_char(name: str) -> u16 needs { WinSys } {
+    provide { std.mem.Arena } {
+        let nm = std.sys.utf8_to_utf16_nul(name)
+        let cap = 64u64
+        let buf: [u16] = std.slice.new<u16>(cap, 0u16)
+        let n = WinSys.get_environment_variable_w(nm.view_of(), mut buf, cap.to_u32())
+        let first = 0u16
+        if n == 0u32 {
+            first = 0u16
+        } else if n < cap.to_u32() {
+            first = buf[0u64]
+        } else {
+            let big: [u16] = std.slice.new<u16>(n.to_u64(), 0u16)
+            let m = WinSys.get_environment_variable_w(nm.view_of(), mut big, n)
+            first = if m > 0u32 && m < n { big[0u64] } else { 0u16 }
+        }
+        first
+    }
+}
+
+/// Sets a process-local environment variable; returns 1 on success, 0 on failure.
+fn win_env_set(name: str, value: str) -> u64 needs { WinSys } {
+    let nm = std.sys.utf8_to_utf16_nul(name)
+    let val = std.sys.utf8_to_utf16_nul(value)
+    if WinSys.set_environment_variable_w(nm.view_of(), val.view_of()) != 0i32 {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+/// Applies process-local RAM environment defaults before the first window is created:
+/// sets BLOOD_UI_CLEARTYPE=0 (grayscale text, ~48 MiB less) when unset/empty, and maps
+/// truthy BLOODTERM_LOW_MEMORY to BLOOD_UI_PREFER_WARP=1 when unset/empty. User values
+/// are never overridden; BLOOD_UI_D3D12_DEBUG is never touched. Returns 1 on success
+/// (including when the user's environment already satisfies the defaults), 0 when a
+/// SetEnvironmentVariableW call failed.
+pub fn win_prepare_env() -> u64 needs { WinSys } {
+    let ok = 1u64
+    if win_env_first_char("BLOOD_UI_CLEARTYPE") == 0u16 {
+        if win_env_set("BLOOD_UI_CLEARTYPE", "0") == 0u64 {
+            ok = 0u64
+        }
+    }
+    let low = win_env_first_char("BLOODTERM_LOW_MEMORY")
+    if low != 0u16 && low != 48u16 {
+        if win_env_first_char("BLOOD_UI_PREFER_WARP") == 0u16 {
+            if win_env_set("BLOOD_UI_PREFER_WARP", "1") == 0u64 {
+                ok = 0u64
+            }
+        }
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Native window chrome (dark title bar, caption/text/border colors, icon)
+// ---------------------------------------------------------------------------
+
+/// Finds this process's main Blood UI window: enumerates top-level windows of class
+/// `BloodUiWindowClass` (`ui`'s window class) with FindWindowExW and keeps the first
+/// owned by this process. Prefers a visible, unowned, titled window; falls back to the
+/// first matching window of this process (e.g. before it is shown). Does not depend on
+/// the exact title, so both "BloodTerm" (replica) and "BloodTerm - <host>" (legacy
+/// connected) match.
+fn win_find_main_window() -> u64 needs { WinSys } {
+    provide { std.mem.Arena } {
+        let cls = std.sys.utf8_to_utf16_nul("BloodUiWindowClass")
+        let any_title: Option<[u16]> = .None
+        let me = WinSys.get_current_process_id()
+        let fallback = 0u64
+        let found = 0u64
+        let prev = 0u64
+        let guard = 0u64
+        while guard < 256u64 && found == 0u64 {
+            let hwnd = WinSys.find_window_ex_w(0u64, prev, cls.view_of(), any_title)
+            if hwnd == 0u64 {
+                break
+            }
+            prev = hwnd
+            guard += 1u64
+            let pid = 0u32
+            let _ = WinSys.get_window_thread_process_id(hwnd, mut pid)
+            if pid == me {
+                if fallback == 0u64 {
+                    fallback = hwnd
+                }
+                if WinSys.is_window_visible(hwnd) != 0i32 {
+                    if WinSys.get_window(hwnd, WIN_GW_OWNER) == 0u64 {
+                        if WinSys.get_window_text_length_w(hwnd) > 0i32 {
+                            found = hwnd
+                        }
+                    }
+                }
+            }
+        }
+        if found != 0u64 { found } else { fallback }
+    }
+}
+
+/// Paints this process's main window title bar with the Blood Charcoal chrome (always
+/// dark): immersive dark mode, caption #0D0D10 (attr 35), text #F4F4F5 (attr 36), border
+/// #27272A (attr 34), then refreshes the frame with SetWindowPos. The window icon comes
+/// from the manifest icon (`windows: Windows { icon: "assets/icon.ico", ... }`, embedded
+/// as icon group 1 and loaded by `ui`'s window class when it registers). `light` is kept
+/// for call-site compatibility and ignored (dark-only). Returns 1 when the window was
+/// found and the caption call succeeded, 0 otherwise (e.g. headless runs with no window).
+pub fn win_apply_titlebar(light: u64) -> u64 needs { WinSys } {
+    let _ = light
+    let hwnd = win_find_main_window()
+    if hwnd == 0u64 {
+        return 0u64
+    }
+    let dark = 1u32
+    let _ = WinSys.dwm_set_window_attribute(hwnd, WIN_DWMWA_USE_IMMERSIVE_DARK_MODE, mut dark, 4u32)
+    let caption = WIN_CAPTION_COLORREF
+    let hr = WinSys.dwm_set_window_attribute(hwnd, WIN_DWMWA_CAPTION_COLOR, mut caption, 4u32)
+    let text = WIN_TEXT_COLORREF
+    let _ = WinSys.dwm_set_window_attribute(hwnd, WIN_DWMWA_TEXT_COLOR, mut text, 4u32)
+    let border = WIN_BORDER_COLORREF
+    let _ = WinSys.dwm_set_window_attribute(hwnd, WIN_DWMWA_BORDER_COLOR, mut border, 4u32)
+    if hr < 0i32 {
+        return 0u64
+    }
+    let _ = WinSys.set_window_pos(hwnd, 0u64, 0i32, 0i32, 0i32, 0i32, WIN_SWP_REFRESH)
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// RAM helpers: working-set trim + minimized detection
+// ---------------------------------------------------------------------------
+
+/// Empties this process's working set (`K32EmptyWorkingSet(GetCurrentProcess())`, kernel32):
+/// resident pages are handed back to the OS so a minimized/idle BloodTerm stops holding tens of
+/// MiB; the loader and GPU driver fault them back in on next use. Returns 1 on success, 0 on
+/// failure (or when there is nothing to trim). Safe to call from the update loop; never traps.
+pub fn win_trim_working_set() -> u64 needs { WinSys } {
+    let proc = WinSys.get_current_process()
+    if proc == 0u64 {
+        return 0u64
+    }
+    if WinSys.k32_empty_working_set(proc) != 0i32 {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+/// Whether this process's main Blood UI window is currently minimized (`IsIconic`); false when
+/// the window has not been created yet (headless runs, early boot). Low-cost poll for the update
+/// loop: pair a not-minimized -> minimized transition with `win_trim_working_set()`.
+pub fn win_main_window_minimized() -> bool needs { WinSys } {
+    let hwnd = win_find_main_window()
+    if hwnd == 0u64 {
+        return false
+    }
+    WinSys.is_iconic(hwnd) != 0i32
+}
+
+// ---------------------------------------------------------------------------
+// Vault keychain credentials (Windows Credential Manager, generic secrets)
+//
+// Target: "RustyTerm:vault:<vault_id>" (kept from the original Rust app so existing
+// vaults keep working). UserName: "vault:<vault_id>", derived here from the target
+// suffix after "RustyTerm:vault:". Stored as CRED_TYPE_GENERIC with
+// CRED_PERSIST_LOCAL_MACHINE. The blob is the raw keychain key and is never logged.
+// ---------------------------------------------------------------------------
+
+/// Validates a UTF-8 credential target: non-empty, not oversized, no embedded NUL
+/// (which would silently truncate the wide target/username), valid UTF-8.
+fn win_cred_target_str(target: [u8]) -> Option<str> {
+    let n = target.len()
+    if n == 0u64 || n > 0x7fffffffu64 {
+        return .None
+    }
+    let i = 0u64
+    while i < n {
+        if target[i] == 0u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let parsed: str = try {
+        std.bytes.to_str(target)?
+    } catch {
+        _ => {
+            return .None
+        }
+    }
+    .Some(parsed)
+}
+
+/// UserName for a validated target: "vault:<suffix>" where suffix follows the
+/// "RustyTerm:vault:" prefix (or the whole target when the prefix is absent).
+fn win_cred_user_str(target: str) -> str {
+    let id = if target.starts_with(WIN_CRED_TARGET_PREFIX) {
+        target[WIN_CRED_TARGET_PREFIX.len()..].clone()
+    } else {
+        target.clone()
+    }
+    "${WIN_CRED_USER_PREFIX}${id}"
+}
+
+/// Stores `secret` as the generic credential named by the UTF-8 target (e.g.
+/// "RustyTerm:vault:<vault_id>"; user "vault:<vault_id>" is derived from the suffix).
+/// Returns 1 on success, 0 on failure. Empty/oversized secrets and invalid targets are
+/// rejected.
+pub fn win_cred_write(target: [u8], secret: [u8]) -> u64 needs { WinSys } {
+    if secret.len() == 0u64 || secret.len() > WIN_CRED_MAX_BLOB {
+        return 0u64
+    }
+    let target_str = match (win_cred_target_str(target)) {
+        .Some(s) => s
+        .None => return 0u64
+    }
+    let user_str = win_cred_user_str(target_str)
+    let target_u16 = std.sys.utf8_to_utf16_nul(target_str)
+    let user_u16 = std.sys.utf8_to_utf16_nul(user_str)
+    let heap = WinSys.get_process_heap()
+    let target_bytes = target_u16.len() * 2u64
+    let target_addr = WinSys.heap_alloc(heap, 0u32, target_bytes)
+    if target_addr == 0u64 {
+        return 0u64
+    }
+    WinSys.rtl_move_memory_u16(target_addr, target_u16.view_of(), target_bytes)
+    let user_bytes = user_u16.len() * 2u64
+    let user_addr = WinSys.heap_alloc(heap, 0u32, user_bytes)
+    if user_addr == 0u64 {
+        let _ = WinSys.heap_free(heap, 0u32, target_addr)
+        return 0u64
+    }
+    WinSys.rtl_move_memory_u16(user_addr, user_u16.view_of(), user_bytes)
+    let blob_len = secret.len()
+    let blob_addr = WinSys.heap_alloc(heap, 0u32, blob_len)
+    if blob_addr == 0u64 {
+        let _ = WinSys.heap_free(heap, 0u32, user_addr)
+        let _ = WinSys.heap_free(heap, 0u32, target_addr)
+        return 0u64
+    }
+    WinSys.rtl_move_memory_u8(blob_addr, secret, blob_len)
+    let cred = CredentialW {
+        flags: 0u32,
+        cred_type: WIN_CRED_TYPE_GENERIC,
+        target_name: target_addr,
+        comment: 0u64,
+        last_written: 0u64,
+        blob_size: blob_len.to_u32(),
+        pad0: 0u32,
+        blob: blob_addr,
+        persist: WIN_CRED_PERSIST_LOCAL_MACHINE,
+        attribute_count: 0u32,
+        attributes: 0u64,
+        target_alias: 0u64,
+        user_name: user_addr,
+    }
+    let ok = WinSys.cred_write_w(mut cred, 0u32)
+    WinSys.rtl_zero_memory(blob_addr, blob_len)
+    let _ = WinSys.heap_free(heap, 0u32, blob_addr)
+    let _ = WinSys.heap_free(heap, 0u32, user_addr)
+    let _ = WinSys.heap_free(heap, 0u32, target_addr)
+    if ok != 0i32 { 1u64 } else { 0u64 }
+}
+
+/// Reads the generic credential named by `target` into `out` (at most `out.len()`
+/// bytes). Returns the byte count copied (>= 0), -1 when missing or the API fails, -2
+/// when `out` is too small (nothing copied).
+pub fn win_cred_read(target: [u8], mut out: [u8]) -> i64 needs { WinSys } {
+    let target_str = match (win_cred_target_str(target)) {
+        .Some(s) => s
+        .None => return -1i64
+    }
+    let target_u16 = std.sys.utf8_to_utf16_nul(target_str)
+    let cred_ptr = 0u64
+    let ok = WinSys.cred_read_w(target_u16.view_of(), WIN_CRED_TYPE_GENERIC, 0u32, mut cred_ptr)
+    if ok == 0i32 || cred_ptr == 0u64 {
+        return -1i64
+    }
+    let cred = CredentialW {
+        flags: 0u32,
+        cred_type: 0u32,
+        target_name: 0u64,
+        comment: 0u64,
+        last_written: 0u64,
+        blob_size: 0u32,
+        pad0: 0u32,
+        blob: 0u64,
+        persist: 0u32,
+        attribute_count: 0u32,
+        attributes: 0u64,
+        target_alias: 0u64,
+        user_name: 0u64,
+    }
+    WinSys.rtl_move_memory_to_cred(mut cred, cred_ptr, std.mem.size_of<CredentialW>())
+    let size = cred.blob_size.to_u64()
+    let result = -1i64
+    if size > out.len() {
+        result = -2i64
+    } else if size == 0u64 {
+        result = 0i64
+    } else if cred.blob != 0u64 {
+        WinSys.rtl_move_memory_to_u8(mut out, cred.blob, size)
+        result = size.to_i64()
+    }
+    if cred.blob != 0u64 && cred.blob_size > 0u32 {
+        WinSys.rtl_zero_memory(cred.blob, cred.blob_size.to_u64())
+    }
+    WinSys.cred_free(cred_ptr)
+    result
+}
+
+/// Deletes the generic credential named by `target`; a missing credential counts as
+/// success (idempotent). Returns 1 on success (deleted or not found), 0 on an API error.
+pub fn win_cred_delete(target: [u8]) -> u64 needs { WinSys } {
+    let target_str = match (win_cred_target_str(target)) {
+        .Some(s) => s
+        .None => return 0u64
+    }
+    let target_u16 = std.sys.utf8_to_utf16_nul(target_str)
+    let ok = WinSys.cred_delete_w(target_u16.view_of(), WIN_CRED_TYPE_GENERIC, 0u32)
+    let err = if ok == 0i32 { WinSys.get_last_error() } else { 0u32 }
+    if ok != 0i32 || err == WIN_ERROR_NOT_FOUND {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (CF_UNICODETEXT <-> UTF-8)
+// ---------------------------------------------------------------------------
+
+/// Opens the clipboard with a short retry (10 attempts, 5 ms apart): another process
+/// may briefly hold it open.
+fn win_clipboard_open_with_retry() -> bool needs { WinSys } {
+    let i = 0u64
+    while i < 10u64 {
+        if WinSys.open_clipboard(0u64) != 0i32 {
+            return true
+        }
+        WinSys.sleep(5u32)
+        i += 1u64
+    }
+    false
+}
+
+/// Stores `text` (UTF-8 bytes; empty is allowed) as CF_UNICODETEXT on the Windows
+/// clipboard. Returns 1 on success, 0 on failure (locked clipboard, invalid UTF-8,
+/// allocation failure). Never traps.
+pub fn win_clipboard_write(text: [u8]) -> u64 needs { WinSys } {
+    if text.len() > 0x7fffffffu64 {
+        return 0u64
+    }
+    let s = if text.len() == 0u64 {
+        ""
+    } else {
+        let parsed: str = try {
+            std.bytes.to_str(text)?
+        } catch {
+            _ => {
+                return 0u64
+            }
+        }
+        parsed
+    }
+    let wide = std.sys.utf8_to_utf16_nul(s)
+    let bytes = wide.len() * 2u64
+    if !win_clipboard_open_with_retry() {
+        return 0u64
+    }
+    let ok = 0u64
+    if WinSys.empty_clipboard() != 0i32 {
+        let hmem = WinSys.global_alloc(WIN_GMEM_MOVEABLE, bytes)
+        if hmem != 0u64 {
+            let dst = WinSys.global_lock(hmem)
+            if dst != 0u64 {
+                WinSys.rtl_move_memory_u16(dst, wide.view_of(), bytes)
+                let _ = WinSys.global_unlock(hmem)
+                if WinSys.set_clipboard_data(WIN_CF_UNICODETEXT, hmem) != 0u64 {
+                    ok = 1u64
+                    hmem = 0u64 // the system owns the block now
+                }
+            }
+            if hmem != 0u64 {
+                let _ = WinSys.global_free(hmem)
+            }
+        }
+    }
+    let _ = WinSys.close_clipboard()
+    ok
+}
+
+/// Decodes NUL-terminated UTF-16 clipboard text at `wptr` into UTF-8 in `out`.
+/// Scans at most min(GlobalSize/2, 64M) UTF-16 units in 4096-unit chunks, stopping at the
+/// first NUL. Returns the byte count copied (>= 0), -1 on conversion failure, -2 when
+/// `out` is too small (nothing copied).
+fn win_clipboard_decode(wptr: u64, mut out: [u8]) -> i64 needs { WinSys } {
+    provide { std.mem.Arena } {
+        let gsize = WinSys.global_size(wptr)
+        let total_units = gsize / 2u64
+        let max_units = if total_units < WIN_CLIP_MAX_UNITS { total_units } else { WIN_CLIP_MAX_UNITS }
+        let chunk = 4096u64
+        let buf: [u16] = std.slice.new<u16>(chunk, 0u16)
+        let units: Vec<u16> = []
+        let pos = 0u64
+        let done = false
+        while pos < max_units && !done {
+            let remaining = max_units - pos
+            let take = if remaining < chunk { remaining } else { chunk }
+            WinSys.rtl_move_memory_to_u16(mut buf, wptr + pos * 2u64, take * 2u64)
+            let j = 0u64
+            while j < take {
+                let u = buf[j]
+                if u == 0u16 {
+                    done = true
+                    break
+                }
+                units.push(u)
+                j += 1u64
+            }
+            pos += take
+        }
+        let converted: Option<str> = try {
+            .Some(std.sys.utf16_to_utf8(units)?)
+        } catch {
+            _ => .None
+        }
+        let result = -1i64
+        match converted {
+            .Some(text) => {
+                let n = text.len()
+                if n > out.len() {
+                    result = -2i64
+                } else if n == 0u64 {
+                    result = 0i64
+                } else {
+                    let src = std.bytes.of_str(text)
+                    let sv = src.view_of()
+                    let i = 0u64
+                    while i < n {
+                        out[i] = sv[i]
+                        i += 1u64
+                    }
+                    result = n.to_i64()
+                }
+            }
+            .None => {
+                result = -1i64
+            }
+        }
+        result
+    }
+}
+
+/// Reads CF_UNICODETEXT from the Windows clipboard as UTF-8 into `out` (at most
+/// `out.len()` bytes). Returns the byte count copied (>= 0; 0 for empty text), -1 when
+/// the clipboard is locked, holds no text or the conversion fails, -2 when `out` is too
+/// small (nothing copied). Never traps on an empty or locked clipboard.
+pub fn win_clipboard_read(mut out: [u8]) -> i64 needs { WinSys } {
+    if !win_clipboard_open_with_retry() {
+        return -1i64
+    }
+    let result = -1i64
+    let h = WinSys.get_clipboard_data(WIN_CF_UNICODETEXT)
+    if h != 0u64 {
+        let wptr = WinSys.global_lock(h)
+        if wptr != 0u64 {
+            result = win_clipboard_decode(wptr, mut out)
+            let _ = WinSys.global_unlock(h)
+        }
+    }
+    let _ = WinSys.close_clipboard()
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Native save dialog (comdlg32 GetSaveFileNameW)
+// ---------------------------------------------------------------------------
+
+/// Copies `text` into a fresh process-heap UTF-16 NUL-terminated buffer; returns its
+/// address (0 on allocation failure). Release with `win_heap_free`.
+fn win_heap_utf16(text: str) -> u64 needs { WinSys } {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    let bytes = units.len() * 2u64
+    let heap = WinSys.get_process_heap()
+    let addr = WinSys.heap_alloc(heap, 0u32, bytes)
+    if addr != 0u64 {
+        WinSys.rtl_move_memory_u16(addr, units.view_of(), bytes)
+    }
+    addr
+}
+
+/// Frees a `HeapAlloc` block when `addr` is non-null (no-op for 0).
+fn win_heap_free(heap: u64, addr: u64) needs { WinSys } {
+    if addr != 0u64 {
+        let _ = WinSys.heap_free(heap, 0u32, addr)
+    }
+}
+
+/// Appends UTF-16 units (including a source's trailing NUL) to `dst`.
+fn win_utf16_push(mut dst: Vec<u16>, src: Vec<u16>) {
+    let i = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+/// `GetSaveFileNameW` filter pairs, each label/pattern pair NUL-terminated and the whole list
+/// closed by a second NUL: `BloodTerm export (*.bloodterm) | *.bloodterm | All files (*.*) | *.*`.
+fn win_save_filter_utf16() -> Vec<u16> {
+    let v: Vec<u16> = []
+    win_utf16_push(mut v, std.sys.utf8_to_utf16_nul("BloodTerm export (*.bloodterm)"))
+    win_utf16_push(mut v, std.sys.utf8_to_utf16_nul("*.bloodterm"))
+    win_utf16_push(mut v, std.sys.utf8_to_utf16_nul("All files (*.*)"))
+    win_utf16_push(mut v, std.sys.utf8_to_utf16_nul("*.*"))
+    v.push(0u16)
+    v
+}
+
+/// Decodes the NUL-terminated UTF-16 path in the dialog's file buffer (`addr`, fixed
+/// `WIN_SAVE_FILE_MAX_UNITS` capacity) to UTF-8; "" when empty or invalid UTF-16.
+fn win_save_path_utf8(addr: u64) -> str needs { WinSys } {
+    provide { std.mem.Arena } {
+        let tmp: [u16] = std.slice.new<u16>(WIN_SAVE_FILE_MAX_UNITS, 0u16)
+        WinSys.rtl_move_memory_to_u16(mut tmp, addr, WIN_SAVE_FILE_MAX_UNITS * 2u64)
+        let units: Vec<u16> = []
+        let i = 0u64
+        while i < WIN_SAVE_FILE_MAX_UNITS {
+            let u = tmp[i]
+            if u == 0u16 {
+                break
+            }
+            units.push(u)
+            i += 1u64
+        }
+        let converted: Option<str> = try {
+            .Some(std.sys.utf16_to_utf8(units)?)
+        } catch {
+            _ => .None
+        }
+        match converted {
+            .Some(text) => text
+            .None => ""
+        }
+    }
+}
+
+/// Shows the native Windows Save dialog (`GetSaveFileNameW`, comdlg32): filter
+/// `BloodTerm export (*.bloodterm)` / `All files (*.*)`, default extension `bloodterm`,
+/// title "Save BloodTerm export", `default_name` pre-filled in a 4096-unit UTF-16 buffer.
+/// Blocks until the user closes the dialog; returns the chosen UTF-8 path or "" on
+/// cancel/error. Never call from tests or headless runs.
+pub fn win_save_file_dialog(default_name: str) -> str needs { WinSys } {
+    let heap = WinSys.get_process_heap()
+    let filter_units = win_save_filter_utf16()
+    let filter_bytes = filter_units.len() * 2u64
+    let filter_addr = WinSys.heap_alloc(heap, 0u32, filter_bytes)
+    if filter_addr == 0u64 {
+        return ""
+    }
+    WinSys.rtl_move_memory_u16(filter_addr, filter_units.view_of(), filter_bytes)
+    let title_addr = win_heap_utf16("Save BloodTerm export")
+    let ext_addr = win_heap_utf16("bloodterm")
+    let file_bytes = WIN_SAVE_FILE_MAX_UNITS * 2u64
+    let file_addr = WinSys.heap_alloc(heap, 0u32, file_bytes)
+    let result = ""
+    if title_addr != 0u64 && ext_addr != 0u64 && file_addr != 0u64 {
+        WinSys.rtl_zero_memory(file_addr, file_bytes)
+        let name_units = std.sys.utf8_to_utf16_nul(default_name.trim())
+        let copy_units = if name_units.len() > WIN_SAVE_FILE_MAX_UNITS {
+            WIN_SAVE_FILE_MAX_UNITS - 1u64
+        } else {
+            name_units.len()
+        }
+        WinSys.rtl_move_memory_u16(file_addr, name_units.view_of(), copy_units * 2u64)
+        let ofn = OpenFileNameW {
+            l_struct_size: std.mem.size_of<OpenFileNameW>().to_u32(),
+            pad0: 0u32,
+            hwnd_owner: win_find_main_window(),
+            h_instance: 0u64,
+            lpstr_filter: filter_addr,
+            lpstr_custom_filter: 0u64,
+            n_max_cust_filter: 0u32,
+            n_filter_index: 1u32,
+            lpstr_file: file_addr,
+            n_max_file: WIN_SAVE_FILE_MAX_UNITS.to_u32(),
+            pad1: 0u32,
+            lpstr_file_title: 0u64,
+            n_max_file_title: 0u32,
+            pad2: 0u32,
+            lpstr_initial_dir: 0u64,
+            lpstr_title: title_addr,
+            flags: WIN_OFN_OVERWRITEPROMPT | WIN_OFN_HIDEREADONLY | WIN_OFN_NOCHANGEDIR
+                | WIN_OFN_PATHMUSTEXIST | WIN_OFN_EXPLORER,
+            n_file_offset: 0u16,
+            n_file_extension: 0u16,
+            lpstr_def_ext: ext_addr,
+            l_cust_data: 0u64,
+            lpfn_hook: 0u64,
+            lp_template_name: 0u64,
+            pv_reserved: 0u64,
+            dw_reserved: 0u32,
+            flags_ex: 0u32,
+        }
+        if WinSys.get_save_file_name_w(mut ofn) != 0i32 {
+            result = win_save_path_utf8(file_addr)
+        }
+    }
+    win_heap_free(heap, file_addr)
+    win_heap_free(heap, title_addr)
+    win_heap_free(heap, ext_addr)
+    win_heap_free(heap, filter_addr)
+    result
+}

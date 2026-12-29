@@ -1,0 +1,1213 @@
+/// Replica live SFTP layer: deferred connect to the focused live tab's host (real SSH/SFTP via
+/// `bloodterm.ssh`), local (Windows `std.sys.Fs`) + remote listings, navigation fetches,
+/// mkdir/rename/delete on both sides, real queued upload/download with `.part` + rename, and
+/// close cleanup. The no-effects SFTP command handlers only queue intents (`RepLiveSftp`); every
+/// network/filesystem side effect runs from the pump called by `rep_update` (non-snap only).
+/// Demo mode (`s.demo`) and snapshot runs (`s.snap`) never enter these paths.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Pure path helpers (Windows local segments include the drive: ["C:","Users","you"])
+// ---------------------------------------------------------------------------
+/// Windows directory for local path segments: `["C:","Users","you"]` -> `C:\Users\you`;
+/// `["C:"]` / empty -> `C:\`.
+fn rep_sftp_local_abs(parts: Vec<str>) -> str {
+    if parts.len() == 0u64 {
+        return "C:\\".clone()
+    }
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            b.push_str("\\")
+        }
+        b.push_str(parts[i].clone())
+        i += 1u64
+    }
+    let p = b.finish()
+    if p.len() == 2u64 && p.byte(1u64) == 58u8 {
+        // Bare drive ("C:"): address the drive root, not its current directory.
+        "${p}\\"
+    } else {
+        p
+    }
+}
+
+/// Splits a Windows absolute path into local pane segments, keeping the drive segment first
+/// (`C:\Users\you` -> `["C:","Users","you"]`). Handles `/` separators and ignores empty/"." parts.
+fn rep_sftp_local_segs_from_abs(abs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = abs.trim().clone()
+    if norm.is_empty() {
+        return out
+    }
+    let fwd = norm.replace("/", "\\")
+    let raw = fwd.split("\\")
+    for p in raw {
+        if !p.is_empty() && p != "." {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+fn rep_sftp_local_join(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        name.clone()
+    } else if dir.ends_with("\\") || dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}\\${name}"
+    }
+}
+
+/// POSIX remote directory for segments: `["home","deploy"]` -> `/home/deploy`; empty -> `/`.
+fn rep_sftp_remote_abs(parts: Vec<str>) -> str {
+    if parts.len() == 0u64 {
+        return "/".clone()
+    }
+    "/${rep_sftp_join_path(parts, "/")}"
+}
+
+fn rep_sftp_remote_segs(abs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = abs.trim().split("/")
+    for p in raw {
+        if !p.is_empty() && p != "." {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+fn rep_sftp_remote_join(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "/" {
+        "/${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+/// Live source/destination paths for a queued transfer.
+struct RepSfLiveXferPaths {
+    /// Local file (upload) or remote file (download).
+    src_path: str = "",
+    /// Remote directory (upload) or local directory (download).
+    dest_dir: str = "",
+}
+
+/// Builds the exact live transfer paths from path segments and an optional destination folder
+/// row (`folder` = "" for the pane's current directory).
+fn rep_sftp_live_xfer_paths(
+    upload: bool,
+    local_parts: Vec<str>,
+    remote_parts: Vec<str>,
+    name: str,
+    folder: str,
+) -> RepSfLiveXferPaths {
+    let local_dir = rep_sftp_local_abs(local_parts)
+    let remote_dir = rep_sftp_remote_abs(remote_parts)
+    if upload {
+        let dest = if folder.is_empty() {
+            remote_dir
+        } else {
+            rep_sftp_remote_join(remote_dir, folder)
+        }
+        RepSfLiveXferPaths {
+            src_path: rep_sftp_local_join(local_dir, name),
+            dest_dir: dest,
+        }
+    } else {
+        let dest = if folder.is_empty() {
+            local_dir
+        } else {
+            rep_sftp_local_join(local_dir, folder)
+        }
+        RepSfLiveXferPaths {
+            src_path: rep_sftp_remote_join(remote_dir, name),
+            dest_dir: dest,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure formatting / mapping helpers
+// ---------------------------------------------------------------------------
+/// UTC `"DD Mon YYYY"` date for Unix seconds ("" when the timestamp is missing, `<= 0`).
+/// Civil-from-days algorithm (same math as the reference `fmt_date`).
+fn rep_sftp_fmt_date(unix_s: i64) -> str {
+    if unix_s <= 0i64 {
+        return "".clone()
+    }
+    let days = unix_s / 86400i64
+    let z = days + 719468i64
+    let era = (if z >= 0i64 {
+        z
+    } else {
+        z - 146096i64
+    }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 {
+        3i64
+    } else {
+        -9i64
+    })
+    let yy = y + (if m <= 2i64 {
+        1i64
+    } else {
+        0i64
+    })
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let dd = if d < 10i64 {
+        "0${d}"
+    } else {
+        "${d}"
+    }
+    "${dd} ${months[(m - 1i64).to_u64()]} ${yy}"
+}
+
+/// Human-readable text for a host `std.sys.IoError` kind (no path).
+fn rep_sftp_io_text(e: std.sys.IoError) -> str {
+    let kind_text = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .NotPermitted => "operation not permitted"
+        .Other { code } => "OS error ${code}"
+    }
+    kind_text
+}
+
+/// Human-readable text for an SFTP operation failure: the client prefixes protocol errors with
+/// `"<op> <path>: <reason>"`; show just the reason when present.
+fn rep_sftp_op_error_text(e: bloodterm.ssh.SshFailure) -> str {
+    match e {
+        .Protocol(m) => {
+            let txt = m.clone()
+            let cut: i64 = -1i64
+            let i = 1u64
+            while i + 1u64 < txt.len() {
+                if txt.byte(i) == 58u8 && txt.byte(i + 1u64) == 32u8 {
+                    cut = i.to_i64()
+                }
+                i += 1u64
+            }
+            if cut >= 0i64 && cut.to_u64() + 2u64 < txt.len() {
+                txt[cut.to_u64() + 2u64..].clone()
+            } else {
+                txt
+            }
+        }
+        _ => rep_ssh_error_text(e),
+    }
+}
+
+/// Maps one remote listing row to a file entry (`None` for `.` / `..` / empty names). Directories
+/// are `REP_FILE_DIR` with size 0; files take `rep_kind_for_name` and their real size; `modified`
+/// is the UTC `"DD Mon YYYY"` date of `mtime` (Unix seconds).
+fn rep_sftp_remote_entry_map(e: bloodterm.ssh.SftpEntry) -> Option<RepFileEntry> {
+    if e.name.is_empty() || e.name == "." || e.name == ".." {
+        return .None
+    }
+    let is_dir = e.is_dir
+    .Some(RepFileEntry {
+        name: e.name.clone(),
+        kind: if is_dir {
+            REP_FILE_DIR
+        } else {
+            rep_kind_for_name(e.name.clone())
+        },
+        size: if is_dir {
+            0u64
+        } else {
+            e.size
+        },
+        modified: rep_sftp_fmt_date(e.mtime),
+    })
+}
+
+/// Maps and sorts a remote `sftp_list` result for the remote pane (`rep_sftp_entry_cmp`).
+fn rep_sftp_remote_entries_from(rows: Vec<bloodterm.ssh.SftpEntry>) -> Vec<RepFileEntry> {
+    let out: Vec<RepFileEntry> = []
+    for r in rows {
+        match rep_sftp_remote_entry_map(r) {
+            .Some(e) => out.push(e),
+            .None => ()
+        }
+    }
+    out.sort_by(rep_sftp_entry_cmp)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Local listing (`std.sys.Fs`: enumerate + lstat -> RepFileEntry)
+// ---------------------------------------------------------------------------
+struct RepSftpLocalListing {
+    ok: bool = false,
+    error_text: str = "",
+    entries: Vec<RepFileEntry> = [],
+}
+
+fn rep_sftp_is_part(name: str) -> bool {
+    name.len() > 5u64 && name.ends_with(".part")
+}
+
+fn rep_sftp_local_entry_for(dir: str, e: std.sys.DirEntry) -> RepFileEntry needs { std.sys.Fs } {
+    let is_dir = match e.kind {
+        .Dir => true
+        _ => false,
+    }
+    let size = 0u64
+    let modified = ""
+    let full = rep_sftp_local_join(dir.clone(), e.name.clone())
+    match (try std.sys.Fs.lstat(full)) {
+        .Ok(st) => {
+            if !is_dir {
+                size = st.len
+            }
+            modified = rep_sftp_fmt_date(st.modified.ns / 1_000_000_000i64)
+        }
+        .Err(_) => ()
+    }
+    RepFileEntry {
+        name: e.name.clone(),
+        kind: if is_dir {
+            REP_FILE_DIR
+        } else {
+            rep_kind_for_name(e.name.clone())
+        },
+        size,
+        modified,
+    }
+}
+
+/// Lists one local directory into sorted file entries (dirs first, case-insensitive name).
+/// `.part` temp files are hidden like the reference `enumerateLocal`.
+fn rep_sftp_list_local_dir(dir: str) -> RepSftpLocalListing needs { std.sys.Fs } {
+    let out = RepSftpLocalListing {}
+    match (try std.sys.Fs.list(dir.clone())) {
+        .Ok(rows) => {
+            let entries: Vec<RepFileEntry> = []
+            for r in rows {
+                if rep_sftp_is_part(r.name.clone()) {
+                    continue
+                }
+                entries.push(rep_sftp_local_entry_for(dir.clone(), r))
+            }
+            entries.sort_by(rep_sftp_entry_cmp)
+            out.ok = true
+            out.entries = entries
+        }
+        .Err(e) => {
+            out.ok = false
+            out.error_text = rep_sftp_io_text(e)
+        }
+    }
+    out
+}
+
+/// First local directory: `USERPROFILE` segments (`["C:","Users","you"]`), else `["C:"]`.
+fn rep_live_sftp_default_local_segs() -> Vec<str> needs { std.sys.Env } {
+    let home = ""
+    if std.sys.Env.var("USERPROFILE") is .Some(v) {
+        home = v.trim().clone()
+    }
+    if home.is_empty() {
+        return ["C:".clone()]
+    }
+    let segs = rep_sftp_local_segs_from_abs(home)
+    if segs.is_empty() {
+        ["C:".clone()]
+    } else {
+        segs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth resolution (vault read; called from the tick pump where `std.sys.Fs` is held)
+// ---------------------------------------------------------------------------
+struct RepLiveSftpAuth {
+    ok: bool = false,
+    error: str = "",
+    target: bloodterm.ssh.SshTarget = bloodterm.ssh.SshTarget {},
+}
+
+/// Resolves the focused tab's host credentials like `rep_live_prepare` + `rep_live_pump`:
+/// ephemeral tabs / missing hosts, agent auth, missing keys/passwords and vault read errors
+/// return readable messages; otherwise builds the `SshTarget` for `sftp_connect`.
+fn rep_live_sftp_resolve_auth(s: RepState, tab: RepTab) -> RepLiveSftpAuth needs { std.sys.Fs } {
+    let out = RepLiveSftpAuth {}
+    if tab.host_id.is_empty() {
+        out.error = "Open a host session before browsing files.".clone()
+        return out
+    }
+    let hi = rep_host_index(s, tab.host_id.clone())
+    if hi < 0i64 {
+        out.error = "Open a host session before browsing files.".clone()
+        return out
+    }
+    let h = s.hosts[hi.to_u64()].clone()
+    if h.auth_method is .Agent {
+        out.error = "SSH agent authentication is not available in this build yet.".clone()
+        return out
+    }
+    if h.auth_method is .Key {
+        if h.key_id.is_empty() {
+            out.error = "This host has no SSH key assigned. Edit the host to pick one.".clone()
+            return out
+        }
+        let vs = rep_vault_session(s)
+        match (try bloodterm.vault.key_private_material(vs, h.key_id.clone())) {
+            .Ok(mat) => {
+                out.ok = true
+                out.target = bloodterm.ssh.SshTarget {
+                    label: tab.label.clone(),
+                    hostname: tab.hostname.clone(),
+                    port: tab.port,
+                    username: tab.username.clone(),
+                    password: "",
+                    private_key: mat.0,
+                    passphrase: mat.1,
+                    auth: .Key,
+                }
+            }
+            .Err(e) => {
+                out.error = rep_vault_error_text(e)
+            }
+        }
+        return out
+    }
+    let vs = rep_vault_session(s)
+    match (try bloodterm.vault.host_password(vs, h.id.clone())) {
+        .Ok(pw) => {
+            if pw.is_empty() {
+                out.error = "No saved password for ${h.label}. Edit the host to add one."
+            } else {
+                out.ok = true
+                out.target = bloodterm.ssh.SshTarget {
+                    label: tab.label.clone(),
+                    hostname: tab.hostname.clone(),
+                    port: tab.port,
+                    username: tab.username.clone(),
+                    password: pw,
+                    private_key: "",
+                    passphrase: "",
+                    auth: .Password,
+                }
+            }
+        }
+        .Err(e) => {
+            out.error = rep_vault_error_text(e)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Session state helpers (no effects)
+// ---------------------------------------------------------------------------
+fn rep_live_sftp_visible(s: RepState) -> bool {
+    (s.view is .Sftp) || s.files_dock
+}
+
+fn rep_live_sftp_has_active_transfer(s: RepState) -> bool {
+    for t in s.sftp.transfers {
+        if t.live && t.status == REP_XFER_ACTIVE {
+            return true
+        }
+    }
+    false
+}
+
+/// Drops the browse session/UI state (pending connect/ops, paths, maps, selection, inline bars).
+/// The attached client stays until the pump sees it idle so in-flight live transfers can finish.
+fn rep_live_sftp_detach(mut s: RepState) {
+    s.live_sftp.tab_id = 0u64
+    s.live_sftp.host_id = ""
+    s.live_sftp.pending_tab_id = 0u64
+    s.live_sftp.local_ops = []
+    s.live_sftp.remote_ops = []
+    s.live_sftp.local_ready = false
+    s.live_sftp.local_listed = ""
+    s.live_sftp.remote_listed = ""
+    s.live_sftp.want_local_list = false
+    s.live_sftp.want_remote_list = false
+    s.live_sftp.failed_valid = false
+    s.live_sftp.failed_tab = 0u64
+    s.sftp.connecting = false
+    s.sftp.connected = false
+    s.sftp.error = ""
+    s.sftp.local_path = []
+    s.sftp.remote_path = []
+    s.sftp.local_dirs = std.Map.new<str, Vec<RepFileEntry>>()
+    s.sftp.remote_dirs = std.Map.new<str, Vec<RepFileEntry>>()
+    s.sftp.local_sel = ""
+    s.sftp.remote_sel = ""
+    s.sftp.active_side = REP_SIDE_LOCAL
+    rep_sftp_close_inline(mut s.sftp)
+    rep_sftp_drag_clear(mut s)
+}
+
+fn rep_live_sftp_ensure_local_path(mut s: RepState) needs { std.sys.Env } {
+    if s.live_sftp.local_ready {
+        return
+    }
+    s.sftp.local_path = rep_live_sftp_default_local_segs()
+    s.live_sftp.local_ready = true
+    s.live_sftp.local_listed = ""
+}
+
+/// Tab-close hook (no effects): detaches SFTP when the attached/pending tab closes; the pump
+/// closes an idle client on the next tick (or keeps it while live transfers still run).
+fn rep_live_sftp_forget_tab(mut s: RepState, tab_id: u64) {
+    if s.demo || tab_id == 0u64 {
+        return
+    }
+    if s.live_sftp.tab_id == tab_id {
+        rep_live_sftp_detach(mut s)
+        return
+    }
+    if s.live_sftp.pending_tab_id == tab_id {
+        s.live_sftp.pending_tab_id = 0u64
+        s.live_sftp.remote_ops = []
+        s.live_sftp.want_remote_list = false
+        s.sftp.connecting = false
+        s.sftp.connected = false
+        s.sftp.error = ""
+        rep_sftp_close_inline(mut s.sftp)
+    }
+}
+
+/// Lock hook (no effects): drops the live SFTP browse session. With `s.sftp` reset by the lock
+/// handler there are no active transfers left, so the pump closes the client on the next tick.
+fn rep_live_sftp_on_lock(mut s: RepState) {
+    if s.demo {
+        return
+    }
+    rep_live_sftp_detach(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Pump: sync, deferred connect, local/remote ops + listings, transfers, close
+// ---------------------------------------------------------------------------
+fn rep_live_sftp_close_client(mut s: RepState) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if s.live_sftp.client.connected {
+        bloodterm.ssh.sftp_close(mut s.live_sftp.client)
+    }
+    s.live_sftp.client = bloodterm.ssh.SftpClient {}
+    s.live_sftp.tab_id = 0u64
+    s.live_sftp.host_id = ""
+    s.live_sftp.local_listed = ""
+    s.live_sftp.remote_listed = ""
+    s.live_sftp.want_local_list = false
+    s.live_sftp.want_remote_list = false
+    s.sftp.connected = false
+}
+
+/// Closes a detached client once no live transfer needs it (hidden surface / closed tab / lock).
+fn rep_live_sftp_close_idle(mut s: RepState) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if !s.live_sftp.client.connected || s.live_sftp.tab_id != 0u64 {
+        return
+    }
+    if (s.mode is .Unlocked) && rep_live_sftp_has_active_transfer(s) {
+        return
+    }
+    rep_live_sftp_close_client(mut s)
+}
+
+/// Connection-died helper: a `.Closed` / `.Network` failure from an SFTP op drops the client,
+/// remembers the tab as failed (no auto-retry loop until refresh/tab change/reopen) and stores
+/// the readable message in `sftp.error`.
+fn rep_live_sftp_drop_dead_client(
+    mut s: RepState,
+    e: bloodterm.ssh.SshFailure,
+) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let fatal = match e {
+        .Closed => true
+        .Network(_) => true
+        _ => false,
+    }
+    if !fatal {
+        return
+    }
+    let tid = s.live_sftp.tab_id
+    let msg = rep_ssh_error_text(e)
+    rep_live_sftp_close_client(mut s)
+    if tid != 0u64 {
+        s.live_sftp.failed_valid = true
+        s.live_sftp.failed_tab = tid
+    }
+    s.sftp.connected = false
+    s.sftp.connecting = false
+    s.sftp.error = msg
+}
+
+fn rep_live_sftp_connect_failed(mut s: RepState, tid: u64, msg: str) {
+    s.live_sftp.pending_tab_id = 0u64
+    s.live_sftp.failed_valid = true
+    s.live_sftp.failed_tab = tid
+    s.sftp.connecting = false
+    s.sftp.connected = false
+    s.sftp.error = msg.clone()
+    rep_push_toast(mut s, REP_TOAST_DANGER, "SFTP is not connected: ${msg}")
+}
+
+/// Brings the runtime in line with the focused tab: drops/queues the session on tab change and
+/// queues the deferred connect (runs on the next non-snap `.Tick`) when none is attached.
+fn rep_live_sftp_sync_target(mut s: RepState) needs { std.sys.Env } {
+    let tid = rep_live_focused_tab_id(s)
+    let ti = if tid == 0u64 {
+        -1i64
+    } else {
+        rep_tab_index(s, tid.to_i64())
+    }
+    let has_tab = ti >= 0i64
+    if s.live_sftp.tab_id != 0u64 && (!has_tab || s.live_sftp.tab_id != tid) {
+        rep_live_sftp_detach(mut s)
+    }
+    if s.live_sftp.pending_tab_id != 0u64 && s.live_sftp.pending_tab_id != tid {
+        s.live_sftp.pending_tab_id = 0u64
+        s.live_sftp.remote_ops = []
+        s.live_sftp.want_remote_list = false
+        s.sftp.connecting = false
+        s.sftp.connected = false
+        s.sftp.error = ""
+        rep_sftp_close_inline(mut s.sftp)
+    }
+    if !has_tab {
+        if s.live_sftp.tab_id == 0u64 && s.live_sftp.pending_tab_id == 0u64
+            && !(s.live_sftp.failed_valid && s.live_sftp.failed_tab == 0u64) {
+            let msg = "Open a host session before browsing files.".clone()
+            s.live_sftp.failed_valid = true
+            s.live_sftp.failed_tab = 0u64
+            s.sftp.connecting = false
+            s.sftp.connected = false
+            s.sftp.error = msg.clone()
+            rep_push_toast(mut s, REP_TOAST_DANGER, "SFTP is not connected: ${msg}")
+        }
+        return
+    }
+    if s.live_sftp.tab_id == tid && s.live_sftp.tab_id != 0u64 {
+        s.sftp.connecting = false
+        s.sftp.connected = true
+        return
+    }
+    if s.live_sftp.pending_tab_id == tid {
+        s.sftp.connecting = true
+        s.sftp.connected = false
+        return
+    }
+    if s.live_sftp.failed_valid && s.live_sftp.failed_tab == tid {
+        s.sftp.connecting = false
+        s.sftp.connected = false
+        return
+    }
+    // Queue the deferred connect (blocking `sftp_connect` runs on the next `.Tick`).
+    s.live_sftp.pending_tab_id = tid
+    s.live_sftp.failed_valid = false
+    s.sftp.connecting = true
+    s.sftp.connected = false
+    s.sftp.error = ""
+    if !s.live_sftp.local_ready {
+        s.sftp.local_path = rep_live_sftp_default_local_segs()
+        s.live_sftp.local_ready = true
+        s.live_sftp.local_listed = ""
+    }
+}
+
+/// Tick-only: resolves vault auth and runs the blocking `sftp_connect` for the pending tab, then
+/// initializes the local/remote panes (local from `USERPROFILE`, remote from the SFTP home or `/`
+/// when `start_sftp_at_home` is off) and clears the browse maps for a fresh session.
+fn rep_live_sftp_process_connect(mut s: RepState) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let tid = s.live_sftp.pending_tab_id
+    if tid == 0u64 {
+        return
+    }
+    let ti = rep_tab_index(s, tid.to_i64())
+    if ti < 0i64 {
+        s.live_sftp.pending_tab_id = 0u64
+        s.sftp.connecting = false
+        s.sftp.connected = false
+        return
+    }
+    if s.live_sftp.client.connected {
+        if rep_live_sftp_has_active_transfer(s) {
+            // Let the old client finish in-flight transfers before reconnecting.
+            return
+        }
+        rep_live_sftp_close_client(mut s)
+    }
+    let tab = s.tabs[ti.to_u64()].clone()
+    let auth = rep_live_sftp_resolve_auth(s, tab.clone())
+    if !auth.ok {
+        rep_live_sftp_connect_failed(mut s, tid, auth.error.clone())
+        return
+    }
+    s.live_sftp.pending_tab_id = 0u64
+    match (try bloodterm.ssh.sftp_connect(auth.target.clone(), s.known.clone())) {
+        .Ok(cl) => {
+            let ti2 = rep_tab_index(s, tid.to_i64())
+            let still = ti2 >= 0i64 && rep_live_sftp_visible(s) && (s.mode is .Unlocked)
+                && rep_live_focused_tab_id(s) == tid
+            if !still {
+                // Tab closed / focus moved / panel hidden while the blocking connect ran.
+                let c = cl
+                bloodterm.ssh.sftp_close(mut c)
+                s.sftp.connecting = false
+                s.sftp.connected = false
+                return
+            }
+            s.live_sftp.client = cl
+            s.live_sftp.tab_id = tid
+            s.live_sftp.host_id = tab.host_id.clone()
+            s.live_sftp.local_ready = true
+            s.live_sftp.local_listed = ""
+            s.live_sftp.remote_listed = ""
+            s.live_sftp.want_local_list = false
+            s.live_sftp.want_remote_list = false
+            s.live_sftp.failed_valid = false
+            s.live_sftp.failed_tab = 0u64
+            s.sftp.connected = true
+            s.sftp.connecting = false
+            s.sftp.error = ""
+            s.sftp.local_path = rep_live_sftp_default_local_segs()
+            let home = if s.live_sftp.client.home.is_empty() {
+                "/".clone()
+            } else {
+                s.live_sftp.client.home.clone()
+            }
+            s.sftp.remote_path = if s.settings.start_sftp_at_home {
+                rep_sftp_remote_segs(home)
+            } else {
+                []
+            }
+            s.sftp.local_dirs = std.Map.new<str, Vec<RepFileEntry>>()
+            s.sftp.remote_dirs = std.Map.new<str, Vec<RepFileEntry>>()
+            s.sftp.local_sel = ""
+            s.sftp.remote_sel = ""
+            s.sftp.active_side = REP_SIDE_LOCAL
+            rep_sftp_close_inline(mut s.sftp)
+        }
+        .Err(e) => {
+            rep_live_sftp_connect_failed(mut s, tid, rep_ssh_error_text(e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local side ops + listing (Fs only; no SSH needed)
+// ---------------------------------------------------------------------------
+fn rep_live_sftp_run_local_op(mut s: RepState, op: RepLiveSftpOp) needs { std.sys.Fs } {
+    let side = op.side
+    if op.kind == REP_LSFTP_OP_MKDIR {
+        let path = rep_sftp_local_join(op.dir.clone(), op.name.clone())
+        let ok = try {
+            std.sys.Fs.create_dir(path)?
+            true
+        } catch {
+            e => {
+                s.sftp.folder_error = "Couldn't create folder: ${rep_sftp_io_text(e)}"
+                false
+            }
+        }
+        if ok {
+            s.sftp.folder_open = false
+            s.sftp.folder_error = ""
+            s.live_sftp.want_local_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Folder created")
+        }
+    } else if op.kind == REP_LSFTP_OP_RENAME {
+        let from_path = rep_sftp_local_join(op.dir.clone(), op.from.clone())
+        let to_path = rep_sftp_local_join(op.dir.clone(), op.name.clone())
+        let ok = try {
+            std.sys.Fs.rename(from_path, to_path)?
+            true
+        } catch {
+            e => {
+                s.sftp.rename_error = "Couldn't rename: ${rep_sftp_io_text(e)}"
+                false
+            }
+        }
+        if ok {
+            s.sftp.rename_open = false
+            s.sftp.rename_error = ""
+            rep_sftp_set_sel(mut s.sftp, side, op.name.clone())
+            s.sftp.active_side = side
+            s.live_sftp.want_local_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Renamed to “${op.name}”")
+        }
+    } else {
+        let path = rep_sftp_local_join(op.dir.clone(), op.name.clone())
+        let ok = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            e => {
+                rep_push_toast(
+                    mut s,
+                    REP_TOAST_DANGER,
+                    "Couldn't delete “${op.name}”: ${rep_sftp_io_text(e)}",
+                )
+                false
+            }
+        }
+        if ok {
+            rep_sftp_set_sel(mut s.sftp, side, "")
+            rep_sftp_close_inline(mut s.sftp)
+            s.live_sftp.want_local_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Deleted “${op.name}”")
+        }
+    }
+}
+
+fn rep_live_sftp_process_local(mut s: RepState) needs { std.sys.Fs } {
+    let guard = 0u64
+    while !s.live_sftp.local_ops.is_empty() && guard < 64u64 {
+        let op = s.live_sftp.local_ops[0u64].clone()
+        s.live_sftp.local_ops = s.live_sftp.local_ops.slice(1u64, s.live_sftp.local_ops.len())
+        rep_live_sftp_run_local_op(mut s, op)
+        guard += 1u64
+    }
+    let key = rep_sftp_local_key(s.sftp)
+    if s.live_sftp.local_listed == key && !s.live_sftp.want_local_list {
+        return
+    }
+    let dir = rep_sftp_local_abs(s.sftp.local_path.clone())
+    let listing = rep_sftp_list_local_dir(dir)
+    if !listing.ok {
+        rep_sftp_put_entries(mut s.sftp, REP_SIDE_LOCAL, key.clone(), [])
+        s.live_sftp.local_listed = key
+        s.live_sftp.want_local_list = false
+        s.sftp.error = "Couldn't list local folder: ${listing.error_text}"
+        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't list local folder: ${listing.error_text}")
+        return
+    }
+    rep_sftp_put_entries(mut s.sftp, REP_SIDE_LOCAL, key.clone(), listing.entries.clone())
+    s.live_sftp.local_listed = key
+    s.live_sftp.want_local_list = false
+}
+
+// ---------------------------------------------------------------------------
+// Remote side ops + listing (attached client; tick only)
+// ---------------------------------------------------------------------------
+fn rep_live_sftp_fail_remote_ops(mut s: RepState) {
+    if s.live_sftp.remote_ops.is_empty() {
+        return
+    }
+    let msg = if s.sftp.error.is_empty() {
+        "SFTP is not connected".clone()
+    } else {
+        s.sftp.error.clone()
+    }
+    let ops = s.live_sftp.remote_ops.clone()
+    s.live_sftp.remote_ops = []
+    for op in ops {
+        if op.kind == REP_LSFTP_OP_DELETE {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't delete “${op.name}”: ${msg}")
+        } else if op.kind == REP_LSFTP_OP_RENAME {
+            s.sftp.rename_error = "Couldn't rename: ${msg}"
+        } else {
+            s.sftp.folder_error = "Couldn't create folder: ${msg}"
+        }
+    }
+}
+
+fn rep_live_sftp_run_remote_op(
+    mut s: RepState,
+    op: RepLiveSftpOp,
+) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let side = op.side
+    if op.kind == REP_LSFTP_OP_MKDIR {
+        let path = rep_sftp_remote_join(op.dir.clone(), op.name.clone())
+        let ok = try {
+            bloodterm.ssh.sftp_mkdir(mut s.live_sftp.client, path)?
+            true
+        } catch {
+            e => {
+                s.sftp.folder_error = "Couldn't create folder: ${rep_sftp_op_error_text(e)}"
+                rep_live_sftp_drop_dead_client(mut s, e)
+                false
+            }
+        }
+        if ok {
+            s.sftp.folder_open = false
+            s.sftp.folder_error = ""
+            s.live_sftp.want_remote_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Folder created")
+        }
+    } else if op.kind == REP_LSFTP_OP_RENAME {
+        let from_path = rep_sftp_remote_join(op.dir.clone(), op.from.clone())
+        let to_path = rep_sftp_remote_join(op.dir.clone(), op.name.clone())
+        let ok = try {
+            bloodterm.ssh.sftp_rename(mut s.live_sftp.client, from_path, to_path)?
+            true
+        } catch {
+            e => {
+                s.sftp.rename_error = "Couldn't rename: ${rep_sftp_op_error_text(e)}"
+                rep_live_sftp_drop_dead_client(mut s, e)
+                false
+            }
+        }
+        if ok {
+            s.sftp.rename_open = false
+            s.sftp.rename_error = ""
+            rep_sftp_set_sel(mut s.sftp, side, op.name.clone())
+            s.sftp.active_side = side
+            s.live_sftp.want_remote_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Renamed to “${op.name}”")
+        }
+    } else {
+        let path = rep_sftp_remote_join(op.dir.clone(), op.name.clone())
+        let is_dir = op.is_dir
+        let ok = try {
+            if is_dir {
+                bloodterm.ssh.sftp_rmdir(mut s.live_sftp.client, path.clone())?
+            } else {
+                bloodterm.ssh.sftp_remove(mut s.live_sftp.client, path.clone())?
+            }
+            true
+        } catch {
+            e => {
+                rep_push_toast(
+                    mut s,
+                    REP_TOAST_DANGER,
+                    "Couldn't delete “${op.name}”: ${rep_sftp_op_error_text(e)}",
+                )
+                rep_live_sftp_drop_dead_client(mut s, e)
+                false
+            }
+        }
+        if ok {
+            rep_sftp_set_sel(mut s.sftp, side, "")
+            rep_sftp_close_inline(mut s.sftp)
+            s.live_sftp.want_remote_list = true
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Deleted “${op.name}”")
+        }
+    }
+}
+
+fn rep_live_sftp_process_remote(
+    mut s: RepState,
+) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if !s.live_sftp.client.connected {
+        if s.live_sftp.pending_tab_id != 0u64 {
+            return // deferred connect still in flight: ops wait for it
+        }
+        rep_live_sftp_fail_remote_ops(mut s)
+        return
+    }
+    let guard = 0u64
+    while !s.live_sftp.remote_ops.is_empty() && guard < 64u64 && s.live_sftp.client.connected {
+        let op = s.live_sftp.remote_ops[0u64].clone()
+        s.live_sftp.remote_ops = s.live_sftp.remote_ops.slice(1u64, s.live_sftp.remote_ops.len())
+        rep_live_sftp_run_remote_op(mut s, op)
+        guard += 1u64
+    }
+    if !s.live_sftp.client.connected {
+        rep_live_sftp_fail_remote_ops(mut s)
+        return
+    }
+    let key = rep_sftp_remote_key(s.sftp)
+    if s.live_sftp.remote_listed == key && !s.live_sftp.want_remote_list {
+        return
+    }
+    let dir = rep_sftp_remote_abs(s.sftp.remote_path.clone())
+    match (try bloodterm.ssh.sftp_list(mut s.live_sftp.client, dir.clone())) {
+        .Ok(rows) => {
+            let entries = rep_sftp_remote_entries_from(rows)
+            rep_sftp_put_entries(mut s.sftp, REP_SIDE_REMOTE, key.clone(), entries)
+            s.live_sftp.remote_listed = key
+            s.live_sftp.want_remote_list = false
+            if !s.sftp.error.is_empty() {
+                s.sftp.error = ""
+            }
+        }
+        .Err(e) => {
+            let msg = rep_sftp_op_error_text(e)
+            s.live_sftp.remote_listed = key.clone()
+            s.live_sftp.want_remote_list = false
+            let prev: Option<Vec<RepFileEntry>> = s.sftp.remote_dirs.get_cloned_str(key.clone())
+            if prev is .None {
+                rep_sftp_put_entries(mut s.sftp, REP_SIDE_REMOTE, key.clone(), [])
+            }
+            s.sftp.error = "Couldn't list remote folder: ${msg}"
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't list remote folder: ${msg}")
+            rep_live_sftp_drop_dead_client(mut s, e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live transfers (one queued row per tick, blocking bounded)
+// ---------------------------------------------------------------------------
+fn rep_live_sftp_fail_active_transfers(mut s: RepState) {
+    let msg = if s.sftp.error.is_empty() {
+        "SFTP is not connected".clone()
+    } else {
+        s.sftp.error.clone()
+    }
+    let i = 0u64
+    while i < s.sftp.transfers.len() {
+        if s.sftp.transfers[i].live && s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+            s.sftp.transfers[i].status = REP_XFER_FAILED
+            s.sftp.transfers[i].error = msg.clone()
+            s.sftp.transfers[i].done = 0.0
+            if s.sftp.transfers[i].dir == REP_XFER_UPLOAD {
+                rep_push_toast(mut s, REP_TOAST_DANGER, "Upload failed: ${msg}")
+            } else {
+                rep_push_toast(mut s, REP_TOAST_DANGER, "Download failed: ${msg}")
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn rep_live_sftp_process_transfer(mut s: RepState) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let idx: i64 = -1i64
+    let i = 0u64
+    while i < s.sftp.transfers.len() {
+        if s.sftp.transfers[i].live && s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+            idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if idx < 0i64 {
+        return
+    }
+    if !s.live_sftp.client.connected {
+        if s.live_sftp.pending_tab_id != 0u64 {
+            return // wait for the deferred connect to resolve
+        }
+        rep_live_sftp_fail_active_transfers(mut s)
+        return
+    }
+    let ix = idx.to_u64()
+    let tr = s.sftp.transfers[ix].clone()
+    let upload = tr.dir == REP_XFER_UPLOAD
+    let ok = false
+    let err = ""
+    if upload {
+        match (try std.sys.Fs.read(tr.src_path.clone())) {
+            .Ok(data) => {
+                let final_path = rep_sftp_remote_join(tr.dest_dir.clone(), tr.name.clone())
+                let part_path = "${final_path}.part"
+                let wrote = try {
+                    bloodterm.ssh.sftp_write_file(
+                        mut s.live_sftp.client,
+                        part_path.clone(),
+                        data.view_of(),
+                    )?
+                    true
+                } catch {
+                    e => {
+                        err = rep_sftp_op_error_text(e)
+                        let _ = try {
+                            bloodterm.ssh.sftp_remove(mut s.live_sftp.client, part_path.clone())?
+                            0u8
+                        } catch {
+                            _ => 1u8
+                        }
+                        rep_live_sftp_drop_dead_client(mut s, e)
+                        false
+                    }
+                }
+                if wrote {
+                    let renamed = try {
+                        bloodterm.ssh.sftp_rename(
+                            mut s.live_sftp.client,
+                            part_path.clone(),
+                            final_path.clone(),
+                        )?
+                        true
+                    } catch {
+                        e => {
+                            err = rep_sftp_op_error_text(e)
+                            let _ = try {
+                                bloodterm.ssh.sftp_remove(mut s.live_sftp.client, part_path.clone())?
+                                0u8
+                            } catch {
+                                _ => 1u8
+                            }
+                            rep_live_sftp_drop_dead_client(mut s, e)
+                            false
+                        }
+                    }
+                    if renamed {
+                        ok = true
+                    }
+                }
+            }
+            .Err(e) => {
+                err = rep_sftp_io_text(e)
+            }
+        }
+    } else {
+        let local_path = rep_sftp_local_join(tr.dest_dir.clone(), tr.name.clone())
+        match (try bloodterm.ssh.sftp_download(
+            mut s.live_sftp.client,
+            tr.src_path.clone(),
+            local_path.clone(),
+        )) {
+            .Ok(_) => {
+                ok = true
+            }
+            .Err(e) => {
+                err = rep_sftp_op_error_text(e)
+                let _ = try {
+                    std.sys.Fs.remove("${local_path}.part")?
+                    0u8
+                } catch {
+                    _ => 1u8
+                }
+                rep_live_sftp_drop_dead_client(mut s, e)
+            }
+        }
+    }
+    if ok {
+        s.sftp.transfers[ix].status = REP_XFER_DONE
+        s.sftp.transfers[ix].done = s.sftp.transfers[ix].total.to_f64()
+        s.sftp.transfers[ix].error = ""
+        s.sftp.transfers[ix].speed = 0.0
+        if upload {
+            if s.live_sftp.tab_id != 0u64 && rep_live_sftp_visible(s) {
+                s.live_sftp.want_remote_list = true
+            }
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Uploaded “${tr.name}”")
+        } else {
+            if rep_live_sftp_visible(s) && s.live_sftp.local_ready {
+                s.live_sftp.want_local_list = true
+            }
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Downloaded “${tr.name}”")
+        }
+    } else {
+        s.sftp.transfers[ix].status = REP_XFER_FAILED
+        s.sftp.transfers[ix].done = 0.0
+        s.sftp.transfers[ix].error = err.clone()
+        if upload {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Upload failed: ${err}")
+        } else {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Download failed: ${err}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pump entry points (`rep_update` calls these on `.Cmd` / `.Tick` / `.WinSize`)
+// ---------------------------------------------------------------------------
+/// True while the live SFTP runtime has queued work (deferred connect, pending ops/listings,
+/// active live transfers, idle client to close).
+fn rep_live_sftp_wants_tick(s: RepState) -> bool {
+    if s.demo || s.snap {
+        return false
+    }
+    if !(s.mode is .Unlocked) {
+        return s.live_sftp.client.connected
+    }
+    if s.live_sftp.pending_tab_id != 0u64
+        || !s.live_sftp.local_ops.is_empty()
+        || !s.live_sftp.remote_ops.is_empty() {
+        return true
+    }
+    if s.live_sftp.want_local_list || s.live_sftp.want_remote_list {
+        return true
+    }
+    if rep_live_sftp_has_active_transfer(s) {
+        return true
+    }
+    if s.live_sftp.client.connected {
+        if s.live_sftp.tab_id == 0u64 {
+            return true // detached client waiting to close (or finishing live transfers)
+        }
+        if rep_live_sftp_visible(s) {
+            if s.live_sftp.local_listed != rep_sftp_local_key(s.sftp)
+                || s.live_sftp.remote_listed != rep_sftp_remote_key(s.sftp) {
+                return true
+            }
+        }
+    }
+    if rep_live_sftp_visible(s) && s.live_sftp.local_listed != rep_sftp_local_key(s.sftp) {
+        return true
+    }
+    false
+}
+
+/// Arms one shared 16 ms `.Tick` when live SFTP wants work and no timer is pending. Reuses the
+/// live SSH guard (`live_tick_armed`): the `.Tick` handler runs every pump (live SFTP included)
+/// and re-arms whichever chain still wants work, so no second 16 ms chain is scheduled.
+fn rep_live_sftp_arm_tick(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.snap || s.live_tick_armed || s.sftp_tick_armed {
+        return
+    }
+    if !rep_live_sftp_wants_tick(s) {
+        return
+    }
+    s.live_tick_armed = true
+    cmds.after(std.time.millis(16i64), .Tick)
+}
+
+/// Live SFTP pump. `do_io = false` (`.Cmd` / `.WinSize`) queues the deferred connect, syncs the
+/// focused tab and runs cheap local Fs work (listing, local mkdir/rename/delete). `do_io = true`
+/// (`.Tick`) additionally runs the blocking `sftp_connect`, remote listings/ops and one queued
+/// live transfer, and closes an idle detached client. Never called in demo or snapshot runs.
+fn rep_live_sftp_pump(mut s: RepState, do_io: bool) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    if s.demo || s.snap {
+        return
+    }
+    let unlocked = s.mode is .Unlocked
+    let visible = unlocked && rep_live_sftp_visible(s)
+    if !visible {
+        rep_live_sftp_detach(mut s)
+    } else {
+        rep_live_sftp_sync_target(mut s)
+    }
+    if !do_io {
+        if visible {
+            rep_live_sftp_ensure_local_path(mut s)
+            rep_live_sftp_process_local(mut s)
+        }
+        return
+    }
+    if visible {
+        rep_live_sftp_process_connect(mut s)
+        rep_live_sftp_ensure_local_path(mut s)
+        rep_live_sftp_process_local(mut s)
+        rep_live_sftp_process_remote(mut s)
+    }
+    if unlocked {
+        rep_live_sftp_process_transfer(mut s)
+    }
+    rep_live_sftp_close_idle(mut s)
+}

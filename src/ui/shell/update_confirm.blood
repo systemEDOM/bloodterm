@@ -1,0 +1,145 @@
+/// Replica updater restart confirmation dialog (CppTerm `paintUpdateRestartConfirm`,
+/// live.cpp:3255-3298): full-window scrim (click cancels), 470 px dialog with the H1 title
+/// "Restart to finish updating?", Ghost X close, SMALL muted `Update v<version>` subtitle, BODY
+/// explanation, SMALL muted sessions line (singular/plural) and Ghost `Cancel` + Primary
+/// `Restart now` (Refresh icon). Shown above overlays and below toasts when live unlocked with
+/// `restart_confirm`; Escape cancels (app_qt.h Escape priority).
+namespace bloodterm
+
+fn rep_update_confirm_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let version = s.updater.version.clone()
+    let sessions = std.num.max<i64>(0i64, s.updater.pending_sessions)
+    let subtitle = "Update v${version}"
+    let body = "BloodTerm v${version} is verified and ready. Restarting installs it now."
+    let sessions_line = if sessions == 1i64 {
+        "Restart to finish updating? This closes 1 session."
+    } else {
+        "Restart to finish updating? This closes ${sessions} sessions."
+    }
+    let pad = 24.0
+    let dw = std.num.min<f32>(470.0, vw - 32.0)
+    let inner_w = dw - pad * 2.0
+    let body_h = rep_wrap_h(mut v, body.clone(), theme.body(), inner_w)
+    let sessions_h = rep_wrap_h(mut v, sessions_line.clone(), theme.small(), inner_w)
+    let h1_h = 27.0
+    let small_h = 17.0
+    let btn_h = 32.0
+    let dlg_h = pad + h1_h + 4.0 + small_h + 14.0 + body_h + 8.0 + sessions_h + 18.0 + btn_h + pad
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dlg_h) * 0.5
+    let restart_w = rep_btn_w(mut v, "Restart now", false, true)
+    let cancel_w = rep_btn_w(mut v, "Cancel", false, false)
+    v.stack("rep-upd-confirm-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-upd-confirm-scrim", t, .Some(.Cmd("update-confirm-cancel")))
+        v.col("rep-upd-confirm-anchor", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: dx,
+                top: dy,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_dialog_box(mut v, "update-confirm-dialog", dw, dlg_h, t, false) { mut v =>
+                // Swallow clicks on the dialog surface so only the scrim outside cancels.
+                v.on_click(.Cmd("update-confirm-dialog"))
+                v.stack("upd-confirm-surface", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(dlg_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    v.col("upd-confirm-content", ui.Box {
+                        w: .Fixed(dw),
+                        h: .Fixed(dlg_h),
+                        gap: 0.0,
+                        pad: ui.Insets.all(pad),
+                    }) { mut v =>
+                        rep_label_w(mut v, "upd-confirm-title", "Restart to finish updating?", theme.h1(), t.text, .Left, inner_w - 34.0)
+                        rep_gap_h(mut v, "upd-confirm-g1", 4.0)
+                        rep_label_w(mut v, "upd-confirm-sub", subtitle, theme.small(), t.muted, .Left, inner_w)
+                        rep_gap_h(mut v, "upd-confirm-g2", 14.0)
+                        v.col("upd-confirm-body", ui.Box {
+                            w: .Fixed(inner_w),
+                            h: .Fixed(body_h),
+                            gap: 0.0,
+                        }) { mut v =>
+                            rep_set_wrap(mut v, "upd-confirm-body-text", body.clone(), theme.body(), t.text, .Left, inner_w)
+                        }
+                        rep_gap_h(mut v, "upd-confirm-g3", 8.0)
+                        v.col("upd-confirm-sess", ui.Box {
+                            w: .Fixed(inner_w),
+                            h: .Fixed(sessions_h),
+                            gap: 0.0,
+                        }) { mut v =>
+                            rep_set_wrap(mut v, "upd-confirm-sess-text", sessions_line.clone(), theme.small(), t.muted, .Left, inner_w)
+                        }
+                        rep_gap_h(mut v, "upd-confirm-g4", 18.0)
+                        v.row("upd-confirm-actions", ui.Box {
+                            w: .Fixed(inner_w),
+                            h: .Fixed(btn_h),
+                            gap: 0.0,
+                            align: .Center,
+                            justify: .End,
+                        }) { mut v =>
+                            rep_btn(
+                                mut v,
+                                "upd-confirm-cancel",
+                                "Cancel",
+                                .Ghost,
+                                t,
+                                false,
+                                true,
+                                .None,
+                                14.0,
+                                .Center,
+                                t.panel,
+                                cancel_w,
+                                .Some(.Cmd("update-confirm-cancel")),
+                            )
+                            rep_gap_w(mut v, "upd-confirm-ag", 8.0)
+                            rep_btn(
+                                mut v,
+                                "upd-confirm-restart",
+                                "Restart now",
+                                .Primary,
+                                t,
+                                false,
+                                true,
+                                .Some(.Refresh),
+                                14.0,
+                                .Center,
+                                t.panel,
+                                restart_w,
+                                .Some(.Cmd("update-confirm-restart")),
+                            )
+                        }
+                    }
+                    // Ghost 30x30 X at (dlg.r() - 16 - 30, dlg.y + 12).
+                    v.col("upd-confirm-close", ui.Box {
+                        w: .Fixed(dw),
+                        h: .Fixed(dlg_h),
+                        gap: 0.0,
+                        pad: ui.Insets {
+                            left: dw - 46.0,
+                            top: 12.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        rep_icon_btn(mut v, "upd-confirm-x", .X, 30.0, 30.0, .Ghost, t, 16.0, t.panel, .Some(.Cmd("update-confirm-cancel")))
+                    }
+                }
+            }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("update-confirm-cancel"))
+}

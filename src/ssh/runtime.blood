@@ -1,0 +1,215 @@
+/// Channel runtime: input, resize, close, packet dispatch, non-blocking poll and output.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Runtime: input, resize, polling
+// ---------------------------------------------------------------------------
+fn channel_packet(
+    mut c: SshConn,
+    msg_type: u8,
+    data: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let b = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+    b.push_byte(msg_type)
+    b.push_u32_be(c.remote_ch)
+    put_str(mut b, data)
+    send_packet_impl(mut c, b.view_of())?
+}
+
+pub fn send_input(
+    mut c: SshConn,
+    data: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    if !c.open {
+        return
+    }
+    let off: u64 = 0u64
+    while off < data.len() {
+        let chunk = if data.len() - off > c.remote_maxpkt {
+            c.remote_maxpkt
+        } else {
+            data.len() - off
+        }
+        channel_packet(mut c, 94u8, data[off..off + chunk])?
+        off += chunk
+    }
+}
+
+pub fn send_resize(
+    mut c: SshConn,
+    cols: u16,
+    rows: u16,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    if !c.open || c.kind != 1u8 {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_byte(98u8)
+    b.push_u32_be(c.remote_ch)
+    put_str_s(mut b, "window-change")
+    put_bool(mut b, false)
+    b.push_u32_be(cols.to_u32())
+    b.push_u32_be(rows.to_u32())
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    send_packet_impl(mut c, b.view_of())?
+}
+
+pub fn close_conn(mut c: SshConn) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if c.fd >= 0i32 {
+        if c.open {
+            let b = std.bytes.Bytes.with_capacity(8u64)
+            b.push_byte(97u8)
+            b.push_u32_be(c.remote_ch)
+            let _ = try send_packet_impl(mut c, b.view_of())
+        }
+        raw_close(c.fd)
+        c.fd = -1i32
+        c.open = false
+    }
+}
+
+fn handle_packet(
+    mut c: SshConn,
+    p: Vec<u8>,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    if p.len() == 0u64 {
+        return
+    }
+    let t = p[0]
+    if t == 94u8 || t == 95u8 {
+        // CHANNEL_DATA / CHANNEL_EXTENDED_DATA
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _rcpt = r_u32(mut r) ?? 0u32
+        if t == 95u8 {
+            let _ = r_u32(mut r) ?? 0u32
+        }
+        let data = r_str(mut r) ?? []
+        for b in data {
+            c.recv_bytes.push(b)
+        }
+        // Replenish the server's send window.
+        let adj = std.bytes.Bytes.with_capacity(8u64)
+        adj.push_byte(93u8)
+        adj.push_u32_be(c.remote_ch)
+        adj.push_u32_be(data.len().to_u32())
+        let _ = try send_packet_impl(mut c, adj.view_of())
+        c.local_window = c.local_window + data.len()
+    } else if t == 93u8 {
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _ = r_u32(mut r) ?? 0u32
+        let add = r_u32(mut r) ?? 0u32
+        c.remote_window = c.remote_window + add.to_u64()
+    } else if t == 96u8 {
+        // CHANNEL_EOF: nothing to do; exit-status / close follow.
+    } else if t == 97u8 || t == 1u8 {
+        if t == 1u8 {
+            c.close_reason = disconnect_reason(p)
+        } else if c.close_reason.is_empty() {
+            c.close_reason = "Connection closed."
+        }
+        c.open = false
+        c.exited = true
+    } else if t == 98u8 {
+        // CHANNEL_REQUEST: parse exit-status
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _ = r_u32(mut r) ?? 0u32
+        let req = r_str_owned(mut r) ?? []
+        let _want = r_bool(mut r) ?? false
+        let req_s = std.text.from_utf8(req) ?? ""
+        if req_s == "exit-status" {
+            c.exit_status = (r_u32(mut r) ?? 0u32).to_i64()
+        } else if req_s == "exit-signal" {
+            c.exit_status = -1i64
+        }
+    } else if t == 80u8 {
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _ = r_str(mut r) ?? []
+        let want = r_bool(mut r) ?? false
+        if want {
+            let b = std.bytes.Bytes.with_capacity(1u64)
+            b.push_byte(82u8)
+            let _ = try send_packet_impl(mut c, b.view_of())
+        }
+    } else if t == 90u8 {
+        // Incoming CHANNEL_OPEN: refuse (RFC 4254 section 5.1): the failure reply carries the
+        // sender's channel number as the recipient, a reason code, description and language.
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _typ = r_str_owned(mut r) ?? []
+        let recipient = r_u32(mut r) ?? 0u32
+        // We do not support server-initiated channels (remote forwarding).
+        let b = std.bytes.Bytes.with_capacity(72u64)
+        b.push_byte(92u8)
+        b.push_u32_be(recipient)
+        b.push_u32_be(1u32)
+        put_str_s(mut b, "Administratively prohibited")
+        put_str_s(mut b, "")
+        let _ = try send_packet_impl(mut c, b.view_of())
+    }
+    // Ignore 2, 4, 7, 80(handled), 91/99/100 during startup.
+}
+
+/// Non-blocking: drain the socket and process any complete packets.
+pub fn poll(mut c: SshConn) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if c.fd < 0i32 || c.failed {
+        return
+    }
+    let rounds = 0u64
+    loop {
+        let r = raw_recv(c.fd)
+        match r {
+            .Data(v) => {
+                c.in_buf.push_bytes(v)
+                rounds = 0u64
+            }
+            .Eof => {
+                c.failed = true
+                c.open = false
+                c.close_reason = "Connection closed."
+                return
+            }
+            .WouldBlock => { }
+            .Error => {
+                c.failed = true
+                c.open = false
+                return
+            }
+        }
+        // Extract all complete packets.
+        loop {
+            let pkt: Option<Vec<u8>> = try {
+                try_extract(mut c)?
+            } catch {
+                _ => {
+                    c.failed = true
+                    .None
+                }
+            }
+            match pkt {
+                .Some(p) => {
+                    let _ = try handle_packet(mut c, p)
+                    if c.fd < 0i32 {
+                        return
+                    }
+                }
+                .None => break
+            }
+        }
+        if !(r is .Data(_)) {
+            break
+        }
+    }
+    let _ = rounds
+}
+
+/// Moves collected output bytes out of the connection buffer.
+pub fn take_output(mut c: SshConn) -> Vec<u8> {
+    let out = c.recv_bytes.clone()
+    c.recv_bytes.clear()
+    out
+}

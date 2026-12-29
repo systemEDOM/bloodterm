@@ -1,0 +1,305 @@
+/// Phase 2 SFTP tests: drag & drop contract and reference drop-id compatibility.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Drag & drop contract
+// ---------------------------------------------------------------------------
+test "rep sftp drag and drop" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        assert s.sftp_drag_active == false
+        assert s.sftp_drag_side == 0u8
+        assert s.sftp_drag_index == -1i64
+        assert s.sftp_drag_target == 0u8
+        // Move/cancel/end while inactive are harmless no-ops.
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        assert s.sftp_drag_target == 0u8
+        rep_s_cmd(mut s, "sftp:drag-end:2")
+        assert s.sftp.transfers.len() == 2u64
+        rep_s_cmd(mut s, "sftp:drag-cancel")
+        assert s.sftp_drag_active == false
+        // Begin local drag on row 4 (cppterm-release-notes.md, a file).
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        assert s.sftp_drag_active
+        assert s.sftp_drag_side == REP_SIDE_LOCAL
+        assert s.sftp_drag_index == 4i64
+        assert s.sftp_drag_target == 0u8
+        // Move updates the target while active; junk target resets to 0.
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        assert s.sftp_drag_target == 2u8
+        rep_s_cmd(mut s, "sftp:drag-move:1")
+        assert s.sftp_drag_target == 1u8
+        rep_s_cmd(mut s, "sftp:drag-move:7")
+        assert s.sftp_drag_target == 0u8
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        assert s.sftp_drag_target == 2u8
+        // End on the opposite pane (remote) drops an upload into the remote current dir.
+        rep_s_cmd(mut s, "sftp:drag-end:2")
+        assert s.sftp_drag_active == false
+        assert s.sftp_drag_side == 0u8
+        assert s.sftp_drag_index == -1i64
+        assert s.sftp_drag_target == 0u8
+        assert s.sftp.transfers.len() == 3u64
+        let t = s.sftp.transfers[2u64].clone()
+        assert t.id == 3u64
+        assert t.name == "cppterm-release-notes.md"
+        assert t.dir == REP_XFER_UPLOAD
+        assert t.dest_side == REP_SIDE_REMOTE
+        assert t.dest_path == "/home/deploy"
+        assert t.dest_label == "/home/deploy"
+        assert t.total == 6246u64
+        assert t.entry.modified == "25 Dec 2026"
+        assert t.status == REP_XFER_ACTIVE
+        assert rep_s_approx(t.speed, 6246.0 / 2.95)
+        assert s.sftp.local_sel == "cppterm-release-notes.md"
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Uploading “cppterm-release-notes.md” → /home/deploy"
+        // Remote -> local drop (download) sets the remote selection and uses the local dir.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:drag-begin:1:5")
+        assert s.sftp_drag_active
+        assert s.sftp_drag_side == REP_SIDE_REMOTE
+        assert s.sftp_drag_index == 5i64
+        rep_s_cmd(mut s, "sftp:drag-move:1")
+        assert s.sftp_drag_target == 1u8
+        rep_s_cmd(mut s, "sftp:drag-end:1")
+        assert s.sftp_drag_active == false
+        assert s.sftp.transfers.len() == 3u64
+        let d = s.sftp.transfers[2u64].clone()
+        assert d.id == 3u64
+        assert d.name == "deploy.sh"
+        assert d.dir == REP_XFER_DOWNLOAD
+        assert d.dest_side == REP_SIDE_LOCAL
+        assert d.dest_path == "/Users/you/Downloads"
+        assert d.dest_label == "Downloads"
+        assert d.total == 4182u64
+        assert d.entry.modified == "25 Dec 2026"
+        assert s.sftp.remote_sel == "deploy.sh"
+        assert rep_s_last_toast(s) == "Downloading “deploy.sh” → Downloads"
+        // Drop into the target pane's current dir even when that pane is not active.
+        apply_scene(mut s, "sftp-empty")
+        assert s.sftp.active_side == REP_SIDE_REMOTE
+        assert rep_sftp_remote_key(s.sftp) == "/home/deploy/tmp"
+        rep_s_cmd(mut s, "sftp:drag-begin:0:0")
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        rep_s_cmd(mut s, "sftp:drag-end:2")
+        let t2 = s.sftp.transfers[2u64].clone()
+        assert t2.name == "prod-backup-2026-12-20.tar.gz"
+        assert t2.dest_path == "/home/deploy/tmp"
+        assert t2.dest_label == "/home/deploy/tmp"
+        assert rep_s_last_toast(s) == "Uploading “prod-backup-2026-12-20.tar.gz” → /home/deploy/tmp"
+        // Same-side drop: no-op, state cleared, no transfer, no toast.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        rep_s_cmd(mut s, "sftp:drag-move:1")
+        rep_s_cmd(mut s, "sftp:drag-end:1")
+        assert s.sftp_drag_active == false
+        assert s.sftp_drag_index == -1i64
+        assert s.sftp.transfers.len() == 2u64
+        assert s.toasts.len() == 0u64
+        assert s.sftp.local_sel == "prod-backup-2026-12-20.tar.gz"
+        // Target none: no-op, state cleared.
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        rep_s_cmd(mut s, "sftp:drag-end:0")
+        assert s.sftp_drag_active == false
+        assert s.sftp.transfers.len() == 2u64
+        assert s.toasts.len() == 0u64
+        // Directory drop rejected with the folder-transfer toast, state cleared, selection kept.
+        rep_s_cmd(mut s, "sftp:crumb-local:1")
+        assert s.sftp.local_sel == ""
+        rep_s_cmd(mut s, "sftp:drag-begin:0:0")
+        assert s.sftp_drag_active
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        rep_s_cmd(mut s, "sftp:drag-end:2")
+        assert s.sftp_drag_active == false
+        assert s.sftp.transfers.len() == 2u64
+        assert s.sftp.local_sel == ""
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Folder transfer isn't supported yet."
+        // Stale source index (listing changed mid-drag): silent no-op, state cleared.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        s.sftp.local_dirs.insert("/Users/you/Downloads", [])
+        rep_s_cmd(mut s, "sftp:drag-move:2")
+        rep_s_cmd(mut s, "sftp:drag-end:2")
+        assert s.sftp_drag_active == false
+        assert s.sftp.transfers.len() == 2u64
+        assert s.toasts.len() == 0u64
+        // Invalid begin variants clear any state; malformed end target is a safe no-op.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        assert s.sftp_drag_active
+        rep_s_cmd(mut s, "sftp:drag-begin:0:99")
+        assert s.sftp_drag_active == false
+        rep_s_cmd(mut s, "sftp:drag-begin:2:0")
+        assert s.sftp_drag_active == false
+        rep_s_cmd(mut s, "sftp:drag-begin:0")
+        assert s.sftp_drag_active == false
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        rep_s_cmd(mut s, "sftp:drag-end:abc")
+        assert s.sftp_drag_active == false
+        assert s.sftp.transfers.len() == 2u64
+        // Cancel clears an in-flight drag; a later end does nothing.
+        rep_s_cmd(mut s, "sftp:drag-begin:1:5")
+        rep_s_cmd(mut s, "sftp:drag-move:1")
+        rep_s_cmd(mut s, "sftp:drag-cancel")
+        assert s.sftp_drag_active == false
+        assert s.sftp_drag_side == 0u8
+        assert s.sftp_drag_index == -1i64
+        assert s.sftp_drag_target == 0u8
+        rep_s_cmd(mut s, "sftp:drag-end:1")
+        assert s.sftp.transfers.len() == 2u64
+        // Reference drop-id compatibility: sftp:drop-upload:<row>:<dstCode>.
+        apply_scene(mut s, "sftp")
+        rep_s_cmd(mut s, "sftp:drop-upload:4:0")
+        assert s.sftp.transfers.len() == 3u64
+        assert s.sftp.transfers[2u64].name == "cppterm-release-notes.md"
+        assert s.sftp.transfers[2u64].dest_label == "/home/deploy"
+        assert rep_s_last_toast(s) == "Uploading “cppterm-release-notes.md” → /home/deploy"
+        rep_s_cmd(mut s, "sftp:drop-upload:4:3") // dstCode 3 -> folderRow 2 ("scripts")
+        assert s.sftp.transfers.len() == 4u64
+        assert s.sftp.transfers[3u64].dest_path == "/home/deploy/scripts"
+        assert s.sftp.transfers[3u64].dest_label == "/home/deploy/scripts"
+        assert rep_s_last_toast(s) == "Uploading “cppterm-release-notes.md” → /home/deploy/scripts"
+        rep_s_cmd(mut s, "sftp:drop-upload:0:1") // dstCode 1 -> folderRow 0 ("logs")
+        assert s.sftp.transfers[4u64].name == "prod-backup-2026-12-20.tar.gz"
+        assert s.sftp.transfers[4u64].dest_path == "/home/deploy/logs"
+        rep_s_cmd(mut s, "sftp:drop-download:5:0")
+        assert s.sftp.transfers.len() == 6u64
+        assert s.sftp.transfers[5u64].name == "deploy.sh"
+        assert s.sftp.transfers[5u64].dest_label == "Downloads"
+        assert rep_s_last_toast(s) == "Downloading “deploy.sh” → Downloads"
+        // Drop-upload with a directory row -> folder toast, no transfer (toasts are capped at 4,
+        // so check the newest toast text rather than the list length).
+        rep_s_cmd(mut s, "sftp:crumb-local:1")
+        rep_s_cmd(mut s, "sftp:drop-upload:0:0")
+        assert s.sftp.transfers.len() == 6u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_s_last_toast(s) == "Folder transfer isn't supported yet."
+        // Bad source row / malformed drop ids are silent (newest toast unchanged).
+        rep_s_cmd(mut s, "sftp:drop-upload:99:0")
+        rep_s_cmd(mut s, "sftp:drop-upload:abc")
+        rep_s_cmd(mut s, "sftp:drop-upload:4:0:0")
+        assert s.sftp.transfers.len() == 6u64
+        assert rep_s_last_toast(s) == "Folder transfer isn't supported yet."
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drag pointer position (`sftp:drag-pos`, coords on begin/move) for the floating ghost chip
+// ---------------------------------------------------------------------------
+test "rep sftp drag pointer position feeds the ghost state" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        assert s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        // Position commands while no drag is active are ignored.
+        rep_s_cmd(mut s, "sftp:drag-pos:100:60")
+        assert s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        // Legacy two-part begin starts at the origin; drag-pos then tracks the pointer.
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4")
+        assert s.sftp_drag_active && s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        rep_s_cmd(mut s, "sftp:drag-pos:120:84")
+        assert s.sftp_drag_x == 120.0 && s.sftp_drag_y == 84.0
+        rep_s_cmd(mut s, "sftp:drag-pos:-8:610")
+        assert s.sftp_drag_x == -8.0 && s.sftp_drag_y == 610.0
+        // Malformed / wrong-shape / oversized coordinates leave the last good position.
+        rep_s_cmd(mut s, "sftp:drag-pos:abc:5")
+        rep_s_cmd(mut s, "sftp:drag-pos:12")
+        rep_s_cmd(mut s, "sftp:drag-pos:1:2:3")
+        rep_s_cmd(mut s, "sftp:drag-pos:1234567:5")
+        rep_s_cmd(mut s, "sftp:drag-pos:50:")
+        rep_s_cmd(mut s, "sftp:drag-pos:-:5")
+        assert s.sftp_drag_x == -8.0 && s.sftp_drag_y == 610.0
+        // A target change carries coords in one command; a target-only move keeps the position.
+        rep_s_cmd(mut s, "sftp:drag-move:2:200:150")
+        assert s.sftp_drag_target == 2u8 && s.sftp_drag_x == 200.0 && s.sftp_drag_y == 150.0
+        rep_s_cmd(mut s, "sftp:drag-move:1")
+        assert s.sftp_drag_target == 1u8 && s.sftp_drag_x == 200.0 && s.sftp_drag_y == 150.0
+        // Cancel clears the drag and the chip coordinates; a later drag-pos is ignored.
+        rep_s_cmd(mut s, "sftp:drag-cancel")
+        assert !s.sftp_drag_active && s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        rep_s_cmd(mut s, "sftp:drag-pos:44:55")
+        assert s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        // Begin with coords seeds the chip at the threshold crossing; drop (end) resets them.
+        rep_s_cmd(mut s, "sftp:drag-begin:1:5:310:64")
+        assert s.sftp_drag_active && s.sftp_drag_side == REP_SIDE_REMOTE && s.sftp_drag_index == 5i64
+        assert s.sftp_drag_x == 310.0 && s.sftp_drag_y == 64.0
+        rep_s_cmd(mut s, "sftp:drag-end:0")
+        assert !s.sftp_drag_active && s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        // Bad coords on begin still start the drag (chip falls back to the layer origin).
+        rep_s_cmd(mut s, "sftp:drag-begin:0:4:oops:5")
+        assert s.sftp_drag_active && s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+        // Out-of-range begin with coords clears everything.
+        rep_s_cmd(mut s, "sftp:drag-begin:0:999:10:20")
+        assert !s.sftp_drag_active && s.sftp_drag_x == 0.0 && s.sftp_drag_y == 0.0
+    }
+}
+
+/// Draws only the SFTP drop overlay (highlight marks + floating drag chip) at layer origin
+/// `(ox, oy)` = (20, 10) inside a 320x200 layer; `RepState` (demo "sftp" scene) is the app state.
+fn rep_sf_drag_draw(s: RepState, mut v: ui.View<RepMsg>) {
+    let t = theme.dark()
+    let local = RepSfRect { x: 20.0, y: 10.0, w: 160.0, h: 200.0 }
+    let remote = RepSfRect { x: 180.0, y: 10.0, w: 160.0, h: 200.0 }
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        rep_sftp_drop_overlay(s, t, 20.0, 10.0, 320.0, 200.0, local, remote, mut v)
+    }
+}
+
+test "rep sftp drag ghost chip follows the pointer, clamps, and disappears when idle (headless scene)" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "sftp")
+    let w = ui.Scene.open<RepMsg>(64u64, 320.0, 200.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let chip = ui.key("root").child("drop-layer").child("at-drag-ghost").child("chip")
+    // No drag: the drop layer has no chip node.
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    assert w.rect_of(chip) is .None
+    // Drag local row 3 ("logo-mark.svg", a file): chip height 32, width 10 + 16 + 8 + text +
+    // 12 (measured name capped at 180). Pointer (100, 60) -> layer origin (20, 10) + 12 px
+    // down-right = (92, 62), inside the 320x200 layer.
+    rep_s_cmd(mut s, "sftp:drag-begin:0:3:100:60")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    let r = w.rect_of(chip) ?? ui.Rect.zero()
+    assert r.x == 92.0 && r.y == 62.0
+    assert r.h == 32.0 && r.w > 46.0 && r.w <= 226.0
+    // Pointer past the bottom-right corner: the chip clamps flush inside the layer.
+    rep_s_cmd(mut s, "sftp:drag-pos:9999:9999")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    let r2 = w.rect_of(chip) ?? ui.Rect.zero()
+    assert r2.y == 168.0
+    let right = r2.x + r2.w
+    assert right > 319.9 && right < 320.1
+    assert r2.x > 0.0 && r2.x + r.w < 321.0
+    // Pointer above/left of the layer: clamped to the top-left corner.
+    rep_s_cmd(mut s, "sftp:drag-pos:-40:-25")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    let r3 = w.rect_of(chip) ?? ui.Rect.zero()
+    assert r3.x == 0.0 && r3.y == 0.0
+    // A drag-pos update repositions the chip; a target-change move with coords does too.
+    rep_s_cmd(mut s, "sftp:drag-pos:70:40")
+    rep_s_cmd(mut s, "sftp:drag-move:2:70:40")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    let r4 = w.rect_of(chip) ?? ui.Rect.zero()
+    assert r4.x == 62.0 && r4.y == 42.0
+    // Cancel: the chip disappears again.
+    rep_s_cmd(mut s, "sftp:drag-cancel")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    assert w.rect_of(chip) is .None
+    // Stale source index (listing changed mid-drag): bounds check drops the chip silently.
+    rep_s_cmd(mut s, "sftp:drag-begin:0:3:100:60")
+    s.sftp.local_dirs.insert("/Users/you/Downloads", [])
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sf_drag_draw)
+    assert w.rect_of(chip) is .None
+}
+}

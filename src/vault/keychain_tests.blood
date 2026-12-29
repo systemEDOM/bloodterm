@@ -1,0 +1,258 @@
+/// Vault keychain tests: Windows Credential Manager enable / unlock with device / disable.
+///
+/// Windows Credential Manager loses concurrent delete/write operations in some environments, so
+/// all credential-touching checks live in a single test (no other test in the suite uses it) and
+/// each phase cleans up its own credential + temp directory.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Helpers (same namespace: reuse the private DB helpers from store.blood)
+// ---------------------------------------------------------------------------
+fn kc_test_exec(dir: str, sql: str) -> () needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(db_path(dir))?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    xeq(mut db, sql)?
+}
+
+fn kc_test_set_wrapped(dir: str, wrapped: Vec<u8>) -> () needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(db_path(dir))?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(
+        mut db,
+        "UPDATE vault_meta SET keychain_wrapped_dek = ? WHERE id = 1",
+        [bsqlite.OwnedVal.blob(wrapped)],
+    )?
+}
+
+const KC_PW: str = "correct-horse-12345"
+
+/// Fresh temp dir per phase (unique via clock + tag).
+fn kc_test_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-kc-${tag}-${bloodterm.model.now_millis()}"
+}
+
+/// Removes the credential (if a vault id is known) and the temp vault directory.
+fn kc_test_cleanup(dir: str, vault_id: str) needs { std.sys.Fs, bloodterm.WinSys } {
+    if !vault_id.is_empty() {
+        let _ = cred_delete_key(cred_target(vault_id))
+    }
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// Phase 1: disabled -> enable (wrong master rejected) -> unlock_with_device -> disable.
+fn kc_phase_roundtrip() -> () needs {
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError, bloodterm.crypto.CryptoError } {
+    let dir = kc_test_dir("roundtrip")
+    let cleanup_id = ""
+    defer kc_test_cleanup(dir.clone(), cleanup_id.clone())
+    let s = create_vault(dir.clone(), KC_PW)?
+    cleanup_id = s.vault_id.clone()
+    let target = cred_target(s.vault_id.clone())
+    assert target == "RustyTerm:vault:${s.vault_id}"
+
+    // Disabled vault: device unlock fails and no credential exists.
+    let m0 = read_meta(dir.clone())?
+    assert !m0.keychain_enabled
+    assert cred_read_key(target.clone()).len() == 0u64
+    let before = try {
+        unlock_with_device(dir.clone())?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert before == 0u8
+
+    // Wrong master password is rejected before anything is written.
+    let bad_master = try {
+        enable_keychain(dir.clone(), "wrong-password-123")?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert bad_master == 0u8
+    let m_bad = read_meta(dir.clone())?
+    assert !m_bad.keychain_enabled
+    assert m_bad.keychain_wrapped_dek.len() == 0u64
+    assert cred_read_key(target.clone()).len() == 0u64
+
+    // Enable: blob `0x01|nonce24|ct+tag` in vault_meta, 32-byte keychain key in Credential Manager.
+    enable_keychain(dir.clone(), KC_PW)?
+    let m1 = read_meta(dir.clone())?
+    assert m1.keychain_enabled
+    assert m1.keychain_wrapped_dek.len() == 73u64
+    assert m1.keychain_wrapped_dek[0u64] == 1u8
+    let kc = cred_read_key(target.clone())
+    assert kc.len() == 32u64
+    // The stored credential opens the keychain blob with the keychain AAD back to the DEK.
+    let kc_fixed = key32(kc.clone())?
+    let opened = bloodterm.crypto.unwrap_dek(
+        kc_fixed,
+        s.vault_id.clone(),
+        "keychain_wrapped_dek",
+        m1.keychain_wrapped_dek,
+    )?
+    assert opened == s.dek
+    // AAD binds the field: opening the keychain blob as `wrapped_dek` must fail.
+    let wrong_aad = try {
+        bloodterm.crypto.unwrap_dek(
+            kc_fixed,
+            s.vault_id.clone(),
+            "wrapped_dek",
+            m1.keychain_wrapped_dek,
+        )?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert wrong_aad == 0u8
+
+    // unlock_with_device returns the same vault id / DEK as the password unlock.
+    let dev = unlock_with_device(dir.clone())?
+    assert dev.vault_id == s.vault_id
+    assert dev.dek == s.dek
+    dev.close()
+    let s_pw = unlock_vault(dir.clone(), KC_PW)?
+    assert s_pw.dek == s.dek
+    s_pw.close()
+
+    // A mismatched vault id is rejected and leaves keychain enabled.
+    let wrong_disable = try {
+        disable_keychain(dir.clone(), "00000000-0000-7000-8000-000000000000")?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert wrong_disable == 0u8
+    let m_still = read_meta(dir.clone())?
+    assert m_still.keychain_enabled
+    assert cred_read_key(target.clone()).len() == 32u64
+
+    // Disable: credential gone, columns cleared, device unlock fails again.
+    disable_keychain(dir.clone(), s.vault_id.clone())?
+    let m2 = read_meta(dir.clone())?
+    assert !m2.keychain_enabled
+    assert m2.keychain_wrapped_dek.len() == 0u64
+    assert cred_read_key(target.clone()).len() == 0u64
+    let after = try {
+        unlock_with_device(dir.clone())?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert after == 0u8
+    // Password unlock still works after disabling; disable is idempotent (not found is success).
+    let s2 = unlock_vault(dir.clone(), KC_PW)?
+    assert s2.dek == s.dek
+    s2.close()
+    disable_keychain(dir.clone(), s.vault_id.clone())?
+    let m3 = read_meta(dir.clone())?
+    assert !m3.keychain_enabled
+    assert m3.keychain_wrapped_dek.len() == 0u64
+    s.close()
+}
+
+/// Phase 2: a tampered keychain blob never unlocks; disable still cleans up.
+fn kc_phase_tamper() -> () needs {
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError } {
+    let dir = kc_test_dir("tamper")
+    let cleanup_id = ""
+    defer kc_test_cleanup(dir.clone(), cleanup_id.clone())
+    let s = create_vault(dir.clone(), KC_PW)?
+    cleanup_id = s.vault_id.clone()
+    let target = cred_target(s.vault_id.clone())
+    enable_keychain(dir.clone(), KC_PW)?
+    let m1 = read_meta(dir.clone())?
+    assert m1.keychain_wrapped_dek.len() == 73u64
+    // Flip one ciphertext bit in vault_meta.keychain_wrapped_dek.
+    let tampered = m1.keychain_wrapped_dek.clone()
+    tampered[30u64] = tampered[30u64] ^ 1u8
+    kc_test_set_wrapped(dir.clone(), tampered)?
+    let failed = try {
+        unlock_with_device(dir.clone())?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert failed == 0u8
+    // Explicit-lock disable still clears the metadata and deletes the credential.
+    disable_keychain(dir.clone(), s.vault_id.clone())?
+    let m2 = read_meta(dir.clone())?
+    assert !m2.keychain_enabled
+    assert m2.keychain_wrapped_dek.len() == 0u64
+    assert cred_read_key(target.clone()).len() == 0u64
+    // Password unlock still works (wrapped_dek was not touched).
+    let s2 = unlock_vault(dir.clone(), KC_PW)?
+    assert s2.dek == s.dek
+    s2.close()
+    s.close()
+}
+
+/// Phase 3: a failed vault_meta update rolls the stored credential back.
+fn kc_phase_rollback() -> () needs {
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError } {
+    let dir = kc_test_dir("rollback")
+    let cleanup_id = ""
+    defer kc_test_cleanup(dir.clone(), cleanup_id.clone())
+    let s = create_vault(dir.clone(), KC_PW)?
+    cleanup_id = s.vault_id.clone()
+    let target = cred_target(s.vault_id.clone())
+    // Make the vault_meta update fail after the credential has been written.
+    kc_test_exec(
+        dir.clone(),
+        "CREATE TRIGGER kc_block BEFORE UPDATE OF keychain_wrapped_dek ON vault_meta BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+    )?
+    let failed = try {
+        enable_keychain(dir.clone(), KC_PW)?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert failed == 0u8
+    let m_failed = read_meta(dir.clone())?
+    assert !m_failed.keychain_enabled
+    assert m_failed.keychain_wrapped_dek.len() == 0u64
+    // Rollback removed the credential again.
+    assert cred_read_key(target.clone()).len() == 0u64
+    // Drop the trigger; enabling now succeeds and device unlock returns the same DEK.
+    kc_test_exec(dir.clone(), "DROP TRIGGER kc_block")?
+    enable_keychain(dir.clone(), KC_PW)?
+    assert cred_read_key(target.clone()).len() == 32u64
+    let dev = unlock_with_device(dir.clone())?
+    assert dev.vault_id == s.vault_id
+    assert dev.dek == s.dek
+    dev.close()
+    disable_keychain(dir.clone(), s.vault_id.clone())?
+    assert cred_read_key(target.clone()).len() == 0u64
+    s.close()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "keychain enable, unlock with device, disable" {
+  provide { std.sys.Host, bloodterm.WinSys } {
+    kc_phase_roundtrip()?
+    kc_phase_tamper()?
+    kc_phase_rollback()?
+  }
+}

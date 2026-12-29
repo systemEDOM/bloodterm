@@ -1,0 +1,314 @@
+/// Replica Import / export overlay - export stage (split from import_export.blood): Export
+/// form body (`exportForm`) and Export ready body (`exportDoneBody`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Export form body (`exportForm`, ie.cpp:204-318); gap 11, pad 14
+// ---------------------------------------------------------------------------
+
+fn rep_iev_export_form(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let plain = s.ie.export_plain
+    let inner = cw - 24.0
+    // 1. What's included card.
+    let chips: Vec<RepIevChip> = []
+    chips.push(rep_iev_chip_new(mut v, .Server, "${s.hosts.len()} hosts"))
+    chips.push(rep_iev_chip_new(mut v, .Key, "${s.keys.len()} SSH keys"))
+    chips.push(rep_iev_chip_new(mut v, .ShieldCheck, "${s.known.len()} known hosts"))
+    chips.push(rep_iev_chip_new(mut v, .Snippets, "${s.snippets.len()} snippets"))
+    chips.push(rep_iev_chip_new(mut v, .Globe, "${s.groups.len()} groups"))
+    chips.push(rep_iev_chip_new(mut v, .Forward, "${s.forwards.len()} forward rules"))
+    let foot = "Settings, window layout, transfer history and session scrollback are never exported."
+    let chips_h = rep_iev_chips_h(chips, inner)
+    let foot_h = rep_wrap_h(mut v, foot, theme.small(), inner)
+    let card_h = 12.0 + 20.0 + 8.0 + chips_h + 8.0 + foot_h + 12.0
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.raised)),
+    })
+    v.col("ie-inc", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.all(12.0),
+        style: card_st,
+    }) { mut v =>
+        v.row("hd", ui.Box {
+            w: .Fixed(inner),
+            h: .Fixed(20.0),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            rep_label_w(mut v, "t", "What's included", theme.body_semi(), t.text, .Left, inner - 150.0)
+            v.space()
+            let bw = rep_badge_w(mut v, "Settings excluded")
+            rep_badge(mut v, "b", "Settings excluded", .Neutral, t, t.raised, bw)
+        }
+        rep_gap_h(mut v, "g1", 8.0)
+        rep_iev_chips_rows(mut v, "inc", chips, inner, t)
+        rep_gap_h(mut v, "g2", 8.0)
+        rep_iev_wrap(mut v, "foot", foot, theme.small(), t.muted, inner)
+    }
+
+    // 2. Protection section.
+    rep_form_section(mut v, "ie-sec-prot", "Protection", cw, t)
+
+    // 3. Mode cards side by side (10 px gap, equal height).
+    let enc_body = "Sealed with a password you choose. The same envelope as your vault: Argon2id + XChaCha20-Poly1305."
+    let plain_body = "Anyone who opens the file can read your hosts, key metadata, snippets and tunnels."
+    let card_w = (cw - 10.0) * 0.5
+    let enc_h = 12.0 + 20.0 + 6.0 + rep_wrap_h(mut v, enc_body, theme.small(), card_w - 24.0) + 12.0
+    let plain_h = 12.0 + 20.0 + 6.0 + rep_wrap_h(mut v, plain_body, theme.small(), card_w - 24.0) + 12.0
+    let row_h = std.num.max<f32>(enc_h, plain_h)
+    v.row("ie-modes", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(row_h),
+        gap: 10.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_mode_card(
+            mut v,
+            "enc",
+            "ie:mode-encrypted",
+            card_w,
+            row_h,
+            "Encrypted",
+            "Recommended",
+            .Accent,
+            enc_body,
+            !plain,
+            false,
+            t,
+        )
+        rep_iev_mode_card(
+            mut v,
+            "plain",
+            "ie:mode-plain",
+            card_w,
+            row_h,
+            "Plain text",
+            "Not recommended",
+            .Danger,
+            plain_body,
+            plain,
+            true,
+            t,
+        )
+    }
+
+    // 4. Password fields (encrypted) or readability acknowledgement (plain).
+    if !plain {
+        let pw_w = (cw - 10.0) * 0.5
+        let e1 = s.ie.export_errors.pw.clone()
+        let e2 = s.ie.export_errors.confirm.clone()
+        let h1 = rep_iev_field_h(mut v, e1, "", pw_w)
+        let h2 = rep_iev_field_h(mut v, e2, "", pw_w)
+        let pw_row_h = std.num.max<f32>(h1, h2)
+        v.row("ie-pw-row", ui.Box {
+            w: .Fixed(cw),
+            h: .Fixed(pw_row_h),
+            gap: 10.0,
+            align: .Start,
+        }) { mut v =>
+            rep_iev_field(
+                mut v,
+                "exp-pw",
+                "ie:export-pw",
+                "Password",
+                s.ie.export_pw,
+                "At least 10 characters",
+                e1,
+                "",
+                pw_w,
+                t,
+                true,
+            )
+            rep_iev_field(
+                mut v,
+                "exp-pw2",
+                "ie:export-pw2",
+                "Confirm password",
+                s.ie.export_pw2,
+                "Type it again",
+                e2,
+                "",
+                pw_w,
+                t,
+                true,
+            )
+        }
+        rep_iev_wrap(
+            mut v,
+            "ie-pw-hint",
+            "You'll need this password to import the file. It isn't stored anywhere.",
+            theme.small(),
+            t.muted,
+            cw,
+        )
+    } else {
+        let ack_label = "I understand secrets in this file will be readable"
+        let ack_help = "Only use plain text for a temporary transfer you will delete right after."
+        let _ = rep_switch_row(
+            mut v,
+            "ie-export-ack",
+            ack_label,
+            ack_help,
+            cw,
+            s.ie.export_ack,
+            true,
+            t,
+            t.panel,
+            .Some(.Cmd("ie:export-ack")),
+        )
+        let ack_err = s.ie.export_errors.ack.clone()
+        if !ack_err.is_empty() {
+            rep_iev_wrap(mut v, "ie-ack-err", ack_err, theme.small(), t.danger_text, cw)
+        }
+    }
+
+    // 5. Destination section + file name.
+    rep_form_section(mut v, "ie-sec-dest", "Destination", cw, t)
+    let err_name = s.ie.export_errors.name.clone()
+    let dest_hint = "Saved to C:\\Users\\you\\Documents\\CppTerm. Demo build: kept in memory."
+    rep_iev_field(
+        mut v,
+        "exp-name",
+        "ie:export-name",
+        "File name",
+        s.ie.export_name,
+        REP_IEV_FILE_ENC,
+        err_name,
+        dest_hint,
+        cw,
+        t,
+        false,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Export ready body (`exportDoneBody`, ie.cpp:324-425); gap 14, pad 18, no footer
+// ---------------------------------------------------------------------------
+
+fn rep_iev_export_done(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let name = s.ie.export_name.trim().clone()
+    let plain = s.ie.export_plain
+    // 1. Header row.
+    rep_iev_success_header(mut v, "exp-done", "Export ready", "${name} · ready to save", cw, t)
+
+    // 2. Destination card (input_bg fill, hairline border, pad 12).
+    let inner = cw - 24.0
+    let path = "C:\\Users\\you\\Documents\\CppTerm\\${name}"
+    let path_h = rep_wrap_h(mut v, path.clone(), theme.mono(), inner)
+    let hint = "Demo build: the file is assembled in memory and not written to disk."
+    let hint_h = rep_wrap_h(mut v, hint, theme.small(), inner)
+    let card_h = 12.0 + 16.0 + 4.0 + path_h + 4.0 + hint_h + 12.0
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.input_bg),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline, t.input_bg)),
+    })
+    v.col("ie-xd-dest", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.all(12.0),
+        style: card_st,
+    }) { mut v =>
+        rep_iev_label_row(mut v, "lab", "Destination", theme.label(), t.muted, .Left, inner, 16.0)
+        rep_gap_h(mut v, "g0", 4.0)
+        rep_iev_wrap(mut v, "path", path.clone(), theme.mono(), t.text_soft, inner)
+        rep_gap_h(mut v, "g1", 4.0)
+        rep_iev_wrap(mut v, "hint", hint, theme.small(), t.muted, inner)
+    }
+
+    // 3. Done chips (short labels, no groups chip).
+    let chips: Vec<RepIevChip> = []
+    chips.push(rep_iev_chip_new(mut v, .Server, "${s.hosts.len()} hosts"))
+    chips.push(rep_iev_chip_new(mut v, .Key, "${s.keys.len()} keys"))
+    chips.push(rep_iev_chip_new(mut v, .ShieldCheck, "${s.known.len()} known hosts"))
+    chips.push(rep_iev_chip_new(mut v, .Snippets, "${s.snippets.len()} snippets"))
+    chips.push(rep_iev_chip_new(mut v, .Forward, "${s.forwards.len()} forwards"))
+    rep_iev_chips_rows(mut v, "xd-chips", chips, cw, t)
+
+    // 4. Protection note.
+    let ntitle = if plain {
+        "This file is plain text"
+    } else {
+        "Encrypted with your export password"
+    }
+    let nbody = if plain {
+        "Anyone who opens it can read your hosts, key metadata, snippets and tunnels. Delete it as soon as the transfer is done."
+    } else {
+        "Same v1 envelope as the vault: Argon2id key derivation, XChaCha20-Poly1305 authenticated encryption. Keep the password somewhere separate from the file."
+    }
+    let _ = rep_note(
+        mut v,
+        "ie-xd-note",
+        if plain {
+            RepNoteTone.Warning
+        } else {
+            RepNoteTone.Success
+        },
+        if plain {
+            RepIcon.Warning
+        } else {
+            RepIcon.ShieldCheck
+        },
+        ntitle,
+        nbody,
+        cw,
+        t,
+        t.panel,
+    )
+
+    // 5. Actions row (h 36, buttons 34 at +2): Done (Primary, Check 15) · Export another
+    // (Secondary, Refresh 15), 8 px gap.
+    let done_w = rep_btn_w(mut v, "Done", false, true)
+    let another_w = rep_btn_w(mut v, "Export another", false, true)
+    v.row("ie-xd-acts", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(36.0),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 0.0,
+            top: 2.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        rep_iev_btn(
+            mut v,
+            "xd-done",
+            "Done",
+            .Primary,
+            t,
+            true,
+            .Some(.Check),
+            15.0,
+            t.panel,
+            done_w,
+            34.0,
+            .Some(.Cmd("overlay:close")),
+        )
+        rep_gap_w(mut v, "g0", 8.0)
+        rep_iev_btn(
+            mut v,
+            "xd-another",
+            "Export another",
+            .Secondary,
+            t,
+            true,
+            .Some(.Refresh),
+            15.0,
+            t.panel,
+            another_w,
+            34.0,
+            .Some(.Cmd("ie:export-another")),
+        )
+    }
+}

@@ -1,0 +1,569 @@
+/// Demo terminal model ported from CppTerm `src/app/demo_terminal.cpp`:
+/// canned shell transcripts + prompt/echo runs + `outputFor` demo shell + paste sanitizer.
+namespace bloodterm
+
+fn rep_run(text: str, tone: u8) -> RepRun {
+    RepRun { text: text.clone(), tone, bold: false }
+}
+
+fn rep_run_bold(text: str, tone: u8) -> RepRun {
+    RepRun { text: text.clone(), tone, bold: true }
+}
+
+fn rep_blank_line() -> RepLine {
+    RepLine { runs: [rep_run(" ", REP_TONE_DEFAULT)] }
+}
+
+fn rep_text_line(text: str) -> RepLine {
+    RepLine { runs: [rep_run(text, REP_TONE_DEFAULT)] }
+}
+
+fn rep_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn rep_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && rep_is_space_byte(s.byte(i)) {
+            i += 1u64
+        }
+        let j = i
+        while j < n && !rep_is_space_byte(s.byte(j)) {
+            j += 1u64
+        }
+        if j > i {
+            out.push(s[i..j].clone())
+        }
+        i = j
+    }
+    out
+}
+
+fn rep_is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Prompt runs: `user@label` green bold, `:` dim, `~` cyan, `$ ` default.
+fn rep_prompt_runs(username: str, label: str) -> Vec<RepRun> {
+    [
+        rep_run_bold("${username}@${label}", REP_TONE_GREEN),
+        rep_run(":", REP_TONE_DIM),
+        rep_run("~", REP_TONE_CYAN),
+        rep_run("$ ", REP_TONE_DEFAULT),
+    ]
+}
+
+fn rep_echo_line(username: str, label: str, cmd: str) -> RepLine {
+    let runs = rep_prompt_runs(username, label)
+    if !cmd.is_empty() {
+        runs.push(rep_run(cmd, REP_TONE_WHITE))
+    }
+    RepLine { runs }
+}
+
+fn rep_uptime_output() -> Vec<RepLine> {
+    [
+        RepLine { runs: [
+            rep_run(" 14:32:07", REP_TONE_CYAN),
+            rep_run(" up ", REP_TONE_DIM),
+            rep_run("42 days,  3:17", REP_TONE_WHITE),
+            rep_run(",  2 users,  load average: ", REP_TONE_DIM),
+            rep_run("0.08, 0.11, 0.09", REP_TONE_DEFAULT),
+        ] },
+    ]
+}
+
+fn rep_df_root() -> Vec<RepLine> {
+    [
+        RepLine { runs: [rep_run_bold("Filesystem      Size  Used Avail Use% Mounted on", REP_TONE_DIM)] },
+        RepLine { runs: [
+            rep_run("/dev/sda1        79G   49G   26G ", REP_TONE_DEFAULT),
+            rep_run("62%", REP_TONE_YELLOW),
+            rep_run(" /", REP_TONE_DEFAULT),
+        ] },
+        RepLine { runs: [rep_run("tmpfs           3.9G     0  3.9G   0% /dev/shm", REP_TONE_DEFAULT)] },
+        RepLine { runs: [
+            rep_run("/dev/sdb1       197G  112G   76G ", REP_TONE_DEFAULT),
+            rep_run("60%", REP_TONE_YELLOW),
+            rep_run(" /var/lib/docker", REP_TONE_DEFAULT),
+        ] },
+    ]
+}
+
+fn rep_docker_row(name: str, status: str, ports: str) -> RepLine {
+    let runs: Vec<RepRun> = [
+        rep_run_bold(rep_pad_right(name, 13u64), REP_TONE_WHITE),
+        rep_run(rep_pad_right(status, 13u64), REP_TONE_GREEN),
+    ]
+    if !ports.is_empty() {
+        runs.push(rep_run(ports, REP_TONE_DIM))
+    }
+    RepLine { runs }
+}
+
+fn rep_docker_ps() -> Vec<RepLine> {
+    [
+        RepLine { runs: [rep_run_bold("NAMES        STATUS       PORTS", REP_TONE_DIM)] },
+        rep_docker_row("edge-proxy", "Up 42 days", "0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp"),
+        rep_docker_row("api-blue", "Up 6 days", "127.0.0.1:8081->8080/tcp"),
+        rep_docker_row("api-green", "Up 2 hours", "127.0.0.1:8082->8080/tcp"),
+        rep_docker_row("worker-jobs", "Up 6 days", ""),
+    ]
+}
+
+fn rep_ls_output() -> Vec<RepLine> {
+    let first: Vec<RepRun> = []
+    for d in ["logs", "releases", "scripts", "tmp"] {
+        first.push(rep_run_bold("${d}/", REP_TONE_CYAN))
+        first.push(rep_run("  ", REP_TONE_DEFAULT))
+    }
+    first.push(rep_run("backup-2026-12-24.tar.gz", REP_TONE_DEFAULT))
+    let second: Vec<RepRun> = [
+        rep_run("deploy.sh", REP_TONE_DEFAULT),
+        rep_run("  ", REP_TONE_DEFAULT),
+        rep_run("docker-compose.yml", REP_TONE_DEFAULT),
+        rep_run("  ", REP_TONE_DEFAULT),
+        rep_run("nginx.conf", REP_TONE_DEFAULT),
+        rep_run("  ", REP_TONE_DEFAULT),
+        rep_run("notes.md", REP_TONE_DEFAULT),
+    ]
+    [RepLine { runs: first }, RepLine { runs: second }]
+}
+
+fn rep_prod_web_lines(username: str, label: str) -> Vec<RepLine> {
+    let l: Vec<RepLine> = [
+        RepLine { runs: [rep_run_bold("Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-51-generic x86_64)", REP_TONE_WHITE)] },
+        rep_blank_line(),
+        RepLine { runs: [
+            rep_run(" * ", REP_TONE_GREEN),
+            rep_run_bold("Documentation:", REP_TONE_DEFAULT),
+            rep_run("  https://help.ubuntu.com", REP_TONE_DIM),
+        ] },
+        RepLine { runs: [
+            rep_run(" * ", REP_TONE_GREEN),
+            rep_run_bold("Management:", REP_TONE_DEFAULT),
+            rep_run("     https://landscape.canonical.com", REP_TONE_DIM),
+        ] },
+        RepLine { runs: [
+            rep_run(" * ", REP_TONE_GREEN),
+            rep_run_bold("Support:", REP_TONE_DEFAULT),
+            rep_run("        https://ubuntu.com/pro", REP_TONE_DIM),
+        ] },
+        rep_blank_line(),
+        RepLine { runs: [
+            rep_run("  System load:  ", REP_TONE_GREEN),
+            rep_run("0.08", REP_TONE_DEFAULT),
+            rep_run("              Processes:             ", REP_TONE_GREEN),
+            rep_run("214", REP_TONE_DEFAULT),
+        ] },
+        RepLine { runs: [
+            rep_run("  Usage of /:   ", REP_TONE_GREEN),
+            rep_run("62.4% of 78.9GB", REP_TONE_YELLOW),
+            rep_run("   Users logged in:       ", REP_TONE_GREEN),
+            rep_run("1", REP_TONE_DEFAULT),
+        ] },
+        RepLine { runs: [
+            rep_run("  Memory usage: ", REP_TONE_GREEN),
+            rep_run("41%", REP_TONE_DEFAULT),
+            rep_run("               IPv4 address for eth0: ", REP_TONE_GREEN),
+            rep_run("10.24.8.11", REP_TONE_CYAN),
+        ] },
+        RepLine { runs: [
+            rep_run("  Swap usage:   ", REP_TONE_GREEN),
+            rep_run("0%", REP_TONE_DEFAULT),
+        ] },
+        rep_blank_line(),
+        RepLine { runs: [rep_run("Last login: Thu Dec 24 22:10:14 2026 from 10.24.0.4", REP_TONE_DIM)] },
+    ]
+    l.push(rep_echo_line(username, label, "uptime"))
+    rep_append_lines(mut l, rep_uptime_output())
+    l.push(rep_echo_line(username, label, "df -h /"))
+    rep_append_lines(mut l, rep_df_root())
+    l.push(rep_echo_line(username, label, "docker ps"))
+    rep_append_lines(mut l, rep_docker_ps())
+    l.push(rep_echo_line(username, label, "ls"))
+    rep_append_lines(mut l, rep_ls_output())
+    l.push(rep_echo_line(username, label, "systemctl is-active nginx"))
+    l.push(RepLine { runs: [rep_run("active", REP_TONE_GREEN)] })
+    l
+}
+
+fn rep_prod_db_lines(username: str, label: str) -> Vec<RepLine> {
+    [
+        RepLine { runs: [rep_run_bold("PostgreSQL 16.4 on x86_64-pc-linux-gnu", REP_TONE_WHITE)] },
+        RepLine { runs: [rep_run("Host 10.24.9.20:2222  ·  primary  ·  1 replica streaming", REP_TONE_DIM)] },
+        rep_blank_line(),
+        rep_echo_line(username, label, "pg_lsclusters"),
+        RepLine { runs: [rep_run_bold("Ver Cluster Port Status Owner    Data directory", REP_TONE_DIM)] },
+        RepLine { runs: [
+            rep_run("16  main    5432 ", REP_TONE_DEFAULT),
+            rep_run("online", REP_TONE_GREEN),
+            rep_run(" postgres /var/lib/postgresql/16/main", REP_TONE_DEFAULT),
+        ] },
+        rep_echo_line(username, label, "psql -c \"select count(*) from orders;\""),
+        RepLine { runs: [rep_run_bold("  count", REP_TONE_DIM)] },
+        RepLine { runs: [rep_run("---------", REP_TONE_DIM)] },
+        RepLine { runs: [rep_run("  1842093", REP_TONE_WHITE)] },
+        RepLine { runs: [rep_run("(1 row)", REP_TONE_DIM)] },
+        rep_blank_line(),
+        rep_echo_line(username, label, "systemctl is-active postgresql"),
+        RepLine { runs: [rep_run("active", REP_TONE_GREEN)] },
+    ]
+}
+
+fn rep_staging_lines(username: str, label: str) -> Vec<RepLine> {
+    [
+        RepLine { runs: [rep_run_bold("Welcome to staging-api (Ubuntu 24.04.1 LTS)", REP_TONE_WHITE)] },
+        RepLine { runs: [rep_run("Last login: Wed Dec 24 09:41:02 2026 from 10.24.0.4", REP_TONE_DIM)] },
+        rep_blank_line(),
+        rep_echo_line(username, label, "docker compose ps"),
+        RepLine { runs: [rep_run_bold("NAME         STATUS     PORTS", REP_TONE_DIM)] },
+        RepLine { runs: [
+            rep_run("api          ", REP_TONE_WHITE),
+            rep_run("running", REP_TONE_GREEN),
+            rep_run("    0.0.0.0:8080->8080/tcp", REP_TONE_DEFAULT),
+        ] },
+        RepLine { runs: [
+            rep_run("worker       ", REP_TONE_WHITE),
+            rep_run("running", REP_TONE_GREEN),
+        ] },
+        RepLine { runs: [
+            rep_run("redis        ", REP_TONE_WHITE),
+            rep_run("running", REP_TONE_GREEN),
+            rep_run("    127.0.0.1:6379->6379/tcp", REP_TONE_DEFAULT),
+        ] },
+    ]
+}
+
+fn rep_append_lines(mut dst: Vec<RepLine>, src: Vec<RepLine>) {
+    let i = 0u64
+    while i < src.len() {
+        dst.push(src[i].clone())
+        i += 1u64
+    }
+}
+
+/// `sessionLines(profile)`: label-special-cased transcripts, generic otherwise.
+fn rep_session_lines(tab: RepTab) -> Vec<RepLine> {
+    if tab.label == "prod-web-01" {
+        return rep_prod_web_lines(tab.username.clone(), tab.label.clone())
+    }
+    if tab.label == "prod-db-primary" {
+        return rep_prod_db_lines(tab.username.clone(), tab.label.clone())
+    }
+    if tab.label == "staging-api" {
+        return rep_staging_lines(tab.username.clone(), tab.label.clone())
+    }
+    let target_full = "${tab.username}@${tab.hostname}:${tab.port}"
+    let lines: Vec<RepLine> = [
+        RepLine { runs: [
+            rep_run_bold("Connected to ${tab.label}", REP_TONE_WHITE),
+            rep_run("  ·  ${target_full}", REP_TONE_DIM),
+        ] },
+        RepLine { runs: [rep_run("Last login: Wed Dec 24 21:08:44 2026 from 10.24.0.4", REP_TONE_DIM)] },
+        rep_blank_line(),
+    ]
+    if tab.label == "bastion-eu" {
+        lines.push(rep_echo_line(tab.username.clone(), tab.label.clone(), "uptime"))
+        rep_append_lines(mut lines, rep_uptime_output())
+        lines.push(rep_blank_line())
+    }
+    lines
+}
+
+/// `outputFor(profile, cmd)`: canned demo shell output.
+fn rep_output_for(tab: RepTab, cmd_in: str) -> Vec<RepLine> {
+    let cmd = cmd_in.trim().clone()
+    let lower = rep_ascii_lower(cmd.clone())
+    let parts = rep_split_ws(cmd.clone())
+    let head = if parts.len() > 0u64 {
+        rep_ascii_lower(parts[0u64].clone())
+    } else {
+        ""
+    }
+    if head == "ls" {
+        return rep_ls_output()
+    }
+    if head == "pwd" {
+        return [rep_text_line(tab.home.clone())]
+    }
+    if head == "whoami" {
+        return [rep_text_line(tab.username.clone())]
+    }
+    if head == "hostname" {
+        return [rep_text_line(tab.label.clone())]
+    }
+    if head == "uptime" {
+        return rep_uptime_output()
+    }
+    if head == "date" {
+        return [RepLine { runs: [rep_run("Fri 25 Dec 2026 14:32:07 UTC", REP_TONE_DEFAULT)] }]
+    }
+    if head == "df" {
+        return rep_df_root()
+    }
+    if head == "docker" && lower.starts_with("docker ps") {
+        return rep_docker_ps()
+    }
+    if head == "help" {
+        return [
+            RepLine { runs: [rep_run_bold("Demo shell commands", REP_TONE_WHITE)] },
+            RepLine { runs: [rep_run("  ls  pwd  whoami  hostname  uptime  date  df -h  docker ps  history  clear  exit", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("  systemctl is-active <unit>", REP_TONE_DEFAULT)] },
+            rep_blank_line(),
+            RepLine { runs: [
+                rep_run("Ctrl+Shift+C", REP_TONE_YELLOW),
+                rep_run(" copies the buffer  ·  ", REP_TONE_DIM),
+                rep_run("Ctrl+Shift+V", REP_TONE_YELLOW),
+                rep_run(" pastes", REP_TONE_DIM),
+            ] },
+            RepLine { runs: [
+                rep_run("Ctrl+C", REP_TONE_YELLOW),
+                rep_run(" cancels the line  ·  ", REP_TONE_DIM),
+                rep_run("Ctrl+L", REP_TONE_YELLOW),
+                rep_run(" clears the screen", REP_TONE_DIM),
+            ] },
+        ]
+    }
+    if head == "du" && lower.starts_with("du -xh") {
+        return [
+            RepLine { runs: [rep_run("4.1G\t", REP_TONE_YELLOW), rep_run("/var/lib/docker", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("1.2G\t", REP_TONE_YELLOW), rep_run("/var/log", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("612M\t", REP_TONE_YELLOW), rep_run("/home/deploy/releases", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("188M\t", REP_TONE_YELLOW), rep_run("/usr", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("24M\t", REP_TONE_YELLOW), rep_run("/etc", REP_TONE_DEFAULT)] },
+        ]
+    }
+    if head == "who" && lower.starts_with("who;") {
+        return [
+            RepLine { runs: [rep_run("deploy   pts/0        2026-12-25 14:02 (10.24.0.4)", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("deploy   pts/1        2026-12-25 14:28 (10.24.0.4)", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=812,fd=3))", REP_TONE_DIM)] },
+        ]
+    }
+    if head == "sudo" && lower.starts_with("sudo tail -f /var/log/nginx/error.log") {
+        return [
+            RepLine { runs: [rep_run("2026/12/25 14:31:52 [warn] 812#812: upstream api-blue response time 1.82s", REP_TONE_YELLOW)] },
+            RepLine { runs: [rep_run("2026/12/25 14:31:58 [error] 812#812: *4821 connect() failed (111) while connecting to upstream", REP_TONE_RED)] },
+            RepLine { runs: [rep_run("(demo stream paused after 2 lines)", REP_TONE_FAINT)] },
+        ]
+    }
+    if head == "sudo" && lower.starts_with("sudo systemctl restart cppterm-api") {
+        return [
+            RepLine { runs: [
+                rep_run("● ", REP_TONE_GREEN),
+                rep_run_bold("cppterm-api.service", REP_TONE_WHITE),
+                rep_run(" - CppTerm API", REP_TONE_DIM),
+            ] },
+            RepLine { runs: [rep_run("     Loaded: loaded (/etc/systemd/system/cppterm-api.service; enabled)", REP_TONE_DIM)] },
+            RepLine { runs: [
+                rep_run("     Active: ", REP_TONE_DIM),
+                rep_run("active (running)", REP_TONE_GREEN),
+                rep_run(" since Fri 2026-12-25 14:32:09 UTC; 12ms ago", REP_TONE_DIM),
+            ] },
+            RepLine { runs: [rep_run("active", REP_TONE_GREEN)] },
+        ]
+    }
+    if (head == "sudo" && lower.contains("journalctl -u cppterm-api")) || lower.starts_with("journalctl -u cppterm-api") {
+        return [
+            RepLine { runs: [
+                rep_run("Dec 25 14:30:41 prod-web-01 cppterm-api[2141]: ", REP_TONE_DIM),
+                rep_run("GET /health 200 2ms", REP_TONE_DEFAULT),
+            ] },
+            RepLine { runs: [
+                rep_run("Dec 25 14:31:02 prod-web-01 cppterm-api[2141]: ", REP_TONE_DIM),
+                rep_run("GET /v1/hosts 200 14ms", REP_TONE_DEFAULT),
+            ] },
+            RepLine { runs: [
+                rep_run("Dec 25 14:31:44 prod-web-01 cppterm-api[2141]: ", REP_TONE_DIM),
+                rep_run("POST /v1/sessions 201 38ms", REP_TONE_DEFAULT),
+            ] },
+            RepLine { runs: [
+                rep_run("Dec 25 14:32:09 prod-web-01 systemd[1]: ", REP_TONE_DIM),
+                rep_run("Started CppTerm API.", REP_TONE_GREEN),
+            ] },
+        ]
+    }
+    if head == "systemctl" && lower.starts_with("systemctl is-active") {
+        let unit = if parts.len() > 2u64 {
+            parts[2u64].clone()
+        } else {
+            ""
+        }
+        if unit == "nginx" || unit == "postgresql" || unit == "ssh" || unit == "cppterm-api" {
+            return [RepLine { runs: [rep_run("active", REP_TONE_GREEN)] }]
+        }
+        return [RepLine { runs: [rep_run("inactive", REP_TONE_DIM)] }]
+    }
+    if head == "pg_lsclusters" {
+        return [
+            RepLine { runs: [rep_run_bold("Ver Cluster Port Status Owner    Data directory", REP_TONE_DIM)] },
+            RepLine { runs: [
+                rep_run("16  main    5432 ", REP_TONE_DEFAULT),
+                rep_run("online", REP_TONE_GREEN),
+                rep_run(" postgres /var/lib/postgresql/16/main", REP_TONE_DEFAULT),
+            ] },
+        ]
+    }
+    if head == "echo" && lower.starts_with("echo | openssl") {
+        return [
+            RepLine { runs: [rep_run("notBefore=Dec 14 09:12:00 2026 GMT", REP_TONE_DEFAULT)] },
+            RepLine { runs: [rep_run("notAfter=Mar 14 09:12:00 2027 GMT", REP_TONE_DEFAULT)] },
+        ]
+    }
+    let first_word = if parts.len() > 0u64 {
+        parts[0u64].clone()
+    } else {
+        cmd
+    }
+    [RepLine { runs: [rep_run("zsh: command not found: ${first_word}  ·  type help for demo commands", REP_TONE_DIM)] }]
+}
+
+/// `sanitizePaste`: strips C0 controls/DEL; newlines/tabs become spaces in multi-line mode.
+fn rep_sanitize_paste(text: str, single_line: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            if !single_line {
+                out.push(32u8)
+            }
+        } else if b >= 32u8 && b != 127u8 {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// `Tab::make`: immediate -> Connected with the session transcript; else Connecting with the
+/// demo connect deadline `now + 0.9 + 0.12 * (id % 3)` seconds.
+fn rep_tab_make(
+    id: u64,
+    host_id: str,
+    label: str,
+    hostname: str,
+    port: u16,
+    username: str,
+    now_ms: i64,
+    immediate: bool,
+) -> RepTab {
+    let home = if username == "root" {
+        "/root"
+    } else {
+        "/home/${username}"
+    }
+    let t = RepTab {
+        id,
+        host_id: host_id.clone(),
+        label: label.clone(),
+        hostname: hostname.clone(),
+        port,
+        username: username.clone(),
+        home,
+        status: if immediate {
+            .Connected
+        } else {
+            .Connecting
+        },
+        connect_at_ms: if immediate {
+            0i64
+        } else {
+            now_ms + 900i64 + (id % 3u64).to_i64() * 120i64
+        },
+        connected_at_ms: now_ms,
+    }
+    if immediate {
+        t.lines = rep_session_lines(t)
+    }
+    t
+}
+
+fn rep_tab_finish_connecting(mut s: RepState, ix: u64) {
+    let t = s.tabs[ix].clone()
+    s.tabs[ix].status = .Connected
+    s.tabs[ix].lines = rep_session_lines(t)
+    s.tabs[ix].input = ""
+    s.tabs[ix].cursor = 0u64
+    s.tabs[ix].hist_pos = -1i64
+}
+
+/// `Tab::submit` for `s.tabs[ix]`: returns true when the tab should close (`exit`/`logout`).
+fn rep_tab_submit_at(mut s: RepState, ix: u64) -> bool {
+    let cmd = s.tabs[ix].input.trim().clone()
+    s.tabs[ix].hist_pos = -1i64
+    s.tabs[ix].input = ""
+    s.tabs[ix].cursor = 0u64
+    if cmd == "clear" {
+        s.tabs[ix].lines = []
+        return false
+    }
+    if !cmd.is_empty() {
+        let n = s.tabs[ix].history.len()
+        let dup = false
+        if n > 0u64 {
+            if s.tabs[ix].history[n - 1u64] == cmd {
+                dup = true
+            }
+        }
+        if !dup {
+            s.tabs[ix].history.push(cmd.clone())
+        }
+    }
+    let echo = rep_echo_line(s.tabs[ix].username.clone(), s.tabs[ix].label.clone(), cmd.clone())
+    s.tabs[ix].lines.push(echo)
+    if cmd.is_empty() {
+        return false
+    }
+    if cmd == "exit" || cmd == "logout" {
+        s.tabs[ix].lines.push(RepLine { runs: [rep_run("logout", REP_TONE_DIM)] })
+        return true
+    }
+    let out = rep_output_for(s.tabs[ix].clone(), cmd)
+    let k = 0u64
+    while k < out.len() {
+        s.tabs[ix].lines.push(out[k].clone())
+        k += 1u64
+    }
+    false
+}
+
+/// `Tab::runCommand` for `s.tabs[ix]` (snippet run): returns true when the tab should close.
+fn rep_tab_run_command_at(mut s: RepState, ix: u64, command: str) -> bool {
+    s.tabs[ix].input = rep_sanitize_paste(command, true)
+    s.tabs[ix].cursor = s.tabs[ix].input.len()
+    s.tabs[ix].hist_pos = -1i64
+    rep_tab_submit_at(mut s, ix)
+}
+
+/// `Tab::promptText`: `user@label:~$ `.
+fn rep_tab_prompt_text(tab: RepTab) -> str {
+    "${tab.username}@${tab.label}:~$ "
+}
+
+/// `Tab::visibleText`: line runs joined per line plus the prompt/input when connected.
+fn rep_tab_visible_text(tab: RepTab) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < tab.lines.len() {
+        let j = 0u64
+        while j < tab.lines[i].runs.len() {
+            b.push_str(tab.lines[i].runs[j].text.clone())
+            j += 1u64
+        }
+        b.push_byte(10u8)
+        i += 1u64
+    }
+    if tab.status is .Connected {
+        b.push_str(rep_tab_prompt_text(tab))
+        b.push_str(tab.input.clone())
+        b.push_byte(10u8)
+    }
+    b.finish()
+}

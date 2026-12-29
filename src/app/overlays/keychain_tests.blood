@@ -1,0 +1,111 @@
+/// Phase 2 overlay command tests (demo mode): keychain commands.
+namespace bloodterm
+
+test "rep keychain commands" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let prior_clip = rep_clipboard_get()
+        let s = new_rep_state()
+        apply_scene(mut s, "keychain")
+        assert s.overlay is .Keychain
+        assert s.keychain.selected == "k-prod"
+        rep_o_cmd(mut s, "keychain:dialog")
+        // Copy fingerprint / public key.
+        rep_o_cmd(mut s, "keychain:copy-fp")
+        assert rep_clipboard_get() == REP_FP_KEY_PROD_DEPLOY
+        assert rep_o_last_toast(s) == "Fingerprint copied"
+        rep_o_cmd(mut s, "keychain:copy-pub")
+        assert rep_clipboard_get() == s.keys[0u64].public_key
+        assert rep_o_last_toast(s) == "Public key copied"
+        // Remove guard for a used key (prod-deploy is used by 2 hosts).
+        rep_o_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove == false
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_o_last_toast(s) == "Can't remove prod-deploy. It is used by 2 hosts: prod-web-01, prod-web-02. Change their authentication first."
+        // Unused key (legacy-rsa-4096) removal + neighbour selection.
+        rep_o_cmd(mut s, "key-select:k-legacy")
+        assert s.keychain.selected == "k-legacy"
+        rep_o_cmd(mut s, "key-select:nope")
+        assert s.keychain.selected == "k-legacy"
+        rep_o_cmd(mut s, "keychain:remove-ask")
+        assert s.keychain.confirm_remove
+        rep_o_cmd(mut s, "keychain:remove-cancel")
+        assert s.keychain.confirm_remove == false
+        rep_o_cmd(mut s, "keychain:remove-ask")
+        rep_o_cmd(mut s, "keychain:remove-confirm")
+        assert s.keys.len() == 3u64
+        assert rep_key_index(s, "k-legacy") == -1i64
+        assert s.keychain.selected == "k-ops"
+        assert s.keychain.confirm_remove == false
+        assert rep_o_last_toast(s) == "Key removed"
+        // Generate form validation + success.
+        rep_o_cmd(mut s, "key-form:generate")
+        assert s.keychain.form == 1u8
+        assert s.keychain.name == ""
+        assert s.keychain.passphrase == ""
+        rep_o_cmd(mut s, "keychain:submit-form")
+        assert s.keychain.name_error == "Give this key a name."
+        rep_edit(mut s, "keychain:name", "PROD-DEPLOY")
+        rep_o_cmd(mut s, "submit:keychain:name")
+        assert s.keychain.name_error == "A key with this name already exists."
+        rep_edit(mut s, "keychain:name", "release-signing")
+        rep_edit(mut s, "keychain:passphrase", "secret")
+        rep_o_cmd(mut s, "keychain:submit-form")
+        assert s.keys.len() == 4u64
+        let gk = s.keys[3u64].clone()
+        assert gk.name == "release-signing"
+        assert gk.key_type == "ssh-ed25519"
+        assert gk.id.len() == 36u64
+        assert gk.fingerprint_sha256.starts_with("SHA256:")
+        assert gk.fingerprint_sha256.len() == 50u64
+        // C++ keys.cpp:225 passes the fingerprint as the synthPublicKey seed (double hash).
+        assert gk.public_key == rep_synth_public_key("ssh-ed25519", gk.fingerprint_sha256.clone(), "release-signing@cppterm")
+        assert gk.has_passphrase
+        assert s.keychain.selected == gk.id
+        assert s.keychain.form == 0u8
+        assert s.keychain.passphrase == ""
+        assert s.keychain.name_error == ""
+        assert rep_o_last_toast(s) == "Key generated"
+        // Import Ed25519.
+        rep_o_cmd(mut s, "key-form:import")
+        assert s.keychain.form == 2u8
+        rep_edit(mut s, "keychain:name", "work-laptop")
+        rep_o_cmd(mut s, "submit:keychain:passphrase")
+        assert s.keys.len() == 5u64
+        let ik = s.keys[4u64].clone()
+        assert ik.name == "work-laptop"
+        assert ik.key_type == "ssh-ed25519"
+        assert ik.has_passphrase == false
+        assert ik.public_key == rep_synth_public_key("ssh-ed25519", ik.fingerprint_sha256.clone(), "work-laptop@imported")
+        assert rep_o_last_toast(s) == "Key imported"
+        // Import RSA 4096 (import-type clamp).
+        rep_o_cmd(mut s, "key-form:import")
+        rep_o_cmd(mut s, "key-import-type:1")
+        assert s.keychain.import_type == 1u8
+        rep_edit(mut s, "keychain:name", "work-rsa")
+        rep_o_cmd(mut s, "keychain:submit-form")
+        assert s.keys.len() == 6u64
+        let rk = s.keys[5u64].clone()
+        assert rk.key_type == "ssh-rsa"
+        assert rk.public_key.starts_with("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ")
+        assert rk.public_key.ends_with(" work-rsa@imported")
+        assert rk.fingerprint_sha256.len() == 50u64
+        rep_o_cmd(mut s, "key-form:import")
+        rep_o_cmd(mut s, "key-import-type:abc")
+        assert s.keychain.import_type == 0u8
+        rep_o_cmd(mut s, "key-import-type:5")
+        assert s.keychain.import_type == 1u8
+        rep_o_cmd(mut s, "key-form:cancel")
+        assert s.keychain.form == 0u8
+        assert s.keychain.passphrase == ""
+        // Key select closes the form and clears errors.
+        rep_o_cmd(mut s, "key-form:generate")
+        s.keychain.name_error = "x".clone()
+        rep_o_cmd(mut s, "key-select:k-staging")
+        assert s.keychain.selected == "k-staging"
+        assert s.keychain.form == 0u8
+        assert s.keychain.name_error == ""
+        if !prior_clip.is_empty() {
+            let _ = rep_clipboard_set(prior_clip)
+        }
+    }
+}

@@ -1,0 +1,224 @@
+/// Persistent state tests: defaults, JSON shape, round-trip, corrupt/wrong-typed/oversized
+/// input, atomic `.tmp` writes, the 24 h throttle and record helpers (offline; temp dirs only).
+namespace bloodterm.updater
+
+priv fn st_opt_str(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn st_none(o: Option<str>) -> bool {
+    match o {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+priv fn st_expect_defaults(st: UpdateState) -> bool {
+    st.last_checked_unix.is_none() && st_none(st.staged_version.clone()) && st_none(st.failed_version.clone())
+        && st_none(st.applied_version.clone()) && st_none(st.pending_version.clone()) && st.pending_launches == 0i64
+}
+
+test "updater state: defaults, json shape and round-trip" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-state")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let p = state_path(dir.clone())
+        assert p.ends_with("updater-state.json")
+
+        // Missing file loads as defaults.
+        let d = load_state(p.clone())
+        assert st_expect_defaults(d.clone())
+        assert state_to_json(d) == "{\"applied_version\":null,\"failed_version\":null,\"last_checked_unix\":null,\"pending_launches\":0,\"pending_version\":null,\"staged_version\":null}"
+
+        let st = default_state()
+        st.last_checked_unix = Option.Some(1000i64)
+        st.staged_version = Option.Some("0.2.2".clone())
+        st.failed_version = Option.Some("0.2.1".clone())
+        st.applied_version = Option.Some("0.2.0".clone())
+        st.pending_version = Option.Some("0.2.2".clone())
+        st.pending_launches = 1i64
+        save_state(p.clone(), st)?
+        // Atomic write: no `.tmp` file remains.
+        assert !(std.sys.Fs.exists("${p}.tmp") ?? true)
+        let loaded = load_state(p.clone())
+        assert loaded.last_checked_unix == Option.Some(1000i64)
+        assert st_opt_str(loaded.staged_version.clone(), "0.2.2")
+        assert st_opt_str(loaded.failed_version.clone(), "0.2.1")
+        assert st_opt_str(loaded.applied_version.clone(), "0.2.0")
+        assert st_opt_str(loaded.pending_version.clone(), "0.2.2")
+        assert loaded.pending_launches == 1i64
+        assert std.sys.Fs.read_text(p.clone())? == state_to_json(loaded.clone())
+
+        // A stale `<path>.tmp` from an interrupted write is replaced, not appended to.
+        std.sys.Fs.write("${p}.tmp".clone(), std.bytes.of_str("stale-partial"))?
+        save_state(p.clone(), loaded.clone())?
+        assert !(std.sys.Fs.exists("${p}.tmp") ?? true)
+        let loaded2 = load_state(p.clone())
+        assert loaded2.pending_launches == 1i64
+        assert st_opt_str(loaded2.staged_version.clone(), "0.2.2")
+
+        // save_state creates missing parent directories.
+        let nested = state_path("${dir}\\sub\\deeper")
+        save_state(nested.clone(), loaded)?
+        let loaded3 = load_state(nested.clone())
+        assert st_opt_str(loaded3.staged_version.clone(), "0.2.2")
+
+        // parse_state_json accepts the encoded bytes and rejects non-object JSON.
+        let encoded = std.bytes.of_str(state_to_json(loaded3))
+        assert parse_state_json(encoded.view_of()).is_some()
+        let list_bytes = std.bytes.of_str("[1]")
+        assert parse_state_json(list_bytes.view_of()).is_none()
+    }
+}
+
+test "updater state: corrupt, wrong-typed and oversized files load as defaults" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-state-bad")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let p = state_path(dir.clone())
+        let bad_cases = [
+            "{not json",
+            "",
+            "[]",
+            "\"text\"",
+            "{\"last_checked_unix\":\"x\"}",
+            "{\"last_checked_unix\":-5}",
+            "{\"last_checked_unix\":1.5}",
+            "{\"staged_version\":5}",
+            "{\"failed_version\":true}",
+            "{\"applied_version\":[]}",
+            "{\"pending_version\":{}}",
+            "{\"pending_launches\":-1}",
+            "{\"pending_launches\":4294967296}",
+            "{\"pending_launches\":1.5}",
+            "{\"pending_launches\":\"2\"}",
+            "{\"pending_launches\":null}",
+        ]
+        for text in bad_cases {
+            let body = std.bytes.of_str(text.clone())
+            std.sys.Fs.write(p.clone(), body)?
+            let st = load_state(p.clone())
+            assert st_expect_defaults(st)
+        }
+
+        // Partial valid state: absent fields take defaults; explicit null is fine.
+        std.sys.Fs.write(p.clone(), std.bytes.of_str("{\"pending_launches\":2,\"last_checked_unix\":null,\"staged_version\":null}"))?
+        let partial = load_state(p.clone())
+        assert partial.pending_launches == 2i64
+        assert partial.last_checked_unix.is_none()
+        assert st_none(partial.staged_version.clone())
+        std.sys.Fs.write(p.clone(), std.bytes.of_str("{\"pending_launches\":4294967295}"))?
+        assert load_state(p.clone()).pending_launches == 4_294_967_295i64
+        std.sys.Fs.write(p.clone(), std.bytes.of_str("{\"last_checked_unix\":0,\"pending_version\":\"0.2.2\",\"applied_version\":\"0.2.2\"}"))?
+        let set = load_state(p.clone())
+        assert set.last_checked_unix == Option.Some(0i64)
+        assert st_opt_str(set.pending_version.clone(), "0.2.2")
+        assert st_opt_str(set.applied_version.clone(), "0.2.2")
+        assert set.failed_version.is_none()
+        assert set.staged_version.is_none()
+
+        // Over 64 KiB: a valid-looking JSON object that is too large is ignored entirely.
+        let b = std.text.Builder.new()
+        b.push_str("{\"staged_version\":\"0.2.2\",\"pad\":\"")
+        let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for _ in 0..1100u64 {
+            b.push_str(chunk.clone())
+        }
+        b.push_str("\"}")
+        let huge = b.finish()
+        assert huge.len() > STATE_MAX_BYTES
+        let huge_bytes = std.bytes.of_str(huge)
+        std.sys.Fs.write(p.clone(), huge_bytes)?
+        let st_huge = load_state(p.clone())
+        assert st_expect_defaults(st_huge)
+
+        // A directory at the state path loads as defaults too.
+        let dir_path = state_path("${dir}\\as-dir")
+        std.sys.Fs.make_dir_all(dir_path.clone())?
+        let st_dir = load_state(dir_path.clone())
+        assert st_expect_defaults(st_dir)
+    }
+}
+
+test "updater state: throttle, completed-API kinds and record helpers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-state-throttle")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = state_path(t.path())
+
+        let st = default_state()
+        assert check_due(st.clone(), 1000i64)
+        record_checked(mut st, 1000i64)
+        assert st.last_checked_unix == Option.Some(1000i64)
+        assert !check_due(st.clone(), 1000i64)
+        assert !check_due(st.clone(), 1000i64 + 86_399i64)
+        assert check_due(st.clone(), 1000i64 + 86_400i64)
+        assert check_due(st.clone(), 1000i64 + 200_000i64)
+        // A future timestamp (clock moved back) is not due.
+        assert !check_due(st, 999i64)
+        let never = default_state()
+        assert check_due(never, 0i64)
+
+        // Completed API outcomes record the timestamp; transport/offline/rate-limit errors do not.
+        assert error_is_completed_api(ErrorKind.InvalidRelease)
+        assert error_is_completed_api(ErrorKind.AssetNotFound)
+        assert error_is_completed_api(ErrorKind.InvalidUrl)
+        assert error_is_completed_api(ErrorKind.TooLarge)
+        assert !error_is_completed_api(ErrorKind.Transport)
+        assert !error_is_completed_api(ErrorKind.RateLimited)
+        assert !error_is_completed_api(ErrorKind.InvalidSignature)
+        assert !error_is_completed_api(ErrorKind.InvalidChecksumFormat)
+        assert !error_is_completed_api(ErrorKind.ChecksumMismatch)
+        assert !error_is_completed_api(ErrorKind.UnsupportedPlatform)
+        assert !error_is_completed_api(ErrorKind.NotWritable)
+        assert !error_is_completed_api(ErrorKind.Io)
+
+        // record_staged: sets staged, clears failed, keeps last_checked_unix.
+        let start = default_state()
+        record_checked(mut start, 500i64)
+        start.failed_version = Option.Some("0.2.1".clone())
+        save_state(p.clone(), start)?
+        record_staged(p.clone(), "0.2.2")?
+        let s1 = load_state(p.clone())
+        assert s1.last_checked_unix == Option.Some(500i64)
+        assert st_opt_str(s1.staged_version.clone(), "0.2.2")
+        assert s1.failed_version.is_none()
+        assert s1.pending_version.is_none()
+        assert s1.pending_launches == 0i64
+
+        // record_applied: clears staged/failed, sets applied/pending, resets launches.
+        record_applied(p.clone(), "0.2.2")?
+        let s2 = load_state(p.clone())
+        assert s2.last_checked_unix == Option.Some(500i64)
+        assert s2.staged_version.is_none()
+        assert s2.failed_version.is_none()
+        assert st_opt_str(s2.applied_version.clone(), "0.2.2")
+        assert st_opt_str(s2.pending_version.clone(), "0.2.2")
+        assert s2.pending_launches == 0i64
+
+        // record_apply_failure copies staged_version into failed_version (no-op when absent).
+        let sf = default_state()
+        sf.staged_version = Option.Some("0.2.2".clone())
+        sf.failed_version = Option.Some("0.2.0".clone())
+        save_state(p.clone(), sf)?
+        record_apply_failure(p.clone())
+        let s3 = load_state(p.clone())
+        assert st_opt_str(s3.failed_version.clone(), "0.2.2")
+        assert st_opt_str(s3.staged_version.clone(), "0.2.2")
+        let sf2 = default_state()
+        sf2.failed_version = Option.Some("0.2.0".clone())
+        save_state(p.clone(), sf2)?
+        record_apply_failure(p.clone())
+        let s4 = load_state(p.clone())
+        assert st_opt_str(s4.failed_version.clone(), "0.2.0")
+
+        // unix_now is a plausible positive Unix timestamp (after 2020-01-01).
+        let now = unix_now()
+        assert now > 1_577_836_800i64
+    }
+}

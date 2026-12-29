@@ -1,0 +1,481 @@
+/// Export v1 parsing/decryption: strict JSON field readers (`ex_json_field`,
+/// `ex_req_*_field`, `ex_opt_*_field`, `ex_obj_field`), per-record parsers (`ex_parse_*`) and
+/// `rep_export_read` (plain or encrypted envelope → `ExportData`). Parse error literals and
+/// `JSON_SAFE_INT` stay with their only users here; `ex_fixed24` comes from `data.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Parse error literals (used only by this file's readers/parsers)
+// ---------------------------------------------------------------------------
+const EXPORT_ERR_PREFIX: str = "Invalid export file: "
+const JSON_SAFE_INT: i64 = 9007199254740992i64
+
+// ---------------------------------------------------------------------------
+// JSON reader helpers
+// ---------------------------------------------------------------------------
+fn ex_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try obj.get(key)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+fn ex_err(detail: str) -> VaultError {
+    VaultError.Export("${EXPORT_ERR_PREFIX}${detail}")
+}
+
+fn ex_req_str_field(obj: std.json.Value, key: str, ctx: str) -> str fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => value
+            _ => fail ex_err("'${key}' in ${ctx} must be a string.")
+        }
+        .None => fail ex_err("missing '${key}' in ${ctx}.")
+    }
+}
+
+fn ex_opt_str_field(
+    obj: std.json.Value,
+    key: str,
+    ctx: str,
+) -> Option<str> fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .None => .None
+        .Some(v) => match v {
+            std.json.Value.Null => .None
+            std.json.Value.Str { value } => .Some(value)
+            _ => fail ex_err("'${key}' in ${ctx} must be a string or null.")
+        }
+    }
+}
+
+fn ex_req_bool_field(obj: std.json.Value, key: str, ctx: str) -> bool fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .Some(v) => match v.as_bool() {
+            .Some(flag) => flag
+            .None => fail ex_err("'${key}' in ${ctx} must be a boolean.")
+        }
+        .None => fail ex_err("missing '${key}' in ${ctx}.")
+    }
+}
+
+fn ex_int_value(v: std.json.Value, min: i64, max: i64) -> Option<i64> {
+    if v.as_f64() is .Some(x) {
+        if std.f64.is_finite(x) && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+            let n = x.to_i64()
+            if n.to_f64() == x && n >= min && n <= max {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+fn ex_req_int_field(
+    obj: std.json.Value,
+    key: str,
+    ctx: str,
+    min: i64,
+    max: i64,
+) -> i64 fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .Some(v) => match ex_int_value(v, min, max) {
+            .Some(n) => n
+            .None => fail ex_err("'${key}' in ${ctx} must be an integer in ${min}..${max}.")
+        }
+        .None => fail ex_err("missing '${key}' in ${ctx}.")
+    }
+}
+
+fn ex_opt_u16_field(
+    obj: std.json.Value,
+    key: str,
+    ctx: str,
+) -> Option<u16> fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .None => .None
+        .Some(v) => match v {
+            std.json.Value.Null => .None
+            _ => match ex_int_value(v, 1i64, 65535i64) {
+                .Some(n) => .Some(n.to_u16())
+                .None => fail ex_err("'${key}' in ${ctx} must be null or a port 1..65535.")
+            }
+        }
+    }
+}
+
+fn ex_obj_field(obj: std.json.Value, key: str, ctx: str) -> std.json.Value fails { VaultError } {
+    match ex_json_field(obj, key) {
+        .Some(v) => {
+            if !v.is_object() {
+                fail ex_err("'${key}' in ${ctx} must be an object.")
+            }
+            v
+        }
+        .None => fail ex_err("missing '${key}' in ${ctx}.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Record parsers (strict types; optional fields accept null or absence)
+// ---------------------------------------------------------------------------
+fn ex_parse_tags(host: std.json.Value) -> Vec<str> fails { VaultError } {
+    let tags: Vec<str> = []
+    match ex_json_field(host, "tags") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    match it {
+                        std.json.Value.Str { value } => tags.push(value)
+                        _ => fail ex_err("'tags' in host must contain strings.")
+                    }
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'tags' in host must be an array.")
+        }
+        .None => fail ex_err("missing 'tags' in host.")
+    }
+    tags
+}
+
+fn ex_parse_group(v: std.json.Value) -> ExportGroup fails { VaultError } {
+    ExportGroup {
+        name: ex_req_str_field(v.clone(), "name", "group")?,
+        sort_order: ex_req_int_field(
+            v.clone(),
+            "sort_order",
+            "group",
+            -9007199254740992i64,
+            9007199254740992i64,
+        )?,
+    }
+}
+
+fn ex_parse_host(v: std.json.Value) -> ExportHost fails { VaultError } {
+    let label = ex_req_str_field(v.clone(), "label", "host")?
+    let hostname = ex_req_str_field(v.clone(), "hostname", "host")?
+    let port = ex_req_int_field(v.clone(), "port", "host", 1i64, 65535i64)?.to_u16()
+    let username = ex_req_str_field(v.clone(), "username", "host")?
+    let auth_method = ex_req_str_field(v.clone(), "auth_method", "host")?
+    if auth_method != "password" && auth_method != "key" && auth_method != "agent" {
+        fail ex_err("unknown auth_method in host.")
+    }
+    let key_fingerprint = ex_opt_str_field(v.clone(), "key_fingerprint", "host")?
+    let group = ex_opt_str_field(v.clone(), "group", "host")?
+    let tags = ex_parse_tags(v.clone())?
+    let favorite = ex_req_bool_field(v.clone(), "favorite", "host")?
+    let notes = ex_req_str_field(v.clone(), "notes", "host")?
+    let password = ex_opt_str_field(v.clone(), "password", "host")?
+    ExportHost {
+        label,
+        hostname,
+        port,
+        username,
+        auth_method,
+        key_fingerprint,
+        group,
+        tags,
+        favorite,
+        notes,
+        password,
+    }
+}
+
+fn ex_parse_key(v: std.json.Value) -> ExportKey fails { VaultError } {
+    ExportKey {
+        name: ex_req_str_field(v.clone(), "name", "ssh key")?,
+        key_type: ex_req_str_field(v.clone(), "key_type", "ssh key")?,
+        fingerprint_sha256: ex_req_str_field(v.clone(), "fingerprint_sha256", "ssh key")?,
+        public_key: ex_req_str_field(v.clone(), "public_key", "ssh key")?,
+        private_key_openssh: ex_req_str_field(v.clone(), "private_key_openssh", "ssh key")?,
+        passphrase: ex_opt_str_field(v.clone(), "passphrase", "ssh key")?,
+    }
+}
+
+fn ex_parse_known_host(v: std.json.Value) -> ExportKnownHost fails { VaultError } {
+    ExportKnownHost {
+        hostname: ex_req_str_field(v.clone(), "hostname", "known host")?,
+        port: ex_req_int_field(v.clone(), "port", "known host", 1i64, 65535i64)?.to_u16(),
+        key_type: ex_req_str_field(v.clone(), "key_type", "known host")?,
+        public_key: ex_req_str_field(v.clone(), "public_key", "known host")?,
+        fingerprint_sha256: ex_req_str_field(v.clone(), "fingerprint_sha256", "known host")?,
+    }
+}
+
+fn ex_parse_snippet(v: std.json.Value) -> ExportSnippet fails { VaultError } {
+    ExportSnippet {
+        name: ex_req_str_field(v.clone(), "name", "snippet")?,
+        command: ex_req_str_field(v.clone(), "command", "snippet")?,
+        description: ex_req_str_field(v.clone(), "description", "snippet")?,
+    }
+}
+
+fn ex_parse_forward(v: std.json.Value) -> ExportForward fails { VaultError } {
+    let hv = ex_obj_field(v.clone(), "host", "port forward")?
+    let host = ExportForwardHost {
+        hostname: ex_req_str_field(hv.clone(), "hostname", "port forward host")?,
+        port: ex_req_int_field(hv.clone(), "port", "port forward host", 1i64, 65535i64)?.to_u16(),
+        username: ex_req_str_field(hv.clone(), "username", "port forward host")?,
+    }
+    let name = ex_req_str_field(v.clone(), "name", "port forward")?
+    let kind = ex_req_str_field(v.clone(), "kind", "port forward")?
+    if kind != "local" && kind != "remote" && kind != "dynamic" {
+        fail ex_err("unknown kind in port forward.")
+    }
+    let bind_host = ex_req_str_field(v.clone(), "bind_host", "port forward")?
+    let bind_port = ex_req_int_field(
+        v.clone(),
+        "bind_port",
+        "port forward",
+        1i64,
+        65535i64,
+    )?.to_u16()
+    let target_host = ex_opt_str_field(v.clone(), "target_host", "port forward")?
+    let target_port = ex_opt_u16_field(v.clone(), "target_port", "port forward")?
+    let auto_start = ex_req_bool_field(v.clone(), "auto_start", "port forward")?
+    ExportForward {
+        host,
+        name,
+        kind,
+        bind_host,
+        bind_port,
+        target_host,
+        target_port,
+        auto_start,
+    }
+}
+
+fn ex_parse_data(root: std.json.Value) -> ExportData fails { VaultError } {
+    let out = ExportData {}
+    match ex_json_field(root.clone(), "groups") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.groups.push(ex_parse_group(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'groups' must be an array.")
+        }
+        .None => fail ex_err("missing 'groups'.")
+    }
+    match ex_json_field(root.clone(), "hosts") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.hosts.push(ex_parse_host(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'hosts' must be an array.")
+        }
+        .None => fail ex_err("missing 'hosts'.")
+    }
+    match ex_json_field(root.clone(), "ssh_keys") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.ssh_keys.push(ex_parse_key(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'ssh_keys' must be an array.")
+        }
+        .None => fail ex_err("missing 'ssh_keys'.")
+    }
+    match ex_json_field(root.clone(), "known_hosts") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.known_hosts.push(ex_parse_known_host(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'known_hosts' must be an array.")
+        }
+        .None => fail ex_err("missing 'known_hosts'.")
+    }
+    match ex_json_field(root.clone(), "snippets") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.snippets.push(ex_parse_snippet(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'snippets' must be an array.")
+        }
+        .None => fail ex_err("missing 'snippets'.")
+    }
+    match ex_json_field(root.clone(), "port_forwards") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i].clone()
+                    out.port_forwards.push(ex_parse_forward(it)?)
+                    i += 1u64
+                }
+            }
+            _ => fail ex_err("'port_forwards' must be an array.")
+        }
+        .None => fail ex_err("missing 'port_forwards'.")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parse / decrypt (`rep_export_read`)
+// ---------------------------------------------------------------------------
+/// Parses an export envelope (plain or encrypted) and returns the structured `data` records.
+///
+/// Plain envelopes ignore `password` (the secrets are already plaintext). Encrypted envelopes
+/// parse `kdf` (`algorithm == "argon2id"`, `memory_kib` / `iterations` / `parallelism` in
+/// `validate_kdf_params` bounds, `salt` standard base64 of 16 bytes), `cipher`
+/// (`algorithm == "xchacha20poly1305"`), `nonce` (standard base64 of 24 bytes) and `ciphertext`
+/// (standard base64 of ciphertext||16-byte tag), derive the key from `password` with the stored
+/// parameters, and open with the exact envelope AAD (`rep_export_aad`). The decrypted UTF-8 JSON
+/// must be an object with the six `data` arrays.
+///
+/// Fails with `VaultError.Export` for malformed/unsupported envelopes, and
+/// `VaultError.Crypto(CryptoError.DecryptionFailed)` when the AEAD open fails (wrong password,
+/// tampered ciphertext/nonce/salt/KDF fields, or AAD mismatch).
+pub fn rep_export_read(text: str, password: str) -> ExportData fails { VaultError } {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() {
+        fail ex_err("empty file.")
+    }
+    let root = match (try std.json.Value.parse(trimmed)) {
+        .Ok(v) => v
+        .Err(_) => fail ex_err("not valid JSON.")
+    }
+    if !root.is_object() {
+        fail ex_err("the top level must be a JSON object.")
+    }
+    let format = ex_req_str_field(root.clone(), "format", "export")?
+    if format != EXPORT_FORMAT {
+        fail VaultError.Export("Unsupported export format: ${format}.")
+    }
+    let version = ex_req_int_field(
+        root.clone(),
+        "version",
+        "export",
+        -JSON_SAFE_INT,
+        JSON_SAFE_INT,
+    )?
+    if version != EXPORT_VERSION {
+        fail VaultError.Export("Unsupported export version: ${version}.")
+    }
+    let encrypted = ex_req_bool_field(root.clone(), "encrypted", "export")?
+    if !encrypted {
+        let data_val = ex_obj_field(root, "data", "export")?
+        let data = ex_parse_data(data_val)?
+        return data
+    }
+
+    // ---- encrypted envelope ----
+    let kdf = ex_obj_field(root.clone(), "kdf", "encrypted export")?
+    let kdf_alg = ex_req_str_field(kdf.clone(), "algorithm", "kdf")?
+    if kdf_alg != EXPORT_KDF_ALGORITHM {
+        fail VaultError.Export("Unsupported export KDF algorithm: ${kdf_alg}.")
+    }
+    let memory_kib = ex_req_int_field(
+        kdf.clone(),
+        "memory_kib",
+        "kdf",
+        0i64,
+        4294967295i64,
+    )?.to_u32()
+    let iterations = ex_req_int_field(
+        kdf.clone(),
+        "iterations",
+        "kdf",
+        0i64,
+        4294967295i64,
+    )?.to_u32()
+    let parallelism = ex_req_int_field(
+        kdf.clone(),
+        "parallelism",
+        "kdf",
+        0i64,
+        4294967295i64,
+    )?.to_u32()
+    if !bloodterm.crypto.validate_kdf_params(memory_kib, iterations, parallelism) {
+        fail ex_err("unsupported Argon2id parameters.")
+    }
+    let salt_b64 = ex_req_str_field(kdf.clone(), "salt", "kdf")?
+    let salt = match (try bloodterm.crypto.b64_decode(salt_b64)) {
+        .Ok(v) => v
+        .Err(_) => fail ex_err("'salt' is not valid base64.")
+    }
+    if salt.len() != EXPORT_SALT_LEN {
+        fail ex_err("'salt' must decode to ${EXPORT_SALT_LEN} bytes.")
+    }
+
+    let cipher = ex_obj_field(root.clone(), "cipher", "encrypted export")?
+    let cipher_alg = ex_req_str_field(cipher.clone(), "algorithm", "cipher")?
+    if cipher_alg != EXPORT_CIPHER_ALGORITHM {
+        fail VaultError.Export("Unsupported export cipher algorithm: ${cipher_alg}.")
+    }
+
+    let nonce_b64 = ex_req_str_field(root.clone(), "nonce", "encrypted export")?
+    let nonce_vec = match (try bloodterm.crypto.b64_decode(nonce_b64)) {
+        .Ok(v) => v
+        .Err(_) => fail ex_err("'nonce' is not valid base64.")
+    }
+    if nonce_vec.len() != EXPORT_NONCE_LEN {
+        fail ex_err("'nonce' must decode to ${EXPORT_NONCE_LEN} bytes.")
+    }
+    let nonce = ex_fixed24(nonce_vec)
+    let ct_b64 = ex_req_str_field(root.clone(), "ciphertext", "encrypted export")?
+    let ct = match (try bloodterm.crypto.b64_decode(ct_b64)) {
+        .Ok(v) => v
+        .Err(_) => fail ex_err("'ciphertext' is not valid base64.")
+    }
+    if ct.len() < bloodterm.crypto.TAG_LEN {
+        fail ex_err("'ciphertext' is too short.")
+    }
+
+    let key = match (try bloodterm.crypto.derive_key(
+        password,
+        salt.view_of(),
+        memory_kib,
+        iterations,
+        parallelism,
+    )) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Kdf)
+    }
+    let aad = rep_export_aad(memory_kib, iterations, parallelism, salt_b64, nonce_b64)
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain = match (try bloodterm.crypto.xopen(key, nonce, aad_bytes.view_of(), ct.view_of())) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+    let payload_text = match (try std.text.from_utf8(plain)) {
+        .Ok(t) => t
+        .Err(_) => fail ex_err("decrypted data is not valid UTF-8.")
+    }
+    let payload = match (try std.json.Value.parse(payload_text.trim().clone())) {
+        .Ok(v) => v
+        .Err(_) => fail ex_err("decrypted data is not valid JSON.")
+    }
+    if !payload.is_object() {
+        fail ex_err("decrypted data must be a JSON object.")
+    }
+    let data = ex_parse_data(payload)?
+    data
+}

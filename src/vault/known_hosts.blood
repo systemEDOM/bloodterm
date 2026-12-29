@@ -1,0 +1,104 @@
+/// Trusted server host-key CRUD.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Known hosts
+// ---------------------------------------------------------------------------
+pub fn list_known_hosts(
+    s: VaultSession,
+)-> Vec<bloodterm.model.KnownHost> needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery0(
+        mut db,
+        "SELECT id, hostname, port, key_type, public_key, fingerprint_sha256, added_at FROM known_hosts ORDER BY hostname, port, key_type",
+    )?
+    let out: Vec<bloodterm.model.KnownHost> = []
+    for r in 0..rows.len() {
+        out.push(bloodterm.model.KnownHost {
+            id: cstr(
+                            rows,
+                            r,
+                            0u64,
+                        ),
+            hostname: cstr(rows, r, 1u64),
+            port: ci64(rows, r, 2u64).to_u16(),
+            key_type: cstr(rows, r, 3u64),
+            public_key: cstr(rows, r, 4u64),
+            fingerprint_sha256: cstr(rows, r, 5u64),
+            added_at: ci64(rows, r, 6u64),
+        })
+    }
+    out
+}
+
+pub fn remember_host_key(
+    s: VaultSession,
+    info: bloodterm.model.HostKeyInfo,
+) -> bloodterm.model.KnownHost needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { VaultError } {
+    let natural = bloodterm.model.known_host_natural_key(info.hostname, info.port, info.key_type)
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let now = bloodterm.model.now_millis()
+    let existing = xquery(
+        mut db,
+        "SELECT id, fingerprint_sha256 FROM known_hosts WHERE natural_key = ?",
+        [bsqlite.OwnedVal.text(natural)],
+    )?
+    let id = if existing.len() > 0u64 {
+        let eid = cstr(existing, 0u64, 0u64)
+        let _ = xrun(
+            mut db,
+            "UPDATE known_hosts SET hostname = ?, port = ?, key_type = ?, public_key = ?, fingerprint_sha256 = ?, added_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(info.hostname),
+                bsqlite.OwnedVal.Int(info.port.to_i64()),
+                bsqlite.OwnedVal.text(info.key_type),
+                bsqlite.OwnedVal.text(info.public_key), bsqlite.OwnedVal.text(
+                    info.fingerprint_sha256,
+                ), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(eid),
+            ],
+        )?
+        eid
+    } else {
+        let nid = match (try bloodterm.model.new_id()) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Io
+        }
+        let _ = xrun(
+            mut db,
+            "INSERT INTO known_hosts (id, hostname, port, key_type, public_key, fingerprint_sha256, natural_key, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(nid),
+                bsqlite.OwnedVal.text(info.hostname),
+                bsqlite.OwnedVal.Int(info.port.to_i64()),
+                bsqlite.OwnedVal.text(info.key_type), bsqlite.OwnedVal.text(info.public_key),
+                bsqlite.OwnedVal.text(
+                    info.fingerprint_sha256,
+                ), bsqlite.OwnedVal.text(natural), bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        nid
+    }
+    bloodterm.model.KnownHost {
+        id,
+        hostname: info.hostname.clone(),
+        port: info.port,
+        key_type: info.key_type.clone(),
+        public_key: info.public_key.clone(),
+        fingerprint_sha256: info.fingerprint_sha256.clone(),
+        added_at: now,
+    }
+}
+
+pub fn delete_known_host(s: VaultSession, id: str) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(mut db, "DELETE FROM known_hosts WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+}

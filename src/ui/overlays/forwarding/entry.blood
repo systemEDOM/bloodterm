@@ -1,0 +1,124 @@
+/// Replica Port forwarding overlay (CppTerm `src/ui/forwarding.cpp`): scrim + 960x600 dialog
+/// (scrim-only swallow hit when `dw < 360 || dh < 240`), shared dialog header, left list column
+/// (summary row with running/rules badges, helper line and Primary "New rule"; 80 px rule cards
+/// with kind badge, name, via host, status badge, route, Auto-start inline switch, Start/Stop
+/// toggle and Pencil edit) and the 348 px form column on `t.bg` when `fwd.form_open` (header with
+/// close, scrollable fields, Via host radio list capped at 132 px, Auto-start switch, footer with
+/// Cancel/Save rule and the edit-only Delete + confirm-delete bar).
+///
+/// Inputs: `fwd:name|bind-host|bind-port|target-host|target-port` use `rep_field`; segmented
+/// `fwd:kind` and the Auto-start switch rows emit the exact command ids. CppTerm's custom clipped
+/// scroll areas map to `v.scroll` (no scrollbar, like CppTerm). The dialog outline is re-stroked
+/// over the form column/footer (`forwarding.cpp:538`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry: scrim + centered panel (`paintForwardingImpl` 161-539)
+// ---------------------------------------------------------------------------
+
+pub fn rep_forwarding_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(960.0, vw - 40.0)
+    let dh = std.num.min<f32>(600.0, vh - 40.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-fwd-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-fwd-scrim", t, .Some(.Cmd("overlay:scrim")))
+        if dw < 360.0 || dh < 240.0 {
+            // Small-window guard: scrim only; swallow clicks so the scrim does not close it.
+            v.col("fwd-dialog-guard", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                v.on_click(.Cmd("fwd:dialog"))
+            }
+        } else {
+            v.col("rep-fwd-anchor", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: dx,
+                    top: dy,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_fwdv_panel(s, t, dw, dh, mut v)
+            }
+        }
+    }
+    // Esc cancels the delete-rule confirmation bar first; otherwise it closes the overlay.
+    if s.fwd.confirm_delete {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("fwd:delete-cancel"))
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    }
+}
+
+fn rep_fwdv_panel(s: RepState, t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let subtitle = "Tunnels carried over your SSH sessions. Start, stop and organise rules per host."
+    let header_h = rep_dialog_header_h(mut v, subtitle, dw)
+    let body_h = std.num.max<f32>(0.0, dh - header_h)
+    let form_w = 348.0
+    let form_open = s.fwd.form_open
+    let left_w = if form_open {
+        dw - form_w
+    } else {
+        dw
+    }
+    rep_dialog_box(mut v, "fwd:dialog", dw, dh, t, false) { mut v =>
+        v.on_click(.Cmd("fwd:dialog"))
+        v.stack("fwd-inner", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(dh),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("fwd-flow", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                gap: 0.0,
+            }) { mut v =>
+                rep_dialog_header(
+                    mut v,
+                    "fwd-header",
+                    "Port forwarding",
+                    subtitle,
+                    dw,
+                    t,
+                    .Some(.Cmd("overlay:close")),
+                )
+                v.row("fwd-body", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(body_h),
+                    gap: 0.0,
+                    align: .Start,
+                }) { mut v =>
+                    rep_fwdv_list_col(s, t, left_w, body_h, mut v)
+                    if form_open {
+                        rep_fwdv_form_col(s, t, form_w, body_h, mut v)
+                    }
+                }
+            }
+            // Outline re-stroked over the form column / footer (`forwarding.cpp:538`).
+            v.rect("fwd-outline", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                style: v.style(ui.Style {
+                    radius: theme.R_XL,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.overlay_border, t.panel)),
+                }),
+            })
+        }
+    }
+}

@@ -1,0 +1,271 @@
+/// Replica Snippets overlay - left list column (split from snippets.blood): list column
+/// with rounded bottom-left fill, toolbar, empty state and one row.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Left column: list (`snippets.cpp:202-269`)
+// ---------------------------------------------------------------------------
+
+fn rep_sn_left(s: RepState, t: theme.Palette, left_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let n = s.snippets.len()
+    let list_w = left_w - 1.0
+    let list_h = std.num.max<f32>(0.0, body_h - 48.0)
+    let left_style = v.style(ui.Style {
+        bg: .Some(t.bg),
+        radii: .Some(ui.CornerRadii.new(0.0, 0.0, 0.0, theme.R_XL)),
+    })
+    v.stack("sn-left-wrap", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("sn-left", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(body_h),
+            gap: 0.0,
+            style: left_style,
+        }) { mut v =>
+            rep_sn_toolbar(t, left_w, n, mut v)
+            if n == 0u64 {
+                rep_sn_list_empty(t, left_w, list_h, mut v)
+            } else {
+                v.scroll("snippet-list", ui.Box {
+                    w: .Fixed(list_w),
+                    h: .Fixed(list_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    v.col("sn-rows", ui.Box {
+                        w: .Fixed(list_w),
+                        h: .Hug,
+                        gap: 2.0,
+                        pad: ui.Insets.all(8.0),
+                    }) { mut v =>
+                        for i in 0..n {
+                            rep_sn_row(s, i, t, list_w - 16.0, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        // 1 px hairline_soft divider at x = left.r() - 1, full body height (`snippets.cpp:206`).
+        v.col("sn-left-div", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(body_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: left_w - 1.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fixed(body_h),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        }
+    }
+}
+
+/// Toolbar (`snippets.cpp:208-218`): Primary "New snippet" + Plus at (12, 10), "{n} saved" SMALL
+/// muted right-aligned, hairline_soft divider at y = 47 across `leftW - 1`.
+fn rep_sn_toolbar(t: theme.Palette, left_w: f32, n: u64, mut v: ui.View<RepMsg>) {
+    let new_label = "New snippet"
+    let new_w = rep_btn_w(mut v, new_label, true, true)
+    let saved = "${n} saved"
+    let saved_w = left_w - 1.0 - 24.0
+    v.stack("sn-toolbar", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(48.0),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("sn-new-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(48.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 10.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "snippet:new",
+                new_label,
+                .Primary,
+                t,
+                true,
+                true,
+                .Some(.Plus),
+                14.0,
+                .Center,
+                t.bg,
+                new_w,
+                .Some(.Cmd("snippet:new")),
+            )
+        }
+        v.col("sn-saved-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(48.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 10.0,
+                right: 13.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("sn-saved", ui.Box {
+                w: .Fixed(saved_w),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "t", saved, theme.small(), t.muted, .Right, saved_w)
+            }
+        }
+        v.col("sn-toolbar-div", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(48.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 47.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(left_w - 1.0),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        }
+    }
+}
+
+/// Empty list (`snippets.cpp:221-230`): title at listVp.y + 28, wrapped sub 6 px below.
+fn rep_sn_list_empty(t: theme.Palette, left_w: f32, list_h: f32, mut v: ui.View<RepMsg>) {
+    let sub = "Save a command you reach for often, then paste or run it in any session."
+    let tw = (left_w - 1.0) - 28.0
+    let lines = rep_wrap_split(mut v, sub, theme.small(), tw)
+    v.col("sn-list-empty", ui.Box {
+        w: .Fixed(left_w - 1.0),
+        h: .Fixed(list_h),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: 14.0,
+            top: 28.0,
+            right: 14.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        rep_label_w(mut v, "t", "No snippets yet", theme.body_medium(), t.text_soft, .Center, tw)
+        rep_gap_h(mut v, "g", 6.0)
+        rep_text_lines(mut v, "sub", lines, theme.small(), t.muted, .Center, tw)
+    }
+}
+
+/// One list row (`snippets.cpp:238-266`): 259x53, R_SM fill/stroke by selection, 28x28 tile,
+/// name BODY_MEDIUM + command MONO_MICRO ellipsised. Hit id `snippet-row:{id}`.
+fn rep_sn_row(s: RepState, ix: u64, t: theme.Palette, row_w: f32, mut v: ui.View<RepMsg>) {
+    let sn = s.snippet
+    let item = s.snippets[ix]
+    let selected = !sn.editing_id.is_empty() && sn.editing_id == item.id
+    let rest_bg = rep_flat(t.accent_soft, t.bg)
+    let rest: Option<ui.Color> = if selected {
+        .Some(rest_bg)
+    } else {
+        .None
+    }
+    let hover = if selected {
+        rep_over(t.accent, t.bg, 0.18)
+    } else {
+        rep_flat(t.hover, t.bg)
+    }
+    let press = rep_flat(t.press, t.bg)
+    let border: Option<ui.Color> = if selected {
+        .Some(rep_flat(t.accent_line, rest_bg))
+    } else {
+        .None
+    }
+    let st = v.style(ui.Style {
+        bg: rest,
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(press),
+        border_w: if selected {
+            1.0
+        } else {
+            0.0
+        },
+        border,
+        radius: theme.R_SM,
+    })
+    let tile_bg = if selected {
+        t.panel
+    } else {
+        t.raised
+    }
+    let icon_col = if selected {
+        t.accent_text
+    } else {
+        t.muted
+    }
+    let tx = 45.0
+    let tw = row_w - 9.0 - tx
+    v.stack("sn-row-${item.id}", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(53.0),
+        gap: 0.0,
+        style: st,
+    }) { mut v =>
+        v.on_click(.Cmd("snippet-row:${item.id}"))
+        v.col("tile-pos", ui.Box {
+            w: .Fixed(row_w),
+            h: .Fixed(53.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 9.0,
+                top: 12.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(28.0),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(tile_bg),
+                    radius: theme.R_SM,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline_soft, tile_bg)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Snippets, 14.0, icon_col)
+            }
+        }
+        v.col("txt-pos", ui.Box {
+            w: .Fixed(row_w),
+            h: .Fixed(53.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: tx,
+                top: 8.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            let name_short = rep_sn_elide(mut v, item.name.clone(), theme.body_medium(), tw)
+            rep_label_w(mut v, "name", name_short, theme.body_medium(), t.text, .Left, tw)
+            rep_gap_h(mut v, "g", 2.0)
+            let cmd_short = rep_sn_elide(mut v, item.command.clone(), theme.mono_micro(), tw)
+            rep_label_w(mut v, "cmd", cmd_short, theme.mono_micro(), t.muted, .Left, tw)
+        }
+    }
+}

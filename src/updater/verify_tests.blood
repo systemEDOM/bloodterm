@@ -1,0 +1,802 @@
+/// Verification tests: hex helpers, SHA-256 known vectors, Ed25519 with a synthetic fixture
+/// keypair, production pubkey decode, manifest/payload verification and the full
+/// download+verify flow over an in-memory `HttpTransport.Mock` (offline; no real network).
+namespace bloodterm.updater
+
+// Throwaway Ed25519 fixture (seed = bytes 0x00..0x1f, generated with Python `cryptography`).
+// These values are test data, NOT secrets and NOT the release key.
+priv const VT_SEED_HEX: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const VT_PUBKEY_HEX: str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+priv const VT_PUBKEY_B_HEX: str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+priv const VT_MSG: str = "bloodterm updater test manifest\n"
+priv const VT_SIG_HEX: str = "564af6a19387278add8899eeb63432762b2932b79bd722782dd2361ce1056a3c05de6b23f9ab37b36d04db0f5f8f846a42438340ccd925511af88111936ef50d"
+priv const VT_SIG_B_HEX: str = "039ac40d04bf248642996fc228252fca1b1e9c38afb4f46b53205195256bbf4dbcf22cf45e4121cf514794d70e0b89addf950bd6181b37f9026f2688a41e1a0c"
+priv const VT_SIG_OTHER_MSG_HEX: str = "6916a6bd09778e6ff58df5b9d6df9f7dadafe50fc8dfeb233b0b56d930daefcbae6945ce873c238058b1fdf5ec3bf5cb71e42aed16d0788198515f83284eac01"
+/// SHA-256 of payload "abc".
+priv const VT_PAYLOAD_SHA: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+/// SHA-256 of the empty string.
+priv const VT_EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const VT_ASSET: str = "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+priv const VT_BASE: str = "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/"
+
+priv fn vt_hex_bytes(hex: str) -> Vec<u8> {
+    match hex_decode(hex.clone()) {
+        .Some(b) => b
+        .None => []
+    }
+}
+
+priv fn vt_bytes_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn vt_fixed32(hex: str) -> [u8; 32] {
+    let raw = vt_hex_bytes(hex.clone())
+    let out: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let i = 0u64
+    while i < 32u64 && i < raw.len() {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Signs `message` with the throwaway fixture key and returns the 64 raw signature bytes.
+priv fn vt_sign(message: [u8]) -> Vec<u8> {
+    let sig = std.crypto.ed25519_sign_bytes(vt_fixed32(VT_SEED_HEX.clone()), message)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(sig[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vt_manifest_for(asset: str, payload: [u8]) -> str {
+    "${sha256_hex(payload)}  ${asset}\n"
+}
+
+priv fn vt_candidate() -> Candidate {
+    Candidate {
+        version: "0.2.2".clone(),
+        tag: "v0.2.2".clone(),
+        notes: "notes".clone(),
+        html_url: "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone(),
+        asset_name: VT_ASSET.clone(),
+        asset_url: "${VT_BASE}${VT_ASSET}",
+        checksums_url: "${VT_BASE}SHA256SUMS.txt",
+        checksums_signature_url: "${VT_BASE}SHA256SUMS.txt.sig",
+        size: .Some(3u64),
+    }
+}
+
+priv fn vt_routes(manifest: str, sig: Vec<u8>, payload: Vec<u8>) -> Vec<(str, Vec<u8>)> {
+    let routes: Vec<(str, Vec<u8>)> = []
+    routes.push(("${VT_BASE}SHA256SUMS.txt".clone(), std.bytes.of_str(manifest)))
+    routes.push(("${VT_BASE}SHA256SUMS.txt.sig".clone(), sig.clone()))
+    routes.push(("${VT_BASE}${VT_ASSET}".clone(), payload.clone()))
+    routes
+}
+
+// ---------------------------------------------------------------------------
+// In-memory HttpTransport layer
+// ---------------------------------------------------------------------------
+
+pub struct MockCall {
+    pub url: str
+    pub accept: str
+    pub max_bytes: u64
+    pub timeout_secs: u64
+}
+
+pub struct MockHttpState {
+    pub routes: Vec<(str, Vec<u8>)>,
+    pub failures: Vec<(str, ErrorKind)>,
+    pub calls: Vec<MockCall>,
+}
+
+priv fn vt_mock_error(kind: ErrorKind) -> UpdateError {
+    UpdateError { kind, message: "mock failure".clone() }
+}
+
+pub layer HttpTransport.Mock(move state: std.sync.Shared<std.sync.Mutex<MockHttpState>>): HttpTransport {
+    fn get(url: str, accept: str, max_bytes: u64, timeout_secs: u64) -> Vec<u8> fails { UpdateError } {
+        let res: Result<Vec<u8>, UpdateError> = std.sync.Shared.with_mutex(state, { mut st =>
+            st.calls.push(MockCall {
+                url: url.clone(),
+                accept: accept.clone(),
+                max_bytes: max_bytes.clone(),
+                timeout_secs: timeout_secs.clone(),
+            })
+            let forced: Option<ErrorKind> = .None
+            for f in st.failures {
+                if f.0 == url {
+                    forced = .Some(f.1.clone())
+                }
+            }
+            match forced {
+                .Some(k) => .Err(vt_mock_error(k)),
+                .None => {
+                    let found: Option<Vec<u8>> = .None
+                    for r in st.routes {
+                        if r.0 == url {
+                            found = .Some(r.1.clone())
+                        }
+                    }
+                    match found {
+                        .Some(b) => if b.len() > max_bytes {
+                            .Err(too_large())
+                        } else {
+                            .Ok(b)
+                        }
+                        .None => .Err(transport_err("mock: unexpected URL ${url}"))
+                    }
+                }
+            }
+        })
+        match res {
+            .Ok(b) => b
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Runs one `download_and_verify_with_key` against the mock transport and returns the outcome
+/// plus the recorded transport calls (routes are matched by exact URL; bodies over `max_bytes`
+/// fail `TooLarge` like the C++ mock).
+priv fn vt_attempt(
+    routes: Vec<(str, Vec<u8>)>,
+    cand: Candidate,
+    key_hex: str,
+) -> (Result<Vec<u8>, UpdateError>, Vec<MockCall>) {
+    let state = std.sync.Shared.new_mutex(MockHttpState { routes: routes.clone(), failures: [], calls: [] })
+    let handle = state.share()
+    let res: Result<Vec<u8>, UpdateError> = provide { HttpTransport.Mock(move handle) } {
+        let r: Result<Vec<u8>, UpdateError> = try {
+            Result.Ok(download_and_verify_with_key(cand, key_hex)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        r
+    }
+    match std.sync.Shared.try_unwrap_mutex(move state) {
+        .Ok(st) => (res, st.calls)
+        .Err(still) => {
+            std.sync.Shared.release_mutex(move still)
+            (res, [])
+        }
+    }
+}
+
+priv fn vt_err_kind(res: Result<Vec<u8>, UpdateError>) -> Option<ErrorKind> {
+    match res {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.kind)
+    }
+}
+
+priv fn vt_payload_ok(res: Result<Vec<u8>, UpdateError>, want: [u8]) -> bool {
+    match res {
+        .Ok(v) => v == want,
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hex, SHA-256 and constant-time equality
+// ---------------------------------------------------------------------------
+
+test "updater verify: hex encode/decode and SHA-256 known vectors" {
+    let sample: Vec<u8> = [0x00u8, 0x0Fu8, 0xA5u8, 0xFFu8]
+    assert bytes_to_hex(sample.view_of()) == "000fa5ff"
+    assert bytes_to_hex(b"") == ""
+    assert bytes_to_hex(b"\x01\x02") == "0102"
+    let decoded = match hex_decode("000fa5ff") {
+        .Some(v) => v
+        .None => []
+    }
+    assert decoded.len() == 4u64
+    assert decoded[0u64] == 0x00u8 && decoded[1u64] == 0x0Fu8 && decoded[2u64] == 0xA5u8 && decoded[3u64] == 0xFFu8
+    // Upper/lower case both decode to the same bytes.
+    let upper = match hex_decode("000FA5FF") {
+        .Some(v) => v
+        .None => []
+    }
+    assert constant_time_eq(decoded.view_of(), upper.view_of())
+    assert hex_decode("").is_some()
+    assert hex_decode("0").is_none()
+    assert hex_decode("00g1").is_none()
+    assert hex_decode("0x12").is_none()
+    assert hex_decode("000").is_none()
+
+    // normalize_sha256_hex: exactly 64 hex chars (any case) -> 64 lowercase hex.
+    let up = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    let norm = normalize_sha256_hex(up)
+    match norm {
+        .Some(n) => assert n == VT_PAYLOAD_SHA
+        .None => assert false
+    }
+    assert normalize_sha256_hex(VT_PAYLOAD_SHA.clone()).is_some()
+    assert normalize_sha256_hex("abc").is_none()
+    assert normalize_sha256_hex("zz816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_none()
+    assert normalize_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a").is_none()
+
+    // SHA-256 known vectors.
+    assert sha256_hex(b"") == VT_EMPTY_SHA
+    assert sha256_hex(b"abc") == VT_PAYLOAD_SHA
+    assert sha256_hex(b"hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+    // Constant-time equality.
+    assert constant_time_eq(b"abc", b"abc")
+    assert !constant_time_eq(b"abc", b"abd")
+    assert !constant_time_eq(b"abc", b"ab")
+    assert constant_time_eq(b"", b"")
+    assert constant_time_eq_str("abc", "abc")
+    assert !constant_time_eq_str("abc", "abd")
+    assert !constant_time_eq_str("abc", "abcd")
+    assert !constant_time_eq_str("abc", "")
+}
+
+// ---------------------------------------------------------------------------
+// Public keys
+// ---------------------------------------------------------------------------
+
+test "updater verify: production and fixture public keys decode to 32 bytes" {
+    assert RELEASE_SIGNING_PUBKEY_HEX == "fb339d19fbad297339624e654d4126921ba8ae0e5862e906b2730ee52ef87f3d"
+    assert RELEASE_SIGNING_PUBKEY_HEX.len() == 64u64
+    let prod = release_pubkey()
+    assert prod[0u64] == 0xFBu8
+    assert prod[1u64] == 0x33u8
+    assert prod[2u64] == 0x9Du8
+    assert prod[3u64] == 0x19u8
+    assert prod[16u64] == 0x1Bu8
+    assert prod[30u64] == 0x7Fu8
+    assert prod[31u64] == 0x3Du8
+    // Full decode agrees with hex_decode.
+    let raw = vt_hex_bytes(RELEASE_SIGNING_PUBKEY_HEX.clone())
+    assert raw.len() == 32u64
+    for i in 0..32u64 {
+        assert prod[i] == raw[i]
+    }
+    // Uppercase hex parses to the same key; short or non-hex is rejected.
+    assert parse_pubkey_hex("FB339D19FBAD297339624E654D4126921BA8AE0E5862E906B2730EE52EF87F3D").is_some()
+    assert parse_pubkey_hex("fb339d19").is_none()
+    assert parse_pubkey_hex("zz339d19fbad297339624e654d4126921ba8ae0e5862e906b2730ee52ef87f3d").is_none()
+    let fixture = match parse_pubkey_hex(VT_PUBKEY_HEX.clone()) {
+        .Some(k) => k
+        .None => prod
+    }
+    assert bytes_to_hex(fixture) == VT_PUBKEY_HEX
+    assert fixture[0u64] == 0x03u8
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 verification with the synthetic fixture
+// ---------------------------------------------------------------------------
+
+test "updater verify: Ed25519 verifies fixture signature and rejects tampering" {
+    let pubkey = vt_fixed32(VT_PUBKEY_HEX.clone())
+    let pubkey_b = vt_fixed32(VT_PUBKEY_B_HEX.clone())
+    let msg = std.bytes.of_str(VT_MSG.clone())
+    let sig = vt_hex_bytes(VT_SIG_HEX.clone())
+    assert sig.len() == 64u64
+    // Known Python-generated fixture signature verifies with the fixture key.
+    assert verify_manifest_signature(pubkey, msg.view_of(), sig.view_of())
+    // A second key+signature pair verifies with its own key and fails with the first.
+    let sig_b = vt_hex_bytes(VT_SIG_B_HEX.clone())
+    assert verify_manifest_signature(pubkey_b, msg.view_of(), sig_b.view_of())
+    assert !verify_manifest_signature(pubkey, msg.view_of(), sig_b.view_of())
+    // Wrong key.
+    assert !verify_manifest_signature(pubkey_b, msg.view_of(), sig.view_of())
+    // Signature over another message is rejected for VT_MSG and accepted for its own message.
+    let sig_other = vt_hex_bytes(VT_SIG_OTHER_MSG_HEX.clone())
+    assert !verify_manifest_signature(pubkey, msg.view_of(), sig_other.view_of())
+    assert verify_manifest_signature(pubkey, b"other message", sig_other.view_of())
+    // Tampered message (appended byte).
+    let longer = std.bytes.of_str("${VT_MSG}x")
+    assert !verify_manifest_signature(pubkey, longer.view_of(), sig.view_of())
+    // Tampered signature byte.
+    let bad_sig = vt_hex_bytes(VT_SIG_HEX.clone())
+    bad_sig[0u64] = bad_sig[0u64] ^ 0x40u8
+    assert !verify_manifest_signature(pubkey, msg.view_of(), bad_sig.view_of())
+    // Wrong signature length (short / long).
+    assert !verify_manifest_signature(pubkey, msg.view_of(), b"short")
+    let sig_short = sig[0u64..63u64].to_vec()
+    assert !verify_manifest_signature(pubkey, msg.view_of(), sig_short.view_of())
+    let sig_long = vt_hex_bytes(VT_SIG_HEX.clone())
+    sig_long.push(0u8)
+    assert !verify_manifest_signature(pubkey, msg.view_of(), sig_long.view_of())
+    // The in-test fixture seed signs the fixture message to the same bytes (stdlib agrees with Python).
+    let own = vt_sign(msg.view_of())
+    assert bytes_to_hex(own.view_of()) == VT_SIG_HEX
+    assert verify_manifest_signature(pubkey, msg.view_of(), own.view_of())
+}
+
+test "updater verify: signed manifest order and checksum lookup" {
+    let pubkey = vt_fixed32(VT_PUBKEY_HEX.clone())
+    let pubkey_b = vt_fixed32(VT_PUBKEY_B_HEX.clone())
+    let payload: Vec<u8> = b"abc"
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let manifest_bytes = std.bytes.of_str(manifest.clone())
+    let sig = vt_sign(manifest_bytes.view_of())
+    // Good signature + manifest entry for the exact asset returns its digest.
+    let digest = verify_signed_manifest_with_key(pubkey, manifest_bytes.view_of(), sig.view_of(), VT_ASSET.clone())?
+    assert digest == VT_PAYLOAD_SHA
+    assert digest == sha256_hex(payload.view_of())
+
+    // Wrong key is rejected before parsing.
+    let wrong_key = try {
+        let _ = verify_signed_manifest_with_key(pubkey_b, manifest_bytes.view_of(), sig.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert wrong_key == "invalid_signature"
+
+    // Missing asset name (valid signature) -> AssetNotFound.
+    let missing = try {
+        let _ = verify_signed_manifest_with_key(pubkey, manifest_bytes.view_of(), sig.view_of(), "other.bin".clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert missing == "asset_not_found"
+
+    // Signature checked BEFORE manifest parsing: a valid signature over malformed manifest text
+    // reports InvalidChecksumFormat; a bad signature over the same text reports InvalidSignature.
+    let junk = std.bytes.of_str("not a checksum manifest\n")
+    let junk_sig = vt_sign(junk.view_of())
+    let junk_parsed = try {
+        let _ = verify_signed_manifest_with_key(pubkey, junk.view_of(), junk_sig.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert junk_parsed == "invalid_checksum_format"
+    let junk_bad_sig = try {
+        let _ = verify_signed_manifest_with_key(pubkey_b, junk.view_of(), junk_sig.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert junk_bad_sig == "invalid_signature"
+
+    // Tampered manifest bytes with the original signature -> InvalidSignature.
+    let tampered = std.bytes.of_str("${manifest}X")
+    let tampered_kind = try {
+        let _ = verify_signed_manifest_with_key(pubkey, tampered.view_of(), sig.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert tampered_kind == "invalid_signature"
+
+    // Signature length != 64 -> InvalidSignature.
+    let short_kind = try {
+        let _ = verify_signed_manifest_with_key(pubkey, manifest_bytes.view_of(), b"short", VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert short_kind == "invalid_signature"
+    let sig_long = vt_sign(manifest_bytes.view_of())
+    sig_long.push(0u8)
+    let long_kind = try {
+        let _ = verify_signed_manifest_with_key(pubkey, manifest_bytes.view_of(), sig_long.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert long_kind == "invalid_signature"
+
+    // Manifest bytes with non-UTF-8 bytes after a valid signature -> InvalidChecksumFormat.
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8]
+    let bad_utf8_sig = vt_sign(bad_utf8.view_of())
+    let bad_utf8_kind = try {
+        let _ = verify_signed_manifest_with_key(pubkey, bad_utf8.view_of(), bad_utf8_sig.view_of(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert bad_utf8_kind == "invalid_checksum_format"
+}
+
+test "updater verify: payload size and digest checks" {
+    let payload: Vec<u8> = b"abc"
+    verify_payload_bytes(payload.view_of(), Option.Some(3u64), VT_PAYLOAD_SHA.clone(), VT_ASSET.clone())?
+    verify_payload_bytes(payload.view_of(), Option.None, VT_PAYLOAD_SHA.clone(), VT_ASSET.clone())?
+
+    let size_kind = try {
+        verify_payload_bytes(payload.view_of(), Option.Some(4u64), VT_PAYLOAD_SHA.clone(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert size_kind == "invalid_release"
+
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let digest_kind = try {
+        verify_payload_bytes(payload.view_of(), Option.Some(3u64), zeros.clone(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert digest_kind == "checksum_mismatch"
+
+    // Size mismatch is reported before the digest check even when both are wrong.
+    let both_kind = try {
+        verify_payload_bytes(payload.view_of(), Option.Some(9u64), "bad".clone(), VT_ASSET.clone())?
+        "ok".clone()
+    } catch {
+        e => e.kind.as_str()
+    }
+    assert both_kind == "invalid_release"
+
+    // Empty payload with SHA-256("") passes.
+    verify_payload_bytes(b"", Option.Some(0u64), VT_EMPTY_SHA.clone(), VT_ASSET.clone())?
+}
+
+test "updater verify: asset file name validation" {
+    assert valid_asset_file_name(VT_ASSET.clone())
+    assert valid_asset_file_name("BloodTerm-0.2.1-x64.exe".clone())
+    assert !valid_asset_file_name("")
+    assert !valid_asset_file_name(".".clone())
+    assert !valid_asset_file_name("..".clone())
+    assert !valid_asset_file_name("a/b".clone())
+    assert !valid_asset_file_name("a\\b".clone())
+    assert !valid_asset_file_name("a b".clone())
+    assert !valid_asset_file_name("a\tb".clone())
+    let ctrl = std.text.Builder.new()
+    ctrl.push_str("a")
+    ctrl.push_scalar(7u32)
+    assert !valid_asset_file_name(ctrl.finish())
+    let long = std.text.Builder.new()
+    for _ in 0..257u64 {
+        long.push_str("a")
+    }
+    assert !valid_asset_file_name(long.finish())
+    let ok256 = std.text.Builder.new()
+    for _ in 0..256u64 {
+        ok256.push_str("b")
+    }
+    assert valid_asset_file_name(ok256.finish())
+}
+
+// ---------------------------------------------------------------------------
+// download_and_verify_with_key over the mock transport
+// ---------------------------------------------------------------------------
+
+test "updater verify: download_and_verify_with_key succeeds in contract order" {
+    let payload: Vec<u8> = b"abc"
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let sig = vt_sign(mbytes.view_of())
+    let routes = vt_routes(manifest.clone(), sig, payload.clone())
+    let (res, calls) = vt_attempt(routes, vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_payload_ok(res, b"abc")
+    assert calls.len() == 3u64
+    assert calls[0u64].url == "${VT_BASE}SHA256SUMS.txt"
+    assert calls[0u64].accept == "application/octet-stream"
+    assert calls[0u64].max_bytes == CHECKSUMS_MAX_BYTES
+    assert calls[0u64].timeout_secs == METADATA_TIMEOUT_SECS
+    assert calls[1u64].url == "${VT_BASE}SHA256SUMS.txt.sig"
+    assert calls[1u64].max_bytes == SIGNATURE_BYTES
+    assert calls[1u64].timeout_secs == METADATA_TIMEOUT_SECS
+    assert calls[2u64].url == "${VT_BASE}${VT_ASSET}"
+    assert calls[2u64].accept == "application/octet-stream"
+    assert calls[2u64].max_bytes == ASSET_MAX_BYTES
+    assert calls[2u64].timeout_secs == ASSET_TIMEOUT_SECS
+}
+
+test "updater verify: bad signature stops before payload fetch" {
+    let payload: Vec<u8> = b"abc"
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let mbytes = std.bytes.of_str(manifest.clone())
+
+    // Tampered signature byte.
+    let bad_sig = vt_sign(mbytes.view_of())
+    bad_sig[0u64] = bad_sig[0u64] ^ 0x40u8
+    let routes = vt_routes(manifest.clone(), bad_sig, payload.clone())
+    let (res, calls) = vt_attempt(routes, vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res) == Option.Some(ErrorKind.InvalidSignature)
+    assert calls.len() == 2u64
+
+    // Wrong key.
+    let routes2 = vt_routes(manifest.clone(), vt_sign(mbytes.view_of()), payload.clone())
+    let (res2, calls2) = vt_attempt(routes2, vt_candidate(), VT_PUBKEY_B_HEX.clone())
+    assert vt_err_kind(res2) == Option.Some(ErrorKind.InvalidSignature)
+    assert calls2.len() == 2u64
+
+    // Production key does not accept a signature made with the fixture key.
+    let routes3 = vt_routes(manifest.clone(), vt_sign(mbytes.view_of()), payload.clone())
+    let (res3, calls3) = vt_attempt(routes3, vt_candidate(), RELEASE_SIGNING_PUBKEY_HEX.clone())
+    assert vt_err_kind(res3) == Option.Some(ErrorKind.InvalidSignature)
+    assert calls3.len() == 2u64
+
+    // Signature over a different (also correctly formatted) manifest.
+    let other_manifest = vt_manifest_for(VT_ASSET.clone(), b"xyz")
+    let other_bytes = std.bytes.of_str(other_manifest.clone())
+    let routes4 = vt_routes(manifest.clone(), vt_sign(other_bytes.view_of()), payload.clone())
+    let (res4, calls4) = vt_attempt(routes4, vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res4) == Option.Some(ErrorKind.InvalidSignature)
+    assert calls4.len() == 2u64
+}
+
+test "updater verify: checksum and size mismatches after a valid signature" {
+    let payload: Vec<u8> = b"abc"
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let sig = vt_sign(mbytes.view_of())
+
+    // Payload "abd" has the same length but a different digest.
+    let wrong: Vec<u8> = b"abd"
+    let routes = vt_routes(manifest.clone(), sig.clone(), wrong)
+    let (res, calls) = vt_attempt(routes, vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res) == Option.Some(ErrorKind.ChecksumMismatch)
+    assert calls.len() == 3u64
+
+    // Size mismatch: metadata says 4 bytes, payload is 3.
+    let size_mismatch = vt_candidate()
+    size_mismatch.size = Option.Some(4u64)
+    let routes2 = vt_routes(manifest.clone(), sig.clone(), payload.clone())
+    let (res2, calls2) = vt_attempt(routes2, size_mismatch, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res2) == Option.Some(ErrorKind.InvalidRelease)
+    assert calls2.len() == 3u64
+
+    // No declared size: digest alone decides and passes.
+    let no_size = vt_candidate()
+    no_size.size = Option.None
+    let routes3 = vt_routes(manifest.clone(), sig, payload.clone())
+    let (res3, calls3) = vt_attempt(routes3, no_size, VT_PUBKEY_HEX.clone())
+    assert vt_payload_ok(res3, b"abc")
+    assert calls3.len() == 3u64
+}
+
+test "updater verify: candidate validation happens before any fetch" {
+    let payload: Vec<u8> = b"abc"
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let sig = vt_sign(mbytes.view_of())
+
+    // Declared size over the cap -> TooLarge with zero calls.
+    let big = vt_candidate()
+    big.size = Option.Some(ASSET_MAX_BYTES + 1u64)
+    let (res_big, calls_big) = vt_attempt(vt_routes(manifest.clone(), sig.clone(), payload.clone()), big, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_big) == Option.Some(ErrorKind.TooLarge)
+    assert calls_big.len() == 0u64
+
+    // Invalid asset name -> InvalidRelease, zero calls.
+    let bad_name = vt_candidate()
+    bad_name.asset_name = "../evil.bin".clone()
+    let (res_name, calls_name) = vt_attempt(vt_routes(manifest.clone(), sig.clone(), payload.clone()), bad_name, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_name) == Option.Some(ErrorKind.InvalidRelease)
+    assert calls_name.len() == 0u64
+
+    // Non-allowed asset URL -> InvalidUrl, zero calls.
+    let bad_url = vt_candidate()
+    bad_url.asset_url = "http://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/x".clone()
+    let (res_url, calls_url) = vt_attempt(vt_routes(manifest.clone(), sig.clone(), payload.clone()), bad_url, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_url) == Option.Some(ErrorKind.InvalidUrl)
+    assert calls_url.len() == 0u64
+
+    // Bad checksums URL -> InvalidUrl, zero calls.
+    let bad_sums = vt_candidate()
+    bad_sums.checksums_url = "https://github.com/systemEDOM/other/releases/download/v0.2.2/SHA256SUMS.txt".clone()
+    let (res_sums, calls_sums) = vt_attempt(vt_routes(manifest.clone(), sig.clone(), payload.clone()), bad_sums, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_sums) == Option.Some(ErrorKind.InvalidUrl)
+    assert calls_sums.len() == 0u64
+
+    // Bad signature URL -> InvalidUrl, zero calls.
+    let bad_sig_url = vt_candidate()
+    bad_sig_url.checksums_signature_url = "https://evil.example/SHA256SUMS.txt.sig".clone()
+    let (res_sig_url, calls_sig_url) = vt_attempt(vt_routes(manifest.clone(), sig.clone(), payload.clone()), bad_sig_url, VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_sig_url) == Option.Some(ErrorKind.InvalidUrl)
+    assert calls_sig_url.len() == 0u64
+
+    // Invalid key hex -> InvalidSignature, zero calls.
+    let (res_key, calls_key) = vt_attempt(vt_routes(manifest.clone(), sig, payload.clone()), vt_candidate(), "nothex".clone())
+    assert vt_err_kind(res_key) == Option.Some(ErrorKind.InvalidSignature)
+    assert calls_key.len() == 0u64
+}
+
+test "updater verify: manifest checks stop before payload fetch" {
+    let payload: Vec<u8> = b"abc"
+
+    // Manifest without an entry for the payload asset, correctly signed -> AssetNotFound after 2 calls.
+    let other_manifest = vt_manifest_for("other.bin".clone(), payload.view_of())
+    let other_bytes = std.bytes.of_str(other_manifest.clone())
+    let other_sig = vt_sign(other_bytes.view_of())
+    let (res_a, calls_a) = vt_attempt(vt_routes(other_manifest.clone(), other_sig, payload.clone()), vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_a) == Option.Some(ErrorKind.AssetNotFound)
+    assert calls_a.len() == 2u64
+
+    // Malformed manifest that is correctly signed -> InvalidChecksumFormat after 2 calls.
+    let junk = std.bytes.of_str("junk\n")
+    let junk_sig = vt_sign(junk.view_of())
+    let (res_b, calls_b) = vt_attempt(vt_routes("junk\n".clone(), junk_sig, payload.clone()), vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_b) == Option.Some(ErrorKind.InvalidChecksumFormat)
+    assert calls_b.len() == 2u64
+
+    // Oversize signature body (65 bytes; the mock enforces the 64-byte cap) -> TooLarge after 2 calls.
+    let manifest = vt_manifest_for(VT_ASSET.clone(), payload.view_of())
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let mut_sig = vt_sign(mbytes.view_of())
+    mut_sig.push(0u8)
+    let (res_c, calls_c) = vt_attempt(vt_routes(manifest.clone(), mut_sig, payload.clone()), vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_c) == Option.Some(ErrorKind.TooLarge)
+    assert calls_c.len() == 2u64
+
+    // Manifest response over the 256 KiB cap (the mock caps at max_bytes) -> TooLarge after 1 call.
+    let huge = std.text.Builder.new()
+    huge.push_str("junk")
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for _ in 0..4200u64 {
+        huge.push_str(chunk.clone())
+    }
+    let huge_manifest = huge.finish()
+    let (res_d, calls_d) = vt_attempt(vt_routes(huge_manifest, vt_sign(b"x"), payload.clone()), vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_d) == Option.Some(ErrorKind.TooLarge)
+    assert calls_d.len() == 1u64
+
+    // Unexpected (missing) manifest route -> Transport from the mock, 1 call.
+    let empty_routes: Vec<(str, Vec<u8>)> = []
+    let (res_e, calls_e) = vt_attempt(empty_routes, vt_candidate(), VT_PUBKEY_HEX.clone())
+    assert vt_err_kind(res_e) == Option.Some(ErrorKind.Transport)
+    assert calls_e.len() == 1u64
+
+    // Production-key entry point rejects fixture-signed input (sanity: embedded key is wired).
+    let manifest_bytes = std.bytes.of_str(manifest.clone())
+    let sig = vt_sign(manifest_bytes.view_of())
+    let state = std.sync.Shared.new_mutex(MockHttpState { routes: vt_routes(manifest, sig, payload.clone()), failures: [], calls: [] })
+    let handle = state.share()
+    let prod_res: Result<Vec<u8>, UpdateError> = provide { HttpTransport.Mock(move handle) } {
+        let r: Result<Vec<u8>, UpdateError> = try {
+            Result.Ok(download_and_verify(vt_candidate())?)
+        } catch {
+            e => Result.Err(e)
+        }
+        r
+    }
+    assert vt_err_kind(prod_res) == Option.Some(ErrorKind.InvalidSignature)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "updater verify: check_for_update over the mock transport" {
+    let body_text = mt_release_json("v0.2.2", false, false, mt_assets_full(), "\"notes\"")
+    let body_bytes = std.bytes.of_str(body_text)
+    let routes: Vec<(str, Vec<u8>)> = [(API_URL.clone(), body_bytes.clone())]
+    let state = std.sync.Shared.new_mutex(MockHttpState { routes, failures: [], calls: [] })
+    defer std.sync.Shared.release_mutex(move state)
+    let handle = state.share()
+    provide { HttpTransport.Mock(move handle) } {
+        let outcome = check_for_update("0.2.1", API_URL.clone())?
+        match outcome.candidate {
+            .Some(c) => {
+                assert c.version == "0.2.2"
+                assert c.notes == "notes"
+                assert c.asset_name == "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+            }
+            .None => assert false
+        }
+        // Invalid api_url / invalid current version fail before any transport call.
+        let bad_url = try {
+            let _ = check_for_update("0.2.1", "https://evil.example/latest".clone())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert bad_url == "invalid_url"
+        let bad_current = try {
+            let _ = check_for_update("garbage".clone(), API_URL.clone())?
+            "ok".clone()
+        } catch {
+            e => e.kind.as_str()
+        }
+        assert bad_current == "invalid_release"
+        // Same version yields Ok with no candidate.
+        let same = check_for_update("0.2.2", API_URL.clone())?
+        assert same.candidate.is_none()
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        assert st.calls.len() == 2u64
+        assert st.calls[0u64].url == API_URL
+        assert st.calls[0u64].accept == "application/vnd.github+json"
+        assert st.calls[0u64].max_bytes == API_MAX_BYTES
+        assert st.calls[0u64].timeout_secs == METADATA_TIMEOUT_SECS
+    })
+}
+
+test "updater verify: check_for_update_recorded throttle bookkeeping" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bt-updater-recorded")?
+        defer std.test.TempDir.close_quiet(move t)
+        let sp = state_path(t.path())
+
+        // Ok outcome records last_checked_unix.
+        let body_text = mt_release_json("v0.2.2", false, false, mt_assets_full(), "\"notes\"")
+        let body_bytes = std.bytes.of_str(body_text)
+        let routes: Vec<(str, Vec<u8>)> = [(API_URL.clone(), body_bytes.clone())]
+        let ok_state = std.sync.Shared.new_mutex(MockHttpState { routes, failures: [], calls: [] })
+        defer std.sync.Shared.release_mutex(move ok_state)
+        let h1 = ok_state.share()
+        provide { HttpTransport.Mock(move h1) } {
+            let outcome = check_for_update_recorded("0.2.1", API_URL.clone(), sp.clone(), 5000i64)?
+            assert outcome.candidate.is_some()
+        }
+        assert load_state(sp.clone()).last_checked_unix == Option.Some(5000i64)
+
+        // Transport error: timestamp is NOT recorded.
+        let tr_routes: Vec<(str, Vec<u8>)> = []
+        let tr_failures: Vec<(str, ErrorKind)> = [(API_URL.clone(), ErrorKind.Transport)]
+        let tr_state = std.sync.Shared.new_mutex(MockHttpState { routes: tr_routes, failures: tr_failures, calls: [] })
+        defer std.sync.Shared.release_mutex(move tr_state)
+        let h2 = tr_state.share()
+        provide { HttpTransport.Mock(move h2) } {
+            let kind = try {
+                let _ = check_for_update_recorded("0.2.1", API_URL.clone(), sp.clone(), 6000i64)?
+                "ok".clone()
+            } catch {
+                e => e.kind.as_str()
+            }
+            assert kind == "transport"
+        }
+        assert load_state(sp.clone()).last_checked_unix == Option.Some(5000i64)
+
+        // RateLimited error: timestamp is NOT recorded.
+        let rl_routes: Vec<(str, Vec<u8>)> = []
+        let rl_failures: Vec<(str, ErrorKind)> = [(API_URL.clone(), ErrorKind.RateLimited)]
+        let rl_state = std.sync.Shared.new_mutex(MockHttpState { routes: rl_routes, failures: rl_failures, calls: [] })
+        defer std.sync.Shared.release_mutex(move rl_state)
+        let h3 = rl_state.share()
+        provide { HttpTransport.Mock(move h3) } {
+            let kind = try {
+                let _ = check_for_update_recorded("0.2.1", API_URL.clone(), sp.clone(), 6500i64)?
+                "ok".clone()
+            } catch {
+                e => e.kind.as_str()
+            }
+            assert kind == "rate_limited"
+        }
+        assert load_state(sp.clone()).last_checked_unix == Option.Some(5000i64)
+
+        // InvalidRelease (completed API error): timestamp IS recorded and the error propagates.
+        let bad_routes: Vec<(str, Vec<u8>)> = [(API_URL.clone(), std.bytes.of_str("not json"))]
+        let bad_state = std.sync.Shared.new_mutex(MockHttpState { routes: bad_routes, failures: [], calls: [] })
+        defer std.sync.Shared.release_mutex(move bad_state)
+        let h4 = bad_state.share()
+        provide { HttpTransport.Mock(move h4) } {
+            let kind = try {
+                let _ = check_for_update_recorded("0.2.1", API_URL.clone(), sp.clone(), 7000i64)?
+                "ok".clone()
+            } catch {
+                e => e.kind.as_str()
+            }
+            assert kind == "invalid_release"
+        }
+        assert load_state(sp.clone()).last_checked_unix == Option.Some(7000i64)
+
+        // Up-to-date (Ok, no candidate): timestamp IS recorded and existing state is preserved.
+        let ok2_state = std.sync.Shared.new_mutex(MockHttpState { routes: [(API_URL.clone(), body_bytes.clone())], failures: [], calls: [] })
+        defer std.sync.Shared.release_mutex(move ok2_state)
+        let h5 = ok2_state.share()
+        provide { HttpTransport.Mock(move h5) } {
+            let outcome = check_for_update_recorded("0.2.2", API_URL.clone(), sp.clone(), 8000i64)?
+            assert outcome.candidate.is_none()
+        }
+        assert load_state(sp.clone()).last_checked_unix == Option.Some(8000i64)
+        // The 24 h throttle reflects the recorded timestamp.
+        let st = load_state(sp.clone())
+        assert !check_due(st.clone(), 8000i64 + 86_399i64)
+        assert check_due(st, 8000i64 + 86_400i64)
+    }
+}

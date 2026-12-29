@@ -1,0 +1,391 @@
+/// Replica auth screens (split from `auth.blood`): Onboarding ("Create your local vault") +
+/// Locked ("Vault is locked"), mirroring CppTerm `src/ui/auth.cpp` (`paintAuth`, `cmdAuth`) as
+/// fixed-size layout nodes, plus the `rep_auth_view` entry. Visible product strings say BloodTerm;
+/// every other glyph, colour, size and coordinate follows the C++ source.
+///
+/// Coordinates (logical px, 1280x800): left brand panel `max(396, w*0.45)` = 576 with a 1 px
+/// `term_line` divider at its right edge; right column `contentW = min(392, rightW-80)` = 392
+/// centred in the remaining 704 px (`cx` 732..1124). The same column scales down to 960x600.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry: full-window auth layout (CppTerm `paintAuth`)
+// ---------------------------------------------------------------------------
+
+pub fn rep_auth_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    if !(s.mode is .Onboarding) && !(s.mode is .Locked) {
+        return
+    }
+    let vw = v.width()
+    let vh = v.height()
+    let left_w = std.num.max<f32>(396.0, vw * 0.45)
+    let right_w = vw - left_w
+    let content_w = std.num.min<f32>(392.0, right_w - 80.0)
+    // Locking mounts the auth screen under the surviving `rep-frame`: fade only (no rise: the
+    // left brand panel is opaque `term_bg` and must not expose a strip above it).
+    let auth_st = v.style(ui.Style { bg: .Some(t.bg), ..m_fade_style() })
+    v.row("rep-auth", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: auth_st,
+    }) { mut v =>
+        rep_auth_left(s, t, left_w, vh, mut v)
+        v.col("auth-right", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+            style: v.style(ui.Style { bg: .Some(t.bg) }),
+        }) { mut v =>
+            if s.mode is .Onboarding {
+                rep_auth_onboarding(s, t, content_w, vh, mut v)
+            } else {
+                rep_auth_locked(s, t, content_w, vh, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding (CppTerm `paintAuth` 174-300)
+// ---------------------------------------------------------------------------
+
+fn rep_auth_onboarding(s: RepState, t: theme.Palette, content_w: f32, vh: f32, mut v: ui.View<RepMsg>) {
+    let live = !s.demo
+    let body = "BloodTerm keeps your hosts, keys and snippets in one encrypted vault on this PC. Choose a master password to seal it."
+    let note_title = "There is no password recovery"
+    let note_body = "If you forget this password the vault cannot be opened. Keep an encrypted export somewhere safe."
+    let switch_label = "Remember this device"
+    let switch_help = if live {
+        "Unlock with your Windows account on this PC. You can turn it off later in Settings."
+    } else {
+        "Optional - stores a key in Windows Credential Manager on this PC when enabled."
+    }
+    let pw_err = s.onb_pw_err.clone()
+    let cf_err = s.onb_confirm_err.clone()
+    let pw2 = s.onb_pw2.clone()
+    let has_pw_err = !pw_err.is_empty()
+    let has_cf_err = !cf_err.is_empty()
+    // Block heights mirror `measureLabeledField`, `noteHeight`, switch-row and the fixed rects.
+    let title_h = 33.0
+    let body_h = rep_wrap_h(mut v, body, theme.body(), content_w)
+    let pw_field_h = 16.0 + 5.0 + 34.0 + if has_pw_err {
+        3.0 + rep_wrap_h(mut v, pw_err, theme.small(), content_w)
+    } else {
+        0.0
+    }
+    let meter_h = REP_AUTH_METER_H
+    let cf_field_h = 16.0 + 5.0 + 34.0 + if has_cf_err {
+        3.0 + rep_wrap_h(mut v, cf_err, theme.small(), content_w)
+    } else {
+        0.0
+    }
+    let note_h = rep_note_h(mut v, note_title, note_body, content_w)
+    let switch_h = rep_switch_row_h(mut v, switch_help, content_w)
+    // C++ keeps footerH = 24 and 8 gaps in the centring total even in live mode (the demo
+    // footer row is simply not drawn there).
+    let total = title_h + body_h + pw_field_h + meter_h + cf_field_h + note_h + switch_h + REP_AUTH_BTN_H + REP_AUTH_ROW_H
+        + 8.0 * REP_AUTH_GAP
+    let y0 = std.num.max<f32>(0.0, (vh - total) * 0.5)
+    rep_gap_h(mut v, "onb-top", y0)
+    v.col("onb-col", ui.Box {
+        w: .Fixed(content_w),
+        h: .Hug,
+        gap: REP_AUTH_GAP,
+        align: .Start,
+        justify: .Start,
+    }) { mut v =>
+        rep_label_w(mut v, "title", "Create your local vault", theme.title_lg(), t.text, .Left, content_w)
+        rep_auth_wrap(mut v, "body", body, theme.body(), t.text_soft, content_w)
+        rep_auth_pw_field(
+            mut v,
+            "onb-pw",
+            "Master password",
+            s.onb_pw.clone(),
+            "At least 10 characters",
+            pw_err,
+            has_pw_err,
+            s.onb_show,
+            "onboarding-pw",
+            "onboarding-show",
+            content_w,
+            t,
+        )
+        rep_auth_meter(s.onb_pw.clone(), content_w, t, mut v)
+        rep_auth_pw_field(
+            mut v,
+            "onb-cf",
+            "Confirm password",
+            pw2,
+            "Type it again",
+            cf_err,
+            has_cf_err,
+            s.onb_show,
+            "onboarding-pw2",
+            "onboarding-show-2",
+            content_w,
+            t,
+        )
+        let _ = rep_note(
+            mut v,
+            "onb-note",
+            .Warning,
+            .Warning,
+            note_title,
+            note_body,
+            content_w,
+            t,
+            t.bg,
+        )
+        if live {
+            let _ = rep_auth_switch_row(
+                mut v,
+                "onboarding-remember",
+                switch_label,
+                switch_help,
+                content_w,
+                s.onb_remember,
+                true,
+                t,
+                t.bg,
+                "onboarding-remember",
+            )
+        } else {
+            // Demo: drawn ON and disabled (label disabled, track hairline_soft, knob faint).
+            let _ = rep_auth_switch_row(
+                mut v,
+                "onboarding-remember",
+                switch_label,
+                switch_help,
+                content_w,
+                true,
+                false,
+                t,
+                t.bg,
+                "",
+            )
+        }
+        rep_auth_btn(
+            mut v,
+            "onboarding-submit",
+            "Create vault and continue",
+            .Primary,
+            REP_AUTH_BTN_H,
+            content_w,
+            t,
+            t.bg,
+            "onboarding-submit",
+        )
+        if !live {
+            rep_auth_link_row(
+                mut v,
+                "onb-footer",
+                "Already have a vault?",
+                "Unlock instead",
+                "auth:to-locked",
+                content_w,
+                t,
+            )
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("onboarding-submit"))
+}
+
+// ---------------------------------------------------------------------------
+// Locked (CppTerm `paintAuth` 302-412)
+// ---------------------------------------------------------------------------
+
+fn rep_auth_locked(s: RepState, t: theme.Palette, content_w: f32, vh: f32, mut v: ui.View<RepMsg>) {
+    let live = !s.demo
+    let err = s.locked_err.clone()
+    let has_err = !err.is_empty()
+    let desc = "Enter your master password to open your workspace. Your hosts, keys and sessions stay on this device."
+    let desc_h = rep_wrap_h(mut v, desc, theme.body(), content_w)
+    let tile_h = 46.0
+    let title_block_h = 33.0 + 6.0 + desc_h
+    let err_h = if has_err {
+        rep_note_h(mut v, "", err, content_w)
+    } else {
+        0.0
+    }
+    let field_h = 16.0 + 5.0 + 34.0
+    let btn_h = REP_AUTH_BTN_H
+    let show_device = live && s.keychain_available
+    let device_h = if show_device {
+        REP_AUTH_DEVICE_H
+    } else {
+        0.0
+    }
+    let demo_row_h = if live {
+        0.0
+    } else {
+        REP_AUTH_ROW_H
+    }
+    let divider_h = if live {
+        0.0
+    } else {
+        1.0
+    }
+    let link_row_h = if live {
+        0.0
+    } else {
+        REP_AUTH_ROW_H
+    }
+    let footer_h = 17.0
+    let count = 5u64
+    if has_err {
+        count += 1u64
+    }
+    if show_device {
+        count += 1u64
+    }
+    if !live {
+        count += 3u64
+    }
+    let total = tile_h + title_block_h + err_h + field_h + btn_h + device_h + demo_row_h + divider_h + link_row_h
+        + footer_h + (count - 1u64).to_f32() * REP_AUTH_LOCKED_GAP
+    let y0 = std.num.max<f32>(16.0, (vh - total) * 0.5)
+    rep_gap_h(mut v, "locked-top", y0)
+    v.col("locked-col", ui.Box {
+        w: .Fixed(content_w),
+        h: .Hug,
+        gap: REP_AUTH_LOCKED_GAP,
+        align: .Start,
+        justify: .Start,
+    }) { mut v =>
+        // Lock tile 46x46: R_LG, raised fill, 1 px hairline border, Lock 22 accent centred.
+        v.row("lock-tile", ui.Box {
+            w: .Fixed(46.0),
+            h: .Fixed(46.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+            style: v.style(ui.Style {
+                bg: .Some(t.raised),
+                radius: theme.R_LG,
+                border_w: 1.0,
+                border: .Some(rep_flat(t.hairline, t.raised)),
+            }),
+        }) { mut v =>
+            rep_icon(mut v, "lock-ic", .Lock, 22.0, t.accent)
+        }
+        // Title "Vault is locked" 26/33 + 6 + wrapped description BODY text_soft.
+        v.col("locked-head", ui.Box {
+            w: .Fixed(content_w),
+            h: .Hug,
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+        }) { mut v =>
+            rep_label_w(mut v, "title", "Vault is locked", theme.title_lg(), t.text, .Left, content_w)
+            rep_gap_h(mut v, "tg", 6.0)
+            rep_auth_wrap(mut v, "desc", desc, theme.body(), t.text_soft, content_w)
+        }
+        // Danger note between the description and the field.
+        if has_err {
+            let _ = rep_note(mut v, "locked-err", .Danger, .Warning, "", err, content_w, t, t.bg)
+        }
+        // Master password field (no inline error line: the note carries the message).
+        rep_auth_pw_field(
+            mut v,
+            "locked-pw",
+            "Master password",
+            s.locked_pw.clone(),
+            "Enter your master password",
+            "",
+            has_err,
+            s.locked_show,
+            "locked-pw",
+            "locked-show",
+            content_w,
+            t,
+        )
+        rep_auth_btn(
+            mut v,
+            "locked-unlock",
+            "Unlock",
+            .Primary,
+            REP_AUTH_BTN_H,
+            content_w,
+            t,
+            t.bg,
+            "locked-unlock",
+        )
+        if show_device {
+            rep_auth_btn(
+                mut v,
+                "locked-unlock-device",
+                "Unlock with Windows",
+                .Secondary,
+                REP_AUTH_DEVICE_H,
+                content_w,
+                t,
+                t.bg,
+                "locked-unlock-device",
+            )
+        }
+        if !live {
+            rep_auth_demo_hint(content_w, t, mut v)
+            v.rect("locked-div", ui.Box {
+                w: .Fixed(content_w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+            rep_auth_link_row(
+                mut v,
+                "locked-link",
+                "First time here?",
+                "Create a local vault",
+                "auth:to-onboarding",
+                content_w,
+                t,
+            )
+        }
+        rep_auth_shield_footer(content_w, t, mut v)
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("locked-unlock"))
+}
+
+/// Demo hint row (h 24, centred): "Demo build — password:" SMALL muted + 7 + kbd "demo".
+fn rep_auth_demo_hint(content_w: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let a = "Demo build — password:"
+    let aw = v.measure_text(a, theme.small())
+    let kw = rep_kbd_w(mut v, REP_DEMO_PASSWORD)
+    let total_w = aw + 7.0 + kw
+    let lead = (content_w - total_w) * 0.5
+    v.row("locked-demo", ui.Box {
+        w: .Fixed(content_w),
+        h: .Fixed(REP_AUTH_ROW_H),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        rep_label_w(mut v, "a", a, theme.small(), t.muted, .Left, aw + 2.0)
+        rep_gap_w(mut v, "g", 5.0)
+        rep_kbd(mut v, "kbd", REP_DEMO_PASSWORD, t)
+    }
+}
+
+/// Centred footer: ShieldCheck 14 muted + 7 + "Encrypted at rest · Nothing leaves this device"
+/// SMALL muted.
+fn rep_auth_shield_footer(content_w: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let foot = "Encrypted at rest · Nothing leaves this device"
+    let fw = v.measure_text(foot, theme.small())
+    let total_w = 14.0 + 7.0 + fw
+    let lead = (content_w - total_w) * 0.5
+    v.row("locked-foot", ui.Box {
+        w: .Fixed(content_w),
+        h: .Fixed(17.0),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        rep_icon(mut v, "sh", .ShieldCheck, 14.0, t.muted)
+        rep_gap_w(mut v, "g", 7.0)
+        rep_label_w(mut v, "ft", foot, theme.small(), t.muted, .Left, fw + 2.0)
+    }
+}

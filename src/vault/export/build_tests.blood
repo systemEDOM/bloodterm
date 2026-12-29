@@ -1,0 +1,425 @@
+/// Export v1 shared test helpers + AAD/constants test: vault/export fixture builders
+/// (`ExFixture`, `ex_test_dir`, `ex_test_cleanup`, `ex_test_read_result`,
+/// `ex_test_insert_key_row`, `ex_test_seed`) used by all export test files, and the exact AAD /
+/// constant test. Plain parse/ordering tests live in `parse_tests.blood`; encrypted and
+/// empty-vault roundtrip tests live in `roundtrip_tests.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Helpers (shared export test fixture)
+// ---------------------------------------------------------------------------
+const EX_TEST_VAULT_PW: str = "master-pass-12345"
+const EX_TEST_EXPORT_PW: str = "export-password-1"
+
+struct ExFixture {
+    g_alpha: str = ""
+    g_beta: str = ""
+    g_gamma: str = ""
+    k1_id: str = ""
+    k1_fp: str = ""
+    k2_fp: str = ""
+    k3_fp: str = ""
+    k4_id: str = ""
+    k4_fp: str = ""
+    k4_armor: str = ""
+    k5_fp: str = ""
+    h_b_id: str = ""
+    h_a2222_id: str = ""
+    h_a22_id: str = ""
+    h_agent_id: str = ""
+    h_pk_id: str = ""
+}
+
+fn ex_test_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-export-${tag}-${bloodterm.model.now_millis()}"
+}
+
+fn ex_test_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// "ok" | "decrypt" | "export" | "crypto-other" | "other".
+fn ex_test_read_result(text: str, password: str) -> str {
+    let r = try {
+        let _ = rep_export_read(text, password)?
+        ""
+    } catch {
+        VaultError.Crypto(e) => match e {
+            bloodterm.crypto.CryptoError.DecryptionFailed => "decrypt".clone()
+            _ => "crypto-other".clone()
+        }
+        VaultError.Export(_) => "export".clone()
+        _ => "other".clone()
+    }
+    if r.is_empty() {
+        "ok".clone()
+    } else {
+        r
+    }
+}
+
+/// Inserts an `ssh_keys` row with explicit passphrase columns (sealed or corrupt) directly.
+fn ex_test_insert_key_row(
+    dir: str,
+    s: VaultSession,
+    kid: str,
+    gen: GeneratedKey,
+    has_passphrase: bool,
+    passphrase: str,
+    corrupt_passphrase: bool,
+) -> () needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { VaultError } {
+    let sealed_priv = match (try bloodterm.crypto.seal_record(
+        s.dek,
+        s.vault_id,
+        "ssh_keys",
+        kid,
+        "private_key",
+        gen.private_key_openssh,
+    )) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+    }
+    let sealed_pass: Vec<u8> = []
+    if has_passphrase {
+        if corrupt_passphrase {
+            // 41 bytes of 0x00: long enough for the CHECK, but not a valid sealed blob (version 0).
+            let z = std.bytes.Bytes.with_capacity(41u64)
+            let zi: u64 = 0u64
+            while zi < 41u64 {
+                z.push_byte(0u8)
+                zi += 1u64
+            }
+            sealed_pass = z.into_vec()
+        } else {
+            match (try bloodterm.crypto.seal_record(
+                s.dek,
+                s.vault_id,
+                "ssh_keys",
+                kid,
+                "passphrase",
+                passphrase,
+            )) {
+                .Ok(v) => sealed_pass = v
+                .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+            }
+        }
+    }
+    let now = bloodterm.model.now_millis()
+    let db = open_rw(db_path(dir))?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(
+        mut db,
+        "INSERT INTO ssh_keys (id, name, key_type, fingerprint_sha256, public_key, has_passphrase, private_key_sealed, passphrase_sealed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(kid),
+            bsqlite.OwnedVal.text(gen.name),
+            bsqlite.OwnedVal.text(gen.key_type),
+            bsqlite.OwnedVal.text(gen.fingerprint_sha256),
+            bsqlite.OwnedVal.text(gen.public_key),
+            if has_passphrase {
+                bsqlite.OwnedVal.Int(1i64)
+            } else {
+                bsqlite.OwnedVal.Int(0i64)
+            },
+            bsqlite.OwnedVal.blob(sealed_priv),
+            if has_passphrase {
+                bsqlite.OwnedVal.blob(sealed_pass)
+            } else {
+                bsqlite.OwnedVal.Null
+            },
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(now),
+        ],
+    )?
+}
+
+/// Representative vault fixture (see the test assertions for the expected export order).
+fn ex_test_seed(
+    s: VaultSession,
+    dir: str,
+) -> ExFixture needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { VaultError } {
+    let fx = ExFixture {}
+
+    // Groups: "alpha" (0), "Beta" (1), "gamma" (1) -> sort_order, then lower_ascii(name).
+    let g_alpha = save_group(s, "", "alpha", 0i64)?
+    let g_beta = save_group(s, "", "Beta", 1i64)?
+    let g_gamma = save_group(s, "", "gamma", 1i64)?
+    fx.g_alpha = g_alpha.id.clone()
+    fx.g_beta = g_beta.id.clone()
+    fx.g_gamma = g_gamma.id.clone()
+
+    // Keys: three generated (no passphrase), one with a sealed passphrase, one with a corrupt
+    // passphrase blob (export must omit its passphrase instead of failing).
+    let k1 = generate_and_save_key(s, "key-one")?
+    let k2 = generate_and_save_key(s, "key-two")?
+    let k3 = generate_and_save_key(s, "key-three")?
+    fx.k1_id = k1.id.clone()
+    fx.k1_fp = k1.fingerprint_sha256.clone()
+    fx.k2_fp = k2.fingerprint_sha256.clone()
+    fx.k3_fp = k3.fingerprint_sha256.clone()
+
+    let k4_id = "00000000-0000-7000-8000-00000000e004"
+    let gen4 = generate_ed25519_key("pass-key", "pass-key@cppterm")?
+    fx.k4_id = k4_id.clone()
+    fx.k4_fp = gen4.fingerprint_sha256.clone()
+    fx.k4_armor = gen4.private_key_openssh.clone()
+    ex_test_insert_key_row(
+        dir.clone(),
+        s,
+        k4_id,
+        gen4,
+        true,
+        "key-secret-pass",
+        false,
+    )?
+
+    let k5_id = "00000000-0000-7000-8000-00000000e005"
+    let gen5 = generate_ed25519_key("broken-pass", "broken-pass@cppterm")?
+    fx.k5_fp = gen5.fingerprint_sha256.clone()
+    ex_test_insert_key_row(dir.clone(), s, k5_id, gen5, true, "", true)?
+
+    // Hosts (natural-key order): a.example.com|2222|bob < a.example.com|22|amy <
+    // agent.example.com|22|agentuser < b.example.com|22|dev < z.example.com|2200|zed.
+    let h_a2222 = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "a-2222",
+            hostname: "a.example.com",
+            port: 2222u16,
+            username: "bob",
+            auth_method: .Password,
+            key_id: "",
+            group_id: g_alpha.id.clone(),
+            tags: [],
+            favorite: false,
+            notes: "",
+        },
+        "p@ss \"word\" 123",
+        false,
+    )?
+    fx.h_a2222_id = h_a2222.id.clone()
+
+    let h_a22 = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "a-22",
+            hostname: "A.Example.COM.",
+            port: 22u16,
+            username: "Amy",
+            auth_method: .Password,
+            key_id: "",
+            group_id: "",
+            tags: ["#Fav", "Ops"],
+            favorite: true,
+            notes: "multi\nline\twith\ttabs",
+        },
+        "",
+        false,
+    )?
+    fx.h_a22_id = h_a22.id.clone()
+
+    let h_agent = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "agent-host",
+            hostname: "agent.example.com",
+            port: 22u16,
+            username: "agentuser",
+            auth_method: .Agent,
+            key_id: "",
+            group_id: g_gamma.id.clone(),
+            tags: [],
+            favorite: false,
+            notes: "",
+        },
+        "",
+        false,
+    )?
+    fx.h_agent_id = h_agent.id.clone()
+
+    let h_b = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "b-host",
+            hostname: "b.example.com",
+            port: 22u16,
+            username: "dev",
+            auth_method: .Key,
+            key_id: k1.id.clone(),
+            group_id: g_beta.id.clone(),
+            tags: ["Web", "#prod", "web"],
+            favorite: true,
+            notes: "Line1\nLine2 \"quoted\" \\ backslash",
+        },
+        "",
+        false,
+    )?
+    fx.h_b_id = h_b.id.clone()
+
+    let h_pk = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "pass-key-host",
+            hostname: "z.example.com",
+            port: 2200u16,
+            username: "zed",
+            auth_method: .Key,
+            key_id: k4_id.clone(),
+            group_id: "",
+            tags: [],
+            favorite: false,
+            notes: "",
+        },
+        "",
+        false,
+    )?
+    fx.h_pk_id = h_pk.id.clone()
+
+    // Known hosts (export sort: normalizeHostname|port|key_type, brackets stripped):
+    // ::1|22|ssh-ed25519 < api.example.com|2222|ssh-ed25519 < api.example.com|22|ecdsa..
+    // < web.example.com|22|ssh-ed25519 < web.example.com|22|ssh-rsa.
+    let _ = remember_host_key(
+        s,
+        bloodterm.model.HostKeyInfo {
+            hostname: "[::1]",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: "ssh-ed25519 AAAA1",
+            fingerprint_sha256: "SHA256:kh1",
+        },
+    )?
+    let _ = remember_host_key(
+        s,
+        bloodterm.model.HostKeyInfo {
+            hostname: "web.example.com",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: "ssh-ed25519 AAAA2",
+            fingerprint_sha256: "SHA256:kh2",
+        },
+    )?
+    let _ = remember_host_key(
+        s,
+        bloodterm.model.HostKeyInfo {
+            hostname: "web.example.com",
+            port: 22u16,
+            key_type: "ssh-rsa",
+            public_key: "ssh-rsa AAAA3",
+            fingerprint_sha256: "SHA256:kh3",
+        },
+    )?
+    let _ = remember_host_key(
+        s,
+        bloodterm.model.HostKeyInfo {
+            hostname: "api.example.com",
+            port: 2222u16,
+            key_type: "ssh-ed25519",
+            public_key: "ssh-ed25519 AAAA4",
+            fingerprint_sha256: "SHA256:kh4",
+        },
+    )?
+    let _ = remember_host_key(
+        s,
+        bloodterm.model.HostKeyInfo {
+            hostname: "api.example.com",
+            port: 22u16,
+            key_type: "ecdsa-sha2-nistp256",
+            public_key: "ecdsa-sha2-nistp256 AAAA5",
+            fingerprint_sha256: "SHA256:kh5",
+        },
+    )?
+
+    // Snippets (export sort: lower_ascii(name)): Alpha, beta, zeta.
+    let _ = save_snippet(s, "", "zeta", "echo zeta", "last")?
+    let _ = save_snippet(s, "", "Alpha", "echo \"alpha\"\n\tdone", "first")?
+    let _ = save_snippet(s, "", "beta", "uptime", "")?
+
+    // Forwards (export sort: hostNaturalKey|kind|lower(bind_host)|bind_port):
+    // a.example.com|2222|bob|remote.. < a.example.com|22|amy|dynamic.. <
+    // a.example.com|22|amy|local.. < b.example.com|22|dev|local...
+    let _ = save_forward(
+        s,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: h_a2222.id.clone(),
+            name: "remote-db",
+            kind: .Remote,
+            bind_host: "127.0.0.1",
+            bind_port: 9000u16,
+            target_host: "localhost",
+            target_port: 5000u16,
+            auto_start: false,
+        },
+    )?
+    let _ = save_forward(
+        s,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: h_a22.id.clone(),
+            name: "socks",
+            kind: .Dynamic,
+            bind_host: "127.0.0.1",
+            bind_port: 1080u16,
+            target_host: "",
+            target_port: 0u16,
+            auto_start: false,
+        },
+    )?
+    let _ = save_forward(
+        s,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: h_a22.id.clone(),
+            name: "local-http",
+            kind: .Local,
+            bind_host: "LOCALHOST",
+            bind_port: 5000u16,
+            target_host: "target.internal",
+            target_port: 80u16,
+            auto_start: true,
+        },
+    )?
+    let _ = save_forward(
+        s,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: h_b.id.clone(),
+            name: "web-dash",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 8080u16,
+            target_host: "10.0.0.5",
+            target_port: 8080u16,
+            auto_start: false,
+        },
+    )?
+
+    fx
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "export v1 aad is exact" {
+    let aad = rep_export_aad(65536u32, 3u32, 1u32, "c2FsdA==", "bm9uY2U=")
+    assert aad == "rustyterm-export|1|argon2id|65536|3|1|c2FsdA==|xchacha20poly1305|bm9uY2U="
+    assert EXPORT_FORMAT == "rustyterm-export"
+    assert EXPORT_KDF_ALGORITHM == "argon2id"
+    assert EXPORT_CIPHER_ALGORITHM == "xchacha20poly1305"
+    assert EXPORT_MEMORY_KIB == 65536u32
+    assert EXPORT_ITERATIONS == 3u32
+    assert EXPORT_PARALLELISM == 1u32
+    assert EXPORT_SALT_LEN == 16u64
+    assert EXPORT_NONCE_LEN == 24u64
+}

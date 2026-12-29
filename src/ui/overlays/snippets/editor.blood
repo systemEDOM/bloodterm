@@ -1,0 +1,341 @@
+/// Replica Snippets overlay - right editor column (split from snippets.blood): editor form
+/// (caption, Name, Command, Description, error notes, focused-terminal strip), session
+/// target helpers and the run-confirm bar (keeps its `sn-confirm` motion style).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Right column: editor (`snippets.cpp:271-414`)
+// ---------------------------------------------------------------------------
+
+fn rep_sn_editor(s: RepState, t: theme.Palette, right_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let sn = s.snippet
+    let editing = !sn.editing_id.is_empty()
+    let err_lower = rep_ascii_lower(sn.error.clone())
+    let has_err = !sn.error.is_empty()
+    let name_err = has_err && err_lower.contains("name")
+    let cmd_err = has_err && err_lower.contains("command")
+    let note_err = has_err && !name_err && !cmd_err
+    let cw = std.num.max<f32>(120.0, right_w - 40.0)
+    let cmd_help = "Runs in the focused terminal exactly as written. Newlines are joined with spaces when pasted."
+    let gap = 12.0
+    let label_gap = 5.0
+    let input_h = 34.0
+    let area_h = 112.0
+
+    // ---- measure (snippets.cpp:285-329) ----
+    let action_note_h = if !sn.action_error.is_empty() {
+        rep_note_h(mut v, "", sn.action_error.clone(), cw)
+    } else {
+        0.0
+    }
+    let err_note_h = if note_err {
+        rep_note_h(mut v, "", sn.error.clone(), cw)
+    } else {
+        0.0
+    }
+    let target = rep_sn_session_target(s)
+    let strip_text = "Paste and Run act in the focused terminal: ${rep_sn_target_or_none(target.clone())}"
+    let strip_text_w = cw - 20.0 - 15.0 - 8.0
+    let strip_text_h = rep_wrap_h(mut v, strip_text.clone(), theme.small(), strip_text_w)
+    let strip_inner_h = std.num.max<f32>(15.0, strip_text_h)
+    let strip_h = 10.0 + strip_inner_h + 10.0
+
+    // ---- draw ----
+    v.scroll("snippet-editor-scroll", ui.Box {
+        w: .Fixed(right_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("sn-ed", ui.Box {
+            w: .Fixed(right_w),
+            h: .Hug,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 20.0,
+                top: 16.0,
+                right: 20.0,
+                bottom: 16.0,
+            },
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "caption",
+                if editing {
+                    "Edit snippet"
+                } else {
+                    "New snippet"
+                },
+                theme.small_medium(),
+                t.muted,
+                .Left,
+                cw,
+            )
+            rep_gap_h(mut v, "g-cap", gap)
+
+            // Name
+            rep_label_w(
+                mut v,
+                "name-lbl",
+                "Name",
+                theme.label(),
+                if name_err {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                cw,
+            )
+            rep_gap_h(mut v, "g-nl", label_gap)
+            rep_field_enter(
+                mut v,
+                "snippets:name",
+                "Name",
+                sn.name.clone(),
+                "e.g. Tail nginx errors",
+                RepFieldSpec {
+                    w: cw,
+                    h: input_h,
+                    invalid: name_err,
+                },
+                t,
+                { move next: str => .Edit("snippets:name", next) },
+                .Cmd("submit:snippets:name"),
+            )
+            if name_err {
+                rep_gap_h(mut v, "g-ne", label_gap)
+                rep_sn_wrap(mut v, "name-err", sn.error.clone(), theme.small(), t.danger_text, .Left, cw)
+            }
+            rep_gap_h(mut v, "g-nf", gap)
+
+            // Command
+            rep_label_w(
+                mut v,
+                "cmd-lbl",
+                "Command",
+                theme.label(),
+                if cmd_err {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                cw,
+            )
+            rep_gap_h(mut v, "g-cl", label_gap)
+            let cmd_now = sn.command.clone()
+            rep_text_area(
+                mut v,
+                "snippets:command",
+                "Command",
+                sn.command.clone(),
+                "uptime",
+                RepAreaSpec {
+                    w: cw,
+                    h: area_h,
+                    mono: true,
+                    invalid: cmd_err,
+                    enabled: true,
+                    focused: false,
+                },
+                t,
+                { move edit: RepTextEdit => .Edit("snippets:command", rep_text_apply(cmd_now.clone(), move edit)) },
+            )
+            rep_gap_h(mut v, "g-ch", label_gap)
+            rep_sn_wrap(
+                mut v,
+                "cmd-help",
+                if cmd_err {
+                    sn.error.clone()
+                } else {
+                    cmd_help
+                },
+                theme.small(),
+                if cmd_err {
+                    t.danger_text
+                } else {
+                    t.muted
+                },
+                .Left,
+                cw,
+            )
+            rep_gap_h(mut v, "g-cf", gap)
+
+            // Description
+            rep_label_w(mut v, "desc-lbl", "Description", theme.label(), t.text_soft, .Left, cw)
+            rep_gap_h(mut v, "g-dl", label_gap)
+            rep_field_enter(
+                mut v,
+                "snippets:description",
+                "Description",
+                sn.description.clone(),
+                "What does it do, and when do you reach for it?",
+                RepFieldSpec {
+                    w: cw,
+                    h: input_h,
+                },
+                t,
+                { move next: str => .Edit("snippets:description", next) },
+                .Cmd("submit:snippets:description"),
+            )
+            rep_gap_h(mut v, "g-df", gap)
+
+            // Error notes: action error first, then a non-field error (`snippets.cpp:371-382`).
+            if action_note_h > 0.0 {
+                let _ = rep_note(
+                    mut v,
+                    "sn-note-action",
+                    .Danger,
+                    .Warning,
+                    "",
+                    sn.action_error.clone(),
+                    cw,
+                    t,
+                    t.panel,
+                )
+                rep_gap_h(mut v, "g-an", gap)
+            }
+            if err_note_h > 0.0 {
+                let _ = rep_note(
+                    mut v,
+                    "sn-note-err",
+                    .Danger,
+                    .Warning,
+                    "",
+                    sn.error.clone(),
+                    cw,
+                    t,
+                    t.panel,
+                )
+                rep_gap_h(mut v, "g-en", gap)
+            }
+
+            // Focused-terminal info strip (`snippets.cpp:384-393`).
+            v.row("sn-strip", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(strip_h),
+                gap: 8.0,
+                align: .Center,
+                pad: ui.Insets {
+                    left: 10.0,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+                style: v.style(ui.Style {
+                    bg: .Some(t.raised),
+                    radius: theme.R_MD,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline_soft, t.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Terminal, 15.0, t.muted)
+                rep_sn_wrap(mut v, "txt", strip_text.clone(), theme.small(), t.muted, .Left, strip_text_w)
+            }
+
+            // Run confirmation bar (`snippets.cpp:395-413`).
+            if sn.run_confirm {
+                rep_gap_h(mut v, "g-rc", gap)
+                rep_sn_run_confirm(t, cw, target, mut v)
+            }
+        }
+    }
+}
+
+/// `sessionTarget` (`snippets.cpp:56-60`): `user@label` of the focused terminal tab when it is
+/// connected, else "".
+fn rep_sn_session_target(s: RepState) -> str {
+    let idx = rep_connected_focused_tab_index(s)
+    if idx >= 0i64 {
+        let tab = s.tabs[idx.to_u64()]
+        "${tab.username}@${tab.label}"
+    } else {
+        ""
+    }
+}
+
+fn rep_sn_target_or_none(target: str) -> str {
+    if target.is_empty() {
+        "no connected session".clone()
+    } else {
+        target.clone()
+    }
+}
+
+/// Run confirmation bar: R_MD accent_soft + accent_line, Bolt 16, SMALL_MEDIUM text, right group
+/// Cancel Ghost + Run command Primary (+ Bolt). Height = 11 + max(16, textH, 28) + 11.
+fn rep_sn_run_confirm(t: theme.Palette, cw: f32, target: str, mut v: ui.View<RepMsg>) {
+    let run_label = "Run command"
+    let run_w = rep_btn_w(mut v, run_label, true, true)
+    let cancel_label = "Cancel"
+    let can_w = rep_btn_w(mut v, cancel_label, true, false)
+    let confirm_text = if target.is_empty() {
+        "Run this command in the focused terminal?".clone()
+    } else {
+        "Run this command in ${target}?"
+    }
+    let text_w = cw - 22.0 - 16.0 - 9.0 - can_w - 8.0 - 8.0 - run_w
+    let t_h = rep_wrap_h(mut v, confirm_text.clone(), theme.small_medium(), text_w)
+    let inner_h = std.num.max<f32>(28.0, t_h)
+    let bar_h = 11.0 + inner_h + 11.0
+    let accent_bg = rep_flat(t.accent_soft, t.panel)
+    v.row("sn-confirm", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(bar_h),
+        gap: 0.0,
+        align: .Center,
+        pad: ui.Insets.all(11.0),
+        // Run-confirm bar: fades in with a 4 px rise on `MOTION_PRESENCE` (outermost new node
+        // under the surviving form column).
+        style: v.style(ui.Style {
+            bg: .Some(accent_bg),
+            radius: theme.R_MD,
+            border_w: 1.0,
+            border: .Some(rep_flat(t.accent_line, accent_bg)),
+            ..m_rise_style(4.0)
+        }),
+    }) { mut v =>
+        rep_icon(mut v, "bolt", .Bolt, 16.0, t.accent_text)
+        rep_gap_w(mut v, "g1", 9.0)
+        v.col("ct", ui.Box {
+            w: .Fixed(text_w),
+            h: .Fixed(inner_h),
+            gap: 0.0,
+            justify: .Center,
+        }) { mut v =>
+            rep_sn_wrap(mut v, "t", confirm_text.clone(), theme.small_medium(), t.text, .Left, text_w)
+        }
+        rep_gap_w(mut v, "g2", 8.0)
+        rep_btn(
+            mut v,
+            "snippet:run-cancel",
+            cancel_label,
+            .Ghost,
+            t,
+            true,
+            true,
+            .None,
+            14.0,
+            .Center,
+            accent_bg,
+            can_w,
+            .Some(.Cmd("snippet:run-cancel")),
+        )
+        rep_gap_w(mut v, "g3", 8.0)
+        rep_btn(
+            mut v,
+            "snippet:run-confirm",
+            run_label,
+            .Primary,
+            t,
+            true,
+            true,
+            .Some(.Bolt),
+            14.0,
+            .Center,
+            accent_bg,
+            run_w,
+            .Some(.Cmd("snippet:run-confirm")),
+        )
+    }
+}

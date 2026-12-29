@@ -1,0 +1,570 @@
+/// Workspace persistence tests (Phase 3): `workspace.json` encode/parse, restore mapping with
+/// fake/real hosts, split/active resolution, restore disabled, missing/corrupt files, save skip
+/// conditions, error toast, and the live lock/unlock persist flow. Vaults use `remember=false`
+/// semantics (no keychain API touched).
+namespace bloodterm
+
+fn rws_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rws-${tag}-${bloodterm.model.now_millis()}"
+}
+
+fn rws_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+fn rws_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rws_host(id: str, label: str, hostname: str, port: u16, user: str) -> bloodterm.model.Host {
+    bloodterm.model.Host {
+        id: id.clone(),
+        label: label.clone(),
+        hostname: hostname.clone(),
+        port,
+        username: user.clone(),
+    }
+}
+
+fn rws_live_tab(id: u64, host_id: str, live: bool) -> RepTab {
+    RepTab {
+        id,
+        host_id: host_id.clone(),
+        label: "t".clone(),
+        hostname: "h".clone(),
+        port: 22u16,
+        username: "u".clone(),
+        status: .Disconnected,
+        live,
+        cols: 120u16,
+        rows: 34u16,
+    }
+}
+
+fn rws_write_workspace(dir: str, text: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+    let path = bloodterm.vault.workspace_path(dir)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+fn rws_read_workspace(dir: str) -> str needs { std.sys.Fs } {
+    let path = bloodterm.vault.workspace_path(dir)
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encode / parse
+// ---------------------------------------------------------------------------
+test "rep workspace encode and parse" {
+    // Two persisted live tabs; non-live tab and empty host_id tab are filtered out.
+    let s = new_rep_state()
+    s.demo = false
+    s.tabs = [
+        rws_live_tab(1u64, "h1", true),
+        rws_live_tab(2u64, "h2", true),
+        rws_live_tab(3u64, "h3", false),
+        rws_live_tab(4u64, "", true),
+    ]
+    s.active_tab = 1i64
+    s.split_tab = 2i64
+    let json = rep_workspace_encode(s)
+    assert json == "{\"active\":0,\"secondary\":1,\"split\":true,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"}],\"version\":1}"
+    let ws = rep_workspace_parse(json)
+    assert ws.version == 1u64
+    assert ws.tabs.len() == 2u64
+    assert ws.tabs[0u64].host_id == "h1"
+    assert ws.tabs[0u64].kind == "terminal"
+    assert ws.tabs[1u64].host_id == "h2"
+    assert ws.tabs[1u64].kind == "terminal"
+    assert ws.active == 0i64
+    assert ws.secondary == 1i64
+    assert ws.split
+
+    // No active/split -> null active/secondary + split false.
+    let e = new_rep_state()
+    e.tabs = [rws_live_tab(1u64, "h1", true)]
+    e.active_tab = -1i64
+    e.split_tab = -1i64
+    let ej = rep_workspace_encode(e)
+    assert ej == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"}],\"version\":1}"
+    let ew = rep_workspace_parse(ej)
+    assert ew.version == 1u64
+    assert ew.tabs.len() == 1u64
+    assert ew.tabs[0u64].host_id == "h1"
+    assert ew.active == -1i64
+    assert ew.secondary == -1i64
+    assert ew.split == false
+
+    // Split tab filtered out (non-live): secondary null, split false; active still resolves to 0.
+    let f = new_rep_state()
+    f.tabs = [rws_live_tab(1u64, "h1", true), rws_live_tab(2u64, "h2", false)]
+    f.active_tab = 1i64
+    f.split_tab = 2i64
+    assert rep_workspace_encode(f) == "{\"active\":0,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"}],\"version\":1}"
+
+    // Active id not among persisted tabs -> null.
+    let g = new_rep_state()
+    g.tabs = [rws_live_tab(1u64, "h1", true)]
+    g.active_tab = 99i64
+    assert rep_workspace_encode(g) == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"}],\"version\":1}"
+
+    // No tabs -> empty layout.
+    let z = new_rep_state()
+    assert rep_workspace_encode(z) == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+}
+
+test "rep workspace parse tolerance" {
+    let a = rep_workspace_parse("")
+    assert a.version == 1u64
+    assert a.tabs.len() == 0u64
+    assert a.active == -1i64
+    assert a.secondary == -1i64
+    assert a.split == false
+    let b = rep_workspace_parse("not json {{{")
+    assert b.tabs.len() == 0u64
+    assert b.active == -1i64
+    let c = rep_workspace_parse("[]")
+    assert c.tabs.len() == 0u64
+    assert c.split == false
+    let d = rep_workspace_parse("\"text\"")
+    assert d.tabs.len() == 0u64
+
+    // Mixed entry list: non-objects, missing/non-string/empty host_id are skipped; kind defaults.
+    let m = rep_workspace_parse("{\"version\":2,\"tabs\":[{\"host_id\":\"h1\"},5,null,{\"kind\":\"terminal\"},{\"host_id\":7},{\"host_id\":\"\"},{\"host_id\":\"h2\",\"kind\":\"sftp\"}],\"active\":2,\"secondary\":null,\"split\":false}")
+    assert m.version == 2u64
+    assert m.tabs.len() == 2u64
+    assert m.tabs[0u64].host_id == "h1"
+    assert m.tabs[0u64].kind == "terminal"
+    assert m.tabs[1u64].host_id == "h2"
+    assert m.tabs[1u64].kind == "sftp"
+    assert m.active == 2i64
+    assert m.secondary == -1i64
+    assert m.split == false
+
+    // Wrong-typed fields fall back: active/secondary -1, split false, tabs empty.
+    let w = rep_workspace_parse("{\"active\":\"1\",\"secondary\":1.5,\"split\":\"yes\",\"tabs\":{}}")
+    assert w.active == -1i64
+    assert w.secondary == -1i64
+    assert w.split == false
+    assert w.tabs.len() == 0u64
+
+    // Non-existent tabs key -> no tabs; valid active still parsed.
+    let n = rep_workspace_parse("{\"active\":0}")
+    assert n.tabs.len() == 0u64
+    assert n.active == 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Restore (`restoreWorkspace`, live.cpp:516-564)
+// ---------------------------------------------------------------------------
+test "rep workspace restore maps saved tabs to hosts" {
+    provide { std.sys.Host } {
+        let dir = rws_dir("restore")
+        defer rws_cleanup(dir.clone())
+        // Saved tabs: [missing, h1, h2, h3]; indices resolve against the surviving added list.
+        rws_write_workspace(dir.clone(), "{\"active\":0,\"secondary\":2,\"split\":true,\"tabs\":[{\"host_id\":\"missing\",\"kind\":\"terminal\"},{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"},{\"host_id\":\"h3\",\"kind\":\"terminal\"}],\"version\":1}")
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Locked
+        s.data_dir = dir.clone()
+        s.hosts = [
+            rws_host("h1", "alpha", "10.0.0.1", 22u16, "root"),
+            rws_host("h2", "beta", "10.0.0.2", 2222u16, "deploy"),
+            rws_host("h3", "gamma", "10.0.0.3", 22u16, "ops"),
+        ]
+        // Pre-existing workspace state is cleared; tab ids restart at 1.
+        s.tabs = [rws_live_tab(77u64, "h1", true)]
+        s.next_tab_id = 50u64
+        s.active_tab = 77i64
+        s.split_tab = 77i64
+        s.focused_terminal = 77u64
+        s.focus_pane = 1u8
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 3u64
+        assert s.next_tab_id == 4u64
+        assert s.tabs[0u64].id == 1u64
+        assert s.tabs[0u64].host_id == "h1"
+        assert s.tabs[1u64].id == 2u64
+        assert s.tabs[1u64].host_id == "h2"
+        assert s.tabs[2u64].id == 3u64
+        assert s.tabs[2u64].host_id == "h3"
+        // active 0 -> added[0] = id 1; secondary 2 -> added[2] = id 3; split kept (!= active).
+        assert s.active_tab == 1i64
+        assert s.split_tab == 3i64
+        assert s.focused_terminal == 1u64
+        assert s.focus_pane == 0u8
+        // Restored panes are live Disconnected tabs with the host profile, 120x34, empty buffer.
+        let t0 = s.tabs[0u64].clone()
+        assert t0.live
+        assert t0.status is .Disconnected
+        assert t0.label == "alpha"
+        assert t0.hostname == "10.0.0.1"
+        assert t0.port == 22u16
+        assert t0.username == "root"
+        assert t0.home == "/root"
+        assert t0.lines.len() == 0u64
+        assert t0.input == ""
+        assert t0.connect_at_ms == 0i64
+        assert t0.connected_at_ms == 0i64
+        assert t0.cols == 120u16
+        assert t0.rows == 34u16
+        let t1 = s.tabs[1u64].clone()
+        assert t1.status is .Disconnected
+        assert t1.label == "beta"
+        assert t1.port == 2222u16
+        assert t1.home == "/home/deploy"
+        let t2 = s.tabs[2u64].clone()
+        assert t2.label == "gamma"
+        assert t2.home == "/home/ops"
+        // Snapshot now reflects the restored in-memory workspace.
+        assert s.workspace_snapshot == rep_workspace_encode(s)
+
+        // split == active -> split dropped, active kept.
+        rws_write_workspace(dir.clone(), "{\"active\":1,\"secondary\":1,\"split\":true,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"},{\"host_id\":\"h3\",\"kind\":\"terminal\"}],\"version\":1}")
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 3u64
+        assert s.active_tab == 2i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 2u64
+        assert s.focus_pane == 0u8
+
+        // split false -> secondary ignored even when valid.
+        rws_write_workspace(dir.clone(), "{\"active\":1,\"secondary\":2,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"},{\"host_id\":\"h3\",\"kind\":\"terminal\"}],\"version\":1}")
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.active_tab == 2i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 2u64
+
+        // Out-of-range active/secondary -> active falls back to first tab, split dropped.
+        rws_write_workspace(dir.clone(), "{\"active\":9,\"secondary\":9,\"split\":true,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"}],\"version\":1}")
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 2u64
+        assert s.active_tab == 1i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 1u64
+
+        // Missing host entries only -> no tabs, ids still restart, active/split none.
+        rws_write_workspace(dir.clone(), "{\"active\":0,\"secondary\":0,\"split\":true,\"tabs\":[{\"host_id\":\"gone\",\"kind\":\"terminal\"}],\"version\":1}")
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 0u64
+        assert s.next_tab_id == 1u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 0u64
+        assert s.focus_pane == 0u8
+
+        // restore_workspace = false: nothing restored, snapshot is the empty workspace.
+        s.settings.restore_workspace = false
+        rws_write_workspace(dir.clone(), "{\"active\":0,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"}],\"version\":1}")
+        s.tabs = [rws_live_tab(5u64, "h2", true)]
+        s.active_tab = 5i64
+        s.next_tab_id = 6u64
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 0u64
+        assert s.next_tab_id == 1u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 0u64
+        assert s.focus_pane == 0u8
+        assert s.workspace_snapshot == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+
+        // Missing file: empty workspace, snapshot set.
+        s.settings.restore_workspace = true
+        let empty_dir = rws_dir("nofile")
+        defer rws_cleanup(empty_dir.clone())
+        rep_workspace_restore(mut s, empty_dir.clone())
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert s.workspace_snapshot == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+
+        // Corrupt file: treated like missing, no tabs.
+        rws_write_workspace(dir.clone(), "garbage")
+        rep_workspace_restore(mut s, dir.clone())
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.workspace_snapshot == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save + live persist flow
+// ---------------------------------------------------------------------------
+test "rep workspace save skips demo and locked and toasts on error" {
+    provide { std.sys.Host } {
+        let dir = rws_dir("skip")
+        defer rws_cleanup(dir.clone())
+        let s = new_rep_state()
+        // Demo: skipped, nothing written, no toast, snapshot untouched.
+        s.demo = true
+        s.mode = .Unlocked
+        s.tabs = [rws_live_tab(1u64, "h1", true)]
+        s.active_tab = 1i64
+        s.workspace_snapshot = ""
+        rep_workspace_save(mut s, dir.clone())
+        assert !(std.sys.Fs.exists(bloodterm.vault.workspace_path(dir.clone())) ?? false)
+        assert s.workspace_snapshot == ""
+        assert s.toasts.len() == 0u64
+
+        // Locked: skipped even with live tabs in memory.
+        s.demo = false
+        s.mode = .Locked
+        rep_workspace_save(mut s, dir.clone())
+        assert !(std.sys.Fs.exists(bloodterm.vault.workspace_path(dir.clone())) ?? false)
+        assert s.workspace_snapshot == ""
+        assert s.toasts.len() == 0u64
+
+        // Onboarding: skipped.
+        s.mode = .Onboarding
+        rep_workspace_save(mut s, dir.clone())
+        assert !(std.sys.Fs.exists(bloodterm.vault.workspace_path(dir.clone())) ?? false)
+        assert s.workspace_snapshot == ""
+
+        // Error: target dir path is an existing regular file -> make_dir_all/write fails.
+        let blocker = rws_dir("blocker")
+        let _ = try {
+            std.sys.Fs.make_dir_all("C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode")?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+        let _ = try {
+            std.sys.Fs.write(blocker.clone(), std.bytes.of_str("x"))?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+        defer {
+            let _ = try {
+                std.sys.Fs.remove_tree(blocker.clone())?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        }
+        s.mode = .Unlocked
+        rep_workspace_save(mut s, blocker.clone())
+        assert s.workspace_snapshot == ""
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == "Couldn't save the workspace."
+    }
+}
+
+test "rep workspace save overwrites atomically and skips unchanged snapshot" {
+    provide { std.sys.Host } {
+        let dir = rws_dir("save")
+        defer rws_cleanup(dir.clone())
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.data_dir = dir.clone()
+        s.tabs = [rws_live_tab(1u64, "h1", true), rws_live_tab(2u64, "h2", true)]
+        s.active_tab = 1i64
+        s.split_tab = -1i64
+        s.workspace_snapshot = ""
+        rep_workspace_save(mut s, dir.clone())
+        let first = "{\"active\":0,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"}],\"version\":1}"
+        assert rws_read_workspace(dir.clone()) == first
+        assert s.workspace_snapshot == first
+        assert s.toasts.len() == 0u64
+
+        // Atomic replace: second save with a changed layout overwrites the existing file.
+        s.split_tab = 2i64
+        rep_workspace_save(mut s, dir.clone())
+        let second = "{\"active\":0,\"secondary\":1,\"split\":true,\"tabs\":[{\"host_id\":\"h1\",\"kind\":\"terminal\"},{\"host_id\":\"h2\",\"kind\":\"terminal\"}],\"version\":1}"
+        assert rws_read_workspace(dir.clone()) == second
+        assert s.workspace_snapshot == second
+        // workspace.json present and no temp leftovers beside it (write_atomic cleans up).
+        let entries = try {
+            std.sys.Fs.list(dir.clone())?
+        } catch {
+            _ => []
+        }
+        let saw_ws = false
+        let saw_tmp = false
+        for e in entries {
+            if e.name == "workspace.json" {
+                saw_ws = true
+            }
+            if e.name.ends_with(".tmp") {
+                saw_tmp = true
+            }
+        }
+        assert saw_ws
+        assert saw_tmp == false
+
+        // Unchanged snapshot -> no rewrite (sentinel file content stays).
+        rws_write_workspace(dir.clone(), "sentinel")
+        rep_workspace_save(mut s, dir.clone())
+        assert rws_read_workspace(dir.clone()) == "sentinel"
+        assert s.toasts.len() == 0u64
+    }
+}
+
+test "rep workspace save restore flow through live lock unlock" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rws_dir("flow")
+        defer rws_cleanup(dir.clone())
+        // Vault with two hosts (no keychain: create_vault never touches Credential Manager).
+        let vs = bloodterm.vault.create_vault(dir.clone(), "correct-horse-12345")?
+        let h1 = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "alpha",
+                hostname: "10.0.0.1",
+                port: 22u16,
+                username: "root",
+                auth_method: .Password,
+            },
+            "",
+            false,
+        )?
+        let h2 = bloodterm.vault.save_host(
+            vs,
+            "",
+            bloodterm.model.HostInput {
+                label: "beta",
+                hostname: "10.0.0.2",
+                port: 2200u16,
+                username: "deploy",
+                auth_method: .Password,
+            },
+            "",
+            false,
+        )?
+        let s = new_rep_state()
+        rep_live_boot_at(mut s, dir.clone())
+        s.vault_id = vs.vault_id.clone()
+        s.dek = vs.dek
+        vs.close()
+        rep_live_enter_unlocked(mut s)
+        assert s.mode is .Unlocked
+        assert s.hosts.len() == 2u64
+        assert s.tabs.len() == 0u64
+        assert s.workspace_snapshot == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+        let wspath = bloodterm.vault.workspace_path(dir.clone())
+        // restore does not write workspace.json; commands without a layout change do not either.
+        assert !(std.sys.Fs.exists(wspath.clone()) ?? false)
+        rws_cmd(mut s, "filter:all")
+        assert !(std.sys.Fs.exists(wspath.clone()) ?? false)
+
+        // Two live tabs in memory (as if connected), split on the second, focus right pane.
+        let id1 = s.next_tab_id
+        s.next_tab_id += 1u64
+        let id2 = s.next_tab_id
+        s.next_tab_id += 1u64
+        s.tabs.push(RepTab {
+            id: id1,
+            host_id: s.hosts[0u64].id.clone(),
+            label: s.hosts[0u64].label.clone(),
+            hostname: s.hosts[0u64].hostname.clone(),
+            port: s.hosts[0u64].port,
+            username: s.hosts[0u64].username.clone(),
+            home: "/root".clone(),
+            status: .Connected,
+            live: true,
+            cols: 120u16,
+            rows: 34u16,
+        })
+        s.tabs.push(RepTab {
+            id: id2,
+            host_id: s.hosts[1u64].id.clone(),
+            label: s.hosts[1u64].label.clone(),
+            hostname: s.hosts[1u64].hostname.clone(),
+            port: s.hosts[1u64].port,
+            username: s.hosts[1u64].username.clone(),
+            home: "/home/deploy".clone(),
+            status: .Connected,
+            live: true,
+            cols: 120u16,
+            rows: 34u16,
+        })
+        s.active_tab = id1.to_i64()
+        s.split_tab = id2.to_i64()
+        s.focused_terminal = id1
+        rws_cmd(mut s, "pane-focus:${id2}")
+        assert s.focus_pane == 1u8
+        assert std.sys.Fs.exists(wspath.clone()) ?? false
+        let two_tabs = "{\"active\":0,\"secondary\":1,\"split\":true,\"tabs\":[{\"host_id\":\"${h1.id}\",\"kind\":\"terminal\"},{\"host_id\":\"${h2.id}\",\"kind\":\"terminal\"}],\"version\":1}"
+        assert rws_read_workspace(dir.clone()) == two_tabs
+        assert s.workspace_snapshot == two_tabs
+
+        // Closing the split tab persists the single-tab layout.
+        rws_cmd(mut s, "tab-close:${id2}")
+        assert s.split_tab == -1i64
+        assert s.tabs.len() == 1u64
+        let one_tab = "{\"active\":0,\"secondary\":null,\"split\":false,\"tabs\":[{\"host_id\":\"${h1.id}\",\"kind\":\"terminal\"}],\"version\":1}"
+        assert rws_read_workspace(dir.clone()) == one_tab
+        assert s.workspace_snapshot == one_tab
+
+        // Lock clears tabs/panes but must NOT overwrite workspace.json with the empty layout.
+        rws_cmd(mut s, "lock-vault")
+        assert s.mode is .Locked
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.split_tab == -1i64
+        assert rws_read_workspace(dir.clone()) == one_tab
+        // Wrong password while locked also leaves the file untouched.
+        rep_edit(mut s, "locked-pw", "wrong-password-123")
+        rws_cmd(mut s, "locked-unlock")
+        assert s.mode is .Locked
+        assert rws_read_workspace(dir.clone()) == one_tab
+
+        // Unlock restores the persisted tab as a Disconnected live pane (never auto-connects).
+        rep_edit(mut s, "locked-pw", "correct-horse-12345")
+        rws_cmd(mut s, "locked-unlock")
+        assert s.mode is .Unlocked
+        assert s.tabs.len() == 1u64
+        assert s.tabs[0u64].host_id == h1.id
+        assert s.tabs[0u64].live
+        assert s.tabs[0u64].status is .Disconnected
+        assert s.tabs[0u64].connect_at_ms == 0i64
+        assert s.tabs[0u64].lines.len() == 0u64
+        assert s.tabs[0u64].label == "alpha"
+        assert s.tabs[0u64].hostname == "10.0.0.1"
+        assert s.tabs[0u64].port == 22u16
+        assert s.tabs[0u64].username == "root"
+        assert s.tabs[0u64].home == "/root"
+        assert s.tabs[0u64].cols == 120u16
+        assert s.tabs[0u64].rows == 34u16
+        assert s.active_tab == 1i64
+        assert s.split_tab == -1i64
+        assert s.focused_terminal == 1u64
+        assert s.focus_pane == 0u8
+        // Unlock dispatch did not rewrite the workspace (snapshot matches).
+        assert rws_read_workspace(dir.clone()) == one_tab
+        // Settings were loaded from the same vault (live defaults, no row stored; theme dark).
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.5
+    }
+}

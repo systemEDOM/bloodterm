@@ -1,0 +1,835 @@
+/// Replica Port forwarding overlay - right rule form column (split from forwarding.blood):
+/// form column, text block, paired field row, via-host row, form fields, delete
+/// confirmation bar and form footer. Keeps the `bar-pos` motion wrapper on the delete
+/// confirmation.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Rule form column (`forwarding.cpp:298-536`)
+// ---------------------------------------------------------------------------
+
+fn rep_fwdv_form_col(s: RepState, t: theme.Palette, form_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.fwd
+    let editing = !f.editing_id.is_empty()
+    let confirm_delete = editing && f.confirm_delete
+    let footer_h = 1.0 + 12.0 + (if confirm_delete {
+        46.0 + 8.0
+    } else {
+        0.0
+    }) + 28.0 + 12.0
+    let head_h = 50.0
+    let vp_h = std.num.max<f32>(0.0, body_h - footer_h - head_h)
+    let col_inner_x = 1.0
+    let col_inner_w = form_w - 1.0
+    let col_style = v.style(ui.Style {
+        bg: .Some(t.bg),
+        radii: .Some(ui.CornerRadii.new(0.0, 0.0, theme.R_XL, 0.0)),
+    })
+    let close_x = col_inner_x + col_inner_w - 16.0 - 28.0
+    let hx = col_inner_x + 16.0
+    let title_w = std.num.max<f32>(0.0, close_x - 8.0 - hx)
+    let title = if editing {
+        "Edit forwarding rule"
+    } else {
+        "New forwarding rule"
+    }
+    v.stack("fwd-form-wrap", ui.Box {
+        w: .Fixed(form_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("fwd-form", ui.Box {
+            w: .Fixed(form_w),
+            h: .Fixed(body_h),
+            gap: 0.0,
+            style: col_style,
+        }) { mut v =>
+            // Column header (h 50): title BODY_SEMI at (17, 11, 28 high), Ghost X 28x28 at
+            // (304, 11), hairline_soft divider at y = 49 across colInnerW.
+            v.stack("fwd-form-head", ui.Box {
+                w: .Fixed(form_w),
+                h: .Fixed(head_h),
+                gap: 0.0,
+            }) { mut v =>
+                v.col("fwd-form-title-pos", ui.Box {
+                    w: .Fixed(form_w),
+                    h: .Fixed(head_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: hx,
+                        top: 11.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    v.row("fwd-form-title", ui.Box {
+                        w: .Fixed(title_w),
+                        h: .Fixed(28.0),
+                        gap: 0.0,
+                        align: .Center,
+                    }) { mut v =>
+                        let title_short = rep_fwdv_elide(mut v, title, theme.body_semi(), title_w)
+                        rep_label_w(mut v, "t", title_short, theme.body_semi(), t.text, .Left, title_w)
+                    }
+                }
+                v.col("fwd-form-close-pos", ui.Box {
+                    w: .Fixed(form_w),
+                    h: .Fixed(head_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: close_x,
+                        top: 11.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_icon_btn(
+                        mut v,
+                        "fwd:form-close",
+                        .X,
+                        28.0,
+                        28.0,
+                        .Ghost,
+                        t,
+                        16.0,
+                        t.bg,
+                        .Some(.Cmd("fwd:form-close")),
+                    )
+                }
+                v.col("fwd-form-head-div", ui.Box {
+                    w: .Fixed(form_w),
+                    h: .Fixed(head_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: col_inner_x,
+                        top: 49.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    v.rect("line", ui.Box {
+                        w: .Fixed(col_inner_w),
+                        h: .Fixed(1.0),
+                        style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+                    })
+                }
+            }
+            // Scrollable form body: viewport (colInnerX, bodyY + 50, colInnerW, footerTop - bodyTop).
+            v.col("fwd-form-body", ui.Box {
+                w: .Fixed(form_w),
+                h: .Fixed(vp_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: col_inner_x,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                v.scroll("fwd-form-scroll", ui.Box {
+                    w: .Fixed(col_inner_w),
+                    h: .Fixed(vp_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_fwdv_form_fields(s, t, mut v)
+                }
+            }
+            rep_fwdv_form_footer(s, t, form_w, footer_h, mut v)
+        }
+        // 1 px hairline_soft divider at the column's left edge, full body height.
+        v.col("fwd-form-div", ui.Box {
+            w: .Fixed(form_w),
+            h: .Fixed(body_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fixed(body_h),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+        }
+    }
+}
+
+/// Label + BODY textField + optional error under it, filling `w` (used for Name).
+fn rep_fwdv_text_block(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    err: str,
+    w: f32,
+    mono: bool,
+    t: theme.Palette,
+) {
+    let ig = 5.0
+    let in_h = 34.0
+    let has_err = !err.is_empty()
+    v.col(key, ui.Box {
+        w: .Fixed(w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        rep_label_w(
+            mut v,
+            "lbl",
+            label,
+            theme.label(),
+            if has_err {
+                t.danger_text
+            } else {
+                t.text_soft
+            },
+            .Left,
+            w,
+        )
+        rep_gap_h(mut v, "g1", ig)
+        rep_field_enter(
+            mut v,
+            key,
+            label,
+            value,
+            placeholder,
+            RepFieldSpec {
+                w,
+                h: in_h,
+                mono,
+                invalid: has_err,
+            },
+            t,
+            { move next: str => .Edit(key.clone(), next) },
+            .Cmd("submit:${key}"),
+        )
+        if has_err {
+            rep_gap_h(mut v, "g2", ig)
+            rep_fwdv_wrap(mut v, "err", err, theme.small(), t.danger_text, .Left, w)
+        }
+    }
+}
+
+/// Side-by-side host + port fields with labels and errors (Bind address / Port, Target host / Port).
+fn rep_fwdv_pair_row(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    t: theme.Palette,
+    host_label: str,
+    host_err: str,
+    host_key: str,
+    host_val: str,
+    host_ph: str,
+    port_err: str,
+    port_key: str,
+    port_val: str,
+    port_ph: str,
+) {
+    let host_w = 215.0
+    let port_w = 92.0
+    let ig = 5.0
+    let in_h = 34.0
+    let host_bad = !host_err.is_empty()
+    let port_bad = !port_err.is_empty()
+    v.row(key, ui.Box {
+        w: .Fixed(315.0),
+        h: .Hug,
+        gap: 8.0,
+        align: .Start,
+    }) { mut v =>
+        v.col("host-col", ui.Box {
+            w: .Fixed(host_w),
+            h: .Hug,
+            gap: 0.0,
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "lbl",
+                host_label,
+                theme.label(),
+                if host_bad {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                host_w,
+            )
+            rep_gap_h(mut v, "g1", ig)
+            rep_field_enter(
+                mut v,
+                host_key,
+                host_label,
+                host_val,
+                host_ph,
+                RepFieldSpec {
+                    w: host_w,
+                    h: in_h,
+                    invalid: host_bad,
+                },
+                t,
+                { move next: str => .Edit(host_key.clone(), next) },
+                .Cmd("submit:${host_key}"),
+            )
+            if host_bad {
+                rep_gap_h(mut v, "g2", ig)
+                rep_fwdv_wrap(mut v, "err", host_err, theme.small(), t.danger_text, .Left, host_w)
+            }
+        }
+        v.col("port-col", ui.Box {
+            w: .Fixed(port_w),
+            h: .Hug,
+            gap: 0.0,
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "lbl",
+                "Port",
+                theme.label(),
+                if port_bad {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                port_w,
+            )
+            rep_gap_h(mut v, "g1", ig)
+            rep_field_enter(
+                mut v,
+                port_key,
+                "Port",
+                port_val,
+                port_ph,
+                RepFieldSpec {
+                    w: port_w,
+                    h: in_h,
+                    mono: true,
+                    invalid: port_bad,
+                },
+                t,
+                { move next: str => .Edit(port_key.clone(), next) },
+                .Cmd("submit:${port_key}"),
+            )
+            if port_bad {
+                rep_gap_h(mut v, "g2", ig)
+                rep_fwdv_wrap(mut v, "err", port_err, theme.small(), t.danger_text, .Left, port_w)
+            }
+        }
+    }
+}
+
+/// Via host radio row (`forwarding.cpp:460-486`): 27 px, R_XS, selected accent_soft, radioDot 14
+/// at +7 / +6.5, label SMALL_MEDIUM at +29, target MONO_MICRO muted right-aligned (max 140).
+fn rep_fwdv_host_row(s: RepState, ix: u64, t: theme.Palette, row_w: f32, mut v: ui.View<RepMsg>) {
+    let host = s.hosts[ix]
+    let selected = !s.fwd.host_id.is_empty() && s.fwd.host_id == host.id
+    let rest_bg = rep_flat(t.accent_soft, t.input_bg)
+    let rest: Option<ui.Color> = if selected {
+        .Some(rest_bg)
+    } else {
+        .None
+    }
+    let hover = if selected {
+        rep_over(t.accent, t.input_bg, 0.18)
+    } else {
+        rep_flat(t.hover, t.input_bg)
+    }
+    let press = rep_flat(t.press, t.input_bg)
+    let st = v.style(ui.Style {
+        bg: rest,
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(press),
+        radius: theme.R_XS,
+    })
+    let target = rep_host_target(host.hostname.clone(), host.port, host.username.clone())
+    let target_full_w = v.measure_text(target.clone(), theme.mono_micro())
+    let tw = std.num.min<f32>(target_full_w, 140.0)
+    let target_short = if target_full_w > 140.0 {
+        rep_fwdv_elide(mut v, target.clone(), theme.mono_micro(), 140.0)
+    } else {
+        target.clone()
+    }
+    let rd_x = 7.0
+    let inner_w = row_w - 14.0
+    let tx = rd_x + inner_w - tw
+    let lx = rd_x + 14.0 + 8.0
+    let lw = std.num.max<f32>(0.0, tx - 8.0 - lx)
+    v.stack("fwd-host-row-${ix}", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(27.0),
+        gap: 0.0,
+        style: st,
+    }) { mut v =>
+        v.on_click(.Cmd("fwd:host:${ix}"))
+        v.col("rd-pos", ui.Box {
+            w: .Fixed(row_w),
+            h: .Fixed(27.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: rd_x,
+                top: 6.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_radio_dot(mut v, "rd", selected, 14.0, t, t.input_bg)
+        }
+        v.col("txt-pos", ui.Box {
+            w: .Fixed(row_w),
+            h: .Fixed(27.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: lx,
+                top: 0.0,
+                right: 7.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            // Target text ends 7 px inside the row (`tx2 = ix + iw - tw`, `forwarding.cpp:477-478`).
+            v.row("txt", ui.Box {
+                w: .Fixed(row_w - lx - 7.0),
+                h: .Fixed(27.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                let label_short = rep_fwdv_elide(mut v, host.label.clone(), theme.small_medium(), lw)
+                rep_label_w(mut v, "lbl", label_short, theme.small_medium(), t.text, .Left, lw)
+                v.space()
+                rep_label_w(mut v, "tgt", target_short.clone(), theme.mono_micro(), t.muted, .Left, tw)
+            }
+        }
+    }
+}
+
+/// Form body content (`forwarding.cpp:325-503`), inside `fwd-form-scroll`.
+fn rep_fwdv_form_fields(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let f = s.fwd
+    let cw = 315.0
+    let col_gap = 12.0
+    let ig = 5.0
+    let dyn = f.kind == "dynamic"
+    let kind_idx = rep_fwd_kind_index(f.kind.clone()).to_u64()
+    let host_err_h = if !f.err_host.is_empty() {
+        rep_wrap_h(mut v, f.err_host.clone(), theme.small(), cw - 8.0 - 14.0)
+    } else {
+        0.0
+    }
+    let h_row_h = 27.0
+    let h_gap = 2.0
+    let h_pad = 4.0
+    let host_max_h = 132.0
+    let no_hosts = s.hosts.is_empty()
+    let n_hosts = s.hosts.len()
+    let rows_h = if no_hosts {
+        h_row_h
+    } else {
+        n_hosts.to_f32() * h_row_h + (n_hosts - 1u64).to_f32() * h_gap
+    }
+    let host_err_block_h = if h_row_h > 0.0 && host_err_h > 0.0 {
+        h_gap + host_err_h + 5.0
+    } else {
+        0.0
+    }
+    let host_content_h = h_pad + rows_h + host_err_block_h + h_pad
+    let host_box_h = std.num.min<f32>(host_max_h, host_content_h)
+    let auto_help = "Start this tunnel when the host session connects.";
+    let dyn_body = "Dynamic forwarding listens on the bind address and routes traffic through the host. No target host is needed."
+
+    v.col("fwd-fields", ui.Box {
+        w: .Fixed(347.0),
+        h: .Hug,
+        gap: 0.0,
+        pad: ui.Insets {
+            left: 16.0,
+            top: 14.0,
+            right: 16.0,
+            bottom: 14.0,
+        },
+    }) { mut v =>
+        // 1. Name
+        rep_fwdv_text_block(
+            mut v,
+            "fwd:name",
+            "Name",
+            f.name.clone(),
+            "e.g. Grafana dashboard",
+            f.err_name.clone(),
+            cw,
+            false,
+            t,
+        )
+        rep_gap_h(mut v, "g1", col_gap)
+
+        // 2. Forward type
+        rep_label_w(mut v, "kind-lbl", "Forward type", theme.label(), t.text_soft, .Left, cw)
+        rep_gap_h(mut v, "g2", ig)
+        let kind_opts: Vec<str> = ["Local -L", "Remote -R", "Dynamic -D"]
+        rep_segmented(mut v, "fwd:kind", 306.0, kind_opts, kind_idx, t)
+        rep_gap_h(mut v, "g3", col_gap)
+
+        // 3. Bind address + Port
+        rep_fwdv_pair_row(
+            mut v,
+            "bind-row",
+            t,
+            "Bind address",
+            f.err_bind_host.clone(),
+            "fwd:bind-host",
+            f.bind_host.clone(),
+            "127.0.0.1",
+            f.err_bind_port.clone(),
+            "fwd:bind-port",
+            f.bind_port.clone(),
+            "8080",
+        )
+        rep_gap_h(mut v, "g4", col_gap)
+
+        // 4. Target host + Port, or the dynamic SOCKS5 note.
+        if dyn {
+            let _ = rep_note(
+                mut v,
+                "fwd-dyn-note",
+                .Info,
+                .Globe,
+                "SOCKS5 proxy",
+                dyn_body,
+                cw,
+                t,
+                t.bg,
+            )
+        } else {
+            rep_fwdv_pair_row(
+                mut v,
+                "target-row",
+                t,
+                "Target host",
+                f.err_target_host.clone(),
+                "fwd:target-host",
+                f.target_host.clone(),
+                "localhost",
+                f.err_target_port.clone(),
+                "fwd:target-port",
+                f.target_port.clone(),
+                "80",
+            )
+        }
+        rep_gap_h(mut v, "g5", col_gap)
+
+        // 5. Via host
+        rep_label_w(
+            mut v,
+            "host-lbl",
+            "Via host",
+            theme.label(),
+            if f.err_host.is_empty() {
+                t.text_soft
+            } else {
+                t.danger_text
+            },
+            .Left,
+            cw,
+        )
+        rep_gap_h(mut v, "g6", ig)
+        v.col("fwd-host-box", ui.Box {
+            w: .Fixed(cw),
+            h: .Fixed(host_box_h),
+            gap: 0.0,
+            style: v.style(ui.Style {
+                bg: .Some(t.input_bg),
+                radius: theme.R_MD,
+                border_w: 1.0,
+                border: .Some(if f.err_host.is_empty() {
+                    rep_flat(t.hairline, t.input_bg)
+                } else {
+                    t.danger
+                }),
+            }),
+        }) { mut v =>
+            v.scroll("fwd-host-list", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(host_box_h),
+                gap: 0.0,
+            }) { mut v =>
+                v.col("fwd-host-rows", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Hug,
+                    gap: 2.0,
+                    pad: ui.Insets {
+                        left: 4.0,
+                        top: 4.0,
+                        right: 4.0,
+                        bottom: if f.err_host.is_empty() {
+                            4.0
+                        } else {
+                            9.0
+                        },
+                    },
+                }) { mut v =>
+                    if no_hosts {
+                        v.col("fwd-no-hosts", ui.Box {
+                            w: .Fixed(cw - 8.0),
+                            h: .Fixed(27.0),
+                            gap: 0.0,
+                            pad: ui.Insets {
+                                left: 7.0,
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                            },
+                        }) { mut v =>
+                            let no_hosts_short = rep_fwdv_elide(
+                                mut v,
+                                "No hosts yet — add a host first.",
+                                theme.small(),
+                                cw - 8.0 - 14.0,
+                            )
+                            rep_label_w(
+                                mut v,
+                                "t",
+                                no_hosts_short,
+                                theme.small(),
+                                t.muted,
+                                .Left,
+                                cw - 8.0 - 14.0,
+                            )
+                        }
+                    } else {
+                        for i in 0..n_hosts {
+                            rep_fwdv_host_row(s, i, t, cw - 8.0, mut v)
+                        }
+                    }
+                    if !f.err_host.is_empty() {
+                        v.col("fwd-host-err", ui.Box {
+                            w: .Fixed(cw - 8.0),
+                            h: .Hug,
+                            gap: 0.0,
+                            pad: ui.Insets {
+                                left: 7.0,
+                                top: 0.0,
+                                right: 7.0,
+                                bottom: 0.0,
+                            },
+                        }) { mut v =>
+                            rep_fwdv_wrap(
+                                mut v,
+                                "t",
+                                f.err_host.clone(),
+                                theme.small(),
+                                t.danger_text,
+                                .Left,
+                                cw - 8.0 - 14.0,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        rep_gap_h(mut v, "g7", col_gap)
+
+        // 6. Auto-start
+        let _ = rep_switch_row(
+            mut v,
+            "fwd:auto-form",
+            "Auto-start",
+            auto_help,
+            cw,
+            f.auto_start,
+            true,
+            t,
+            t.bg,
+            .Some(.Cmd("fwd:auto-form")),
+        )
+        // Trailing space: colGap (12) + 2 + bottom pad (14).
+        rep_gap_h(mut v, "g8", 14.0)
+    }
+}
+
+/// Delete confirmation bar (`forwarding.cpp:509-523`): 315x46 R_SM danger_soft + danger@36%
+/// border, "Delete this rule?" at +9, Cancel Ghost + Delete Danger at the right.
+fn rep_fwdv_delete_bar(t: theme.Palette, bar_w: f32, mut v: ui.View<RepMsg>) {
+    let del_label = "Delete"
+    let del_w = rep_btn_w(mut v, del_label, true, false)
+    let cancel_label = "Cancel"
+    let can_w = rep_btn_w(mut v, cancel_label, true, false)
+    let text_w = std.num.max<f32>(0.0, bar_w - 9.0 - 6.0 - can_w - 6.0 - del_w - 9.0)
+    let bg = rep_flat(t.danger_soft, t.bg)
+    v.row("fwd-delbar", ui.Box {
+        w: .Fixed(bar_w),
+        h: .Fixed(46.0),
+        gap: 0.0,
+        align: .Center,
+        pad: ui.Insets {
+            left: 9.0,
+            top: 0.0,
+            right: 9.0,
+            bottom: 0.0,
+        },
+        style: v.style(ui.Style {
+            bg: .Some(bg),
+            radius: theme.R_SM,
+            border_w: 1.0,
+            border: .Some(rep_over(t.danger, bg, 0.36)),
+        }),
+    }) { mut v =>
+        let msg_short = rep_fwdv_elide(mut v, "Delete this rule?", theme.small_medium(), text_w)
+        rep_label_w(mut v, "t", msg_short, theme.small_medium(), t.danger_text, .Left, text_w)
+        v.space()
+        rep_btn(
+            mut v,
+            "fwd:delete-cancel",
+            cancel_label,
+            .Ghost,
+            t,
+            true,
+            true,
+            .None,
+            14.0,
+            .Center,
+            bg,
+            can_w,
+            .Some(.Cmd("fwd:delete-cancel")),
+        )
+        rep_gap_w(mut v, "g", 6.0)
+        rep_btn(
+            mut v,
+            "fwd:delete-confirm",
+            del_label,
+            .Danger,
+            t,
+            true,
+            true,
+            .None,
+            14.0,
+            .Center,
+            bg,
+            del_w,
+            .Some(.Cmd("fwd:delete-confirm")),
+        )
+    }
+}
+
+/// Form footer (`forwarding.cpp:505-536`): 1 px hairline_soft divider, optional confirm-delete bar
+/// (46 + 8), then the actions row: Delete SoftDanger (editing only), Cancel Ghost, Save rule/Add
+/// rule Primary + Check.
+fn rep_fwdv_form_footer(s: RepState, t: theme.Palette, form_w: f32, footer_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.fwd
+    let editing = !f.editing_id.is_empty()
+    let confirm_delete = editing && f.confirm_delete
+    let px = 17.0
+    let pr = form_w - 16.0
+    let inner_w = pr - px
+    v.col("fwd-foot", ui.Box {
+        w: .Fixed(form_w),
+        h: .Fixed(footer_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.rect("div", ui.Box {
+            w: .Fixed(form_w),
+            h: .Fixed(1.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+        })
+        rep_gap_h(mut v, "g0", 12.0)
+        if confirm_delete {
+            // `bar-pos` is the outermost new node when the delete confirmation opens: its col
+            // fades in with a 4 px rise on `MOTION_PRESENCE` and carries the bar with it.
+            let bar_pos_st = v.style(m_rise_style(4.0))
+            v.col("bar-pos", ui.Box {
+                w: .Fixed(form_w),
+                h: .Fixed(46.0),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: px,
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                },
+                style: bar_pos_st,
+            }) { mut v =>
+                rep_fwdv_delete_bar(t, inner_w, mut v)
+            }
+            rep_gap_h(mut v, "g1", 8.0)
+        }
+        v.col("act-pos", ui.Box {
+            w: .Fixed(form_w),
+            h: .Fixed(28.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: px,
+                top: 0.0,
+                right: 16.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("act", ui.Box {
+                w: .Fixed(inner_w),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                if editing && !confirm_delete {
+                    let del_w = rep_btn_w(mut v, "Delete", true, true)
+                    rep_btn(
+                        mut v,
+                        "fwd:delete-ask",
+                        "Delete",
+                        .SoftDanger,
+                        t,
+                        true,
+                        true,
+                        .Some(.Trash),
+                        14.0,
+                        .Center,
+                        t.bg,
+                        del_w,
+                        .Some(.Cmd("fwd:delete-ask")),
+                    )
+                }
+                v.space()
+                let save_label = if editing {
+                    "Save rule".clone()
+                } else {
+                    "Add rule".clone()
+                }
+                let save_w = rep_btn_w(mut v, save_label.clone(), true, true)
+                let cancel_label = "Cancel"
+                let can_w = rep_btn_w(mut v, cancel_label, true, false)
+                rep_btn(
+                    mut v,
+                    "fwd:form-close",
+                    cancel_label,
+                    .Ghost,
+                    t,
+                    true,
+                    true,
+                    .None,
+                    14.0,
+                    .Center,
+                    t.bg,
+                    can_w,
+                    .Some(.Cmd("fwd:form-close")),
+                )
+                rep_gap_w(mut v, "g2", 6.0)
+                rep_btn(
+                    mut v,
+                    "fwd:save",
+                    save_label.clone(),
+                    .Primary,
+                    t,
+                    true,
+                    true,
+                    .Some(.Check),
+                    14.0,
+                    .Center,
+                    t.bg,
+                    save_w,
+                    .Some(.Cmd("fwd:save")),
+                )
+            }
+        }
+    }
+}

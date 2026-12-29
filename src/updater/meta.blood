@@ -1,0 +1,377 @@
+/// Release metadata (`releases/latest` JSON), candidate selection and `SHA256SUMS.txt` parsing
+/// (ported from CppTerm `checkForUpdate`, `findAsset`, `readAssetUrl`, `parseChecksums`).
+namespace bloodterm.updater
+
+/// A newer stable release candidate with validated URLs and cleaned notes.
+pub struct Candidate {
+    /// Normalized version text `X.Y.Z` (no leading `v`).
+    pub version: str
+    /// Original release tag, e.g. `v0.2.2`.
+    pub tag: str
+    /// Cleaned release notes (`body`), capped at [`NOTES_MAX_BYTES`] bytes.
+    pub notes: str
+    /// Validated release page URL (`html_url`).
+    pub html_url: str
+    /// Updater payload asset name (`bloodterm-<version>-windows-x64-updater-payload.bin`).
+    pub asset_name: str
+    /// Validated download URL of the payload asset.
+    pub asset_url: str
+    /// Validated download URL of `SHA256SUMS.txt`.
+    pub checksums_url: str
+    /// Validated download URL of `SHA256SUMS.txt.sig`.
+    pub checksums_signature_url: str
+    /// Release asset `size` (bytes) when the API reported a non-negative integer.
+    pub size: Option<u64>
+}
+
+/// Outcome of a successful release check; `candidate` is `.None` when up to date or ignored.
+pub struct CheckOutcome {
+    pub candidate: Option<Candidate>
+}
+
+/// One `<64 lowercase hex>  <filename>` line of `SHA256SUMS.txt`.
+pub struct ChecksumEntry {
+    pub filename: str
+    /// 64 lowercase hex characters.
+    pub digest_hex: str
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (std.json.Value)
+// ---------------------------------------------------------------------------
+
+/// Owned object member lookup that never fails (missing key or non-object -> `.None`).
+priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try obj.get(key)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Owned array element lookup that never fails (out of range or non-array -> `.None`).
+priv fn json_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match (try v.at(i)) {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+priv fn json_bool(obj: std.json.Value, key: str, default: bool) -> bool {
+    if json_field(obj, key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    default
+}
+
+priv fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    if json_field(obj, key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Object member as an optional string (absent/null -> `.None`, string -> `.Some`); `Null` when missing.
+priv fn json_assets_of(root: std.json.Value) -> std.json.Value {
+    match json_field(root, "assets") {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release metadata
+// ---------------------------------------------------------------------------
+
+/// Finds the asset object named `wanted` in a release `assets` array (first match).
+priv fn find_release_asset(assets: std.json.Value, wanted: str) -> Option<std.json.Value> {
+    if !assets.is_array() {
+        return .None
+    }
+    let n = assets.len()
+    for i in 0..n {
+        if json_at(assets.clone(), i) is .Some(item) {
+            if item.is_object() {
+                if json_str(item.clone(), "name") is .Some(asset_name) {
+                    if asset_name == wanted {
+                        return .Some(item)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `readAssetUrl`: `browser_download_url` must be a string and pass [`is_valid_download_url`].
+priv fn asset_download_url(asset: std.json.Value) -> str fails { UpdateError } {
+    match json_str(asset, "browser_download_url") {
+        .Some(url) => if is_valid_download_url(url.clone()) {
+            url
+        } else {
+            fail invalid_url()
+        }
+        .None => fail invalid_url()
+    }
+}
+
+/// Asset `size` when the API reported a non-negative integer; `.None` otherwise (ignored).
+priv fn asset_size(asset: std.json.Value) -> Option<u64> {
+    if json_field(asset, "size") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Parses and validates `current_version` as the running app version
+/// (`InvalidRelease`: "invalid current version `<...>`").
+priv fn current_version_parsed(current_version: str) -> Version fails { UpdateError } {
+    match (try parse_version(current_version.clone())) {
+        .Ok(v) => v
+        .Err(_) => fail invalid_release("invalid current version `${truncate_utf8(current_version, 64u64)}`")
+    }
+}
+
+/// Pure core of the release check: evaluates raw GitHub `releases/latest` JSON against `current`.
+///
+/// - malformed JSON / non-object -> `InvalidRelease`
+/// - `draft: true` or `prerelease: true` -> `Ok` with no candidate
+/// - missing `tag_name`, non-stable tag shape, or unparseable version -> `InvalidRelease`
+/// - version same or older than `current` -> `Ok` with no candidate
+/// - missing/invalid `html_url` -> `InvalidRelease`
+/// - missing payload/checksums/signature asset -> `AssetNotFound`
+/// - non-string/invalid `browser_download_url` on a required asset -> `InvalidUrl`
+/// - `body` is cleaned with [`clean_text`] (whitespace kept, capped at [`NOTES_MAX_BYTES`]).
+pub fn evaluate_release(current: Version, api_body: [u8]) -> CheckOutcome fails { UpdateError } {
+    let root = match (try std.json.Value.parse_bytes(api_body)) {
+        .Ok(v) => v
+        .Err(_) => fail invalid_release("malformed release JSON")
+    }
+    if !root.is_object() {
+        fail invalid_release("malformed release JSON: not an object")
+    }
+    if json_bool(root.clone(), "draft", false) || json_bool(root.clone(), "prerelease", false) {
+        return CheckOutcome { candidate: .None }
+    }
+    let tag = match json_str(root.clone(), "tag_name") {
+        .Some(t) => t
+        .None => fail invalid_release("release is missing `tag_name`")
+    }
+    if !is_stable_tag_shape(tag) {
+        fail invalid_release("release tag is not a stable vMAJOR.MINOR.PATCH version")
+    }
+    let version = parse_version(tag.clone())?
+    match compare_versions(version, current) {
+        .Less | .Equal => return CheckOutcome { candidate: .None }
+        .Greater => ()
+    }
+    let html_url = match json_str(root.clone(), "html_url") {
+        .Some(u) => u
+        .None => fail invalid_release("release is missing `html_url`")
+    }
+    if !is_allowed_github_url(html_url.clone()) {
+        fail invalid_release("release `html_url` is not an allowed GitHub URL")
+    }
+    if !is_valid_release_html_url(html_url.clone()) {
+        fail invalid_release("release `html_url` does not point to BloodTerm releases")
+    }
+    let asset_name = payload_asset_name(version)
+    let assets = json_assets_of(root.clone())
+    let asset = match find_release_asset(assets.clone(), asset_name.clone()) {
+        .Some(a) => a
+        .None => fail err(.AssetNotFound, "release asset not found: `$asset_name`")
+    }
+    let asset_url = asset_download_url(asset.clone())?
+    let checksums_asset = match find_release_asset(assets.clone(), CHECKSUMS_ASSET.clone()) {
+        .Some(a) => a
+        .None => fail err(.AssetNotFound, "release asset not found: `${CHECKSUMS_ASSET}`")
+    }
+    let checksums_url = asset_download_url(checksums_asset)?
+    let sig_asset = match find_release_asset(assets.clone(), CHECKSUMS_SIGNATURE_ASSET.clone()) {
+        .Some(a) => a
+        .None => fail err(.AssetNotFound, "release asset not found: `${CHECKSUMS_SIGNATURE_ASSET}`")
+    }
+    let sig_url = asset_download_url(sig_asset)?
+    let size = asset_size(asset)
+    let raw_notes = json_str(root.clone(), "body") ?? ""
+    let notes = clean_text(raw_notes, NOTES_MAX_BYTES, true)
+    CheckOutcome {
+        candidate: .Some(Candidate {
+            version: version.to_string(),
+            tag: tag.clone(),
+            notes,
+            html_url: html_url.clone(),
+            asset_name,
+            asset_url,
+            checksums_url,
+            checksums_signature_url: sig_url,
+            size,
+        }),
+    }
+}
+
+/// Pure metadata check: parses `current_version` then evaluates `api_body` (raw API JSON bytes).
+/// Fails `InvalidRelease` for a bad current version or malformed metadata; never touches the network.
+pub fn check_release_metadata(current_version: str, api_body: [u8]) -> CheckOutcome fails { UpdateError } {
+    let current = current_version_parsed(current_version)?
+    evaluate_release(current, api_body)?
+}
+
+/// Checks GitHub's latest release for an update over [`HttpTransport`].
+///
+/// Order (mirrors CppTerm `checkForUpdate`): validate `api_url` (`InvalidUrl`), parse
+/// `current_version` (`InvalidRelease`), require [`platform_supported`] (`UnsupportedPlatform`),
+/// GET the API with `Accept: application/vnd.github+json` capped at [`API_MAX_BYTES`] with a
+/// [`METADATA_TIMEOUT_SECS`] timeout, then evaluate the JSON ([`evaluate_release`]).
+///
+/// The caller records `last_checked_unix` when this returns `Ok` or fails with a completed-API
+/// kind ([`error_is_completed_api`]).
+pub fn check_for_update(current_version: str, api_url: str) -> CheckOutcome needs { HttpTransport } fails { UpdateError } {
+    if !is_valid_api_url(api_url.clone()) {
+        fail invalid_url()
+    }
+    let current = current_version_parsed(current_version)?
+    if !platform_supported() {
+        fail unsupported_platform()
+    }
+    let body = HttpTransport.get(api_url, GITHUB_ACCEPT.clone(), API_MAX_BYTES, METADATA_TIMEOUT_SECS)?
+    evaluate_release(current, body.view_of())?
+}
+
+/// Loads `updater-state.json`, stores `last_checked_unix = now_unix` and saves (save failures are
+/// ignored: a failed timestamp write must not fail the check).
+priv fn record_checked_state(state_path: str, now_unix: i64) needs { std.sys.Fs } {
+    let st = load_state(state_path.clone())
+    record_checked(mut st, now_unix)
+    let _ = try {
+        save_state(state_path, st)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// [`check_for_update`] plus the throttle bookkeeping from the release contract: `last_checked_unix`
+/// is recorded as `now_unix` on every `Ok` outcome **and** on completed API errors
+/// ([`error_is_completed_api`]: `InvalidRelease`, `AssetNotFound`, `InvalidUrl`, `TooLarge`);
+/// transport/offline/rate-limit errors leave the state file untouched. The state save is
+/// best-effort (failures ignored) and the same error is re-raised to the caller.
+///
+/// Callers run this for automatic checks only when the vault is unlocked and
+/// [`check_due`] is `true`; manual checks call it directly (throttle ignored).
+pub fn check_for_update_recorded(
+    current_version: str,
+    api_url: str,
+    state_path: str,
+    now_unix: i64,
+) -> CheckOutcome needs { std.sys.Fs, HttpTransport } fails { UpdateError } {
+    let res: Result<CheckOutcome, UpdateError> = try {
+        Result.Ok(check_for_update(current_version, api_url)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(outcome) => {
+            record_checked_state(state_path, now_unix)
+            outcome
+        }
+        .Err(e) => {
+            if error_is_completed_api(e.kind.clone()) {
+                record_checked_state(state_path, now_unix)
+            }
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA256SUMS.txt
+// ---------------------------------------------------------------------------
+
+priv const CHECKSUMS_LINE_MIN: u64 = 67u64
+priv const CHECKSUMS_LINE_MAX: u64 = 512u64
+
+/// `parseChecksums`: parses a `SHA256SUMS.txt` manifest.
+///
+/// Each non-empty line (CRLF tolerated; `\r` before `\n` stripped) is `67..=512` bytes:
+/// 64 lowercase hex digest, `"  "` (or `" *"`), then a nonempty filename without control
+/// characters (`< 0x20` or `0x7F`). Duplicate filenames are rejected. Any violation fails
+/// `InvalidChecksumFormat`.
+pub fn parse_checksums(text: str) -> Vec<ChecksumEntry> fails { UpdateError } {
+    let entries: Vec<ChecksumEntry> = []
+    let total = text.len()
+    let pos = 0u64
+    while pos <= total {
+        let nl = match (try text.find_from("\n", pos)) {
+            .Ok(i) => i
+            .Err(_) => total
+        }
+        let line_end = if nl > pos && text.byte(nl - 1u64) == 13u8 {
+            nl - 1u64
+        } else {
+            nl
+        }
+        let line_len = line_end - pos
+        if line_len > 0u64 {
+            if line_len < CHECKSUMS_LINE_MIN || line_len > CHECKSUMS_LINE_MAX {
+                fail invalid_checksum()
+            }
+            for i in 0..64u64 {
+                let c = text.byte(pos + i)
+                if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                    fail invalid_checksum()
+                }
+            }
+            let sep0 = text.byte(pos + 64u64)
+            let sep1 = text.byte(pos + 65u64)
+            if !(sep0 == ' ' && (sep1 == ' ' || sep1 == '*')) {
+                fail invalid_checksum()
+            }
+            let name_start = pos + 66u64
+            let i = name_start
+            while i < line_end {
+                let c = text.byte(i)
+                if c < 0x20u8 || c == 0x7Fu8 {
+                    fail invalid_checksum()
+                }
+                i += 1u64
+            }
+            let filename = text[name_start..line_end].clone()
+            for j in 0..entries.len() {
+                if entries[j].filename == filename {
+                    fail invalid_checksum()
+                }
+            }
+            entries.push(ChecksumEntry { filename, digest_hex: text[pos..(pos + 64u64)].clone() })
+        }
+        if nl == total {
+            break
+        }
+        pos = nl + 1u64
+    }
+    entries
+}
+
+/// `parseChecksums` over raw bytes: non-UTF-8 bytes fail `InvalidChecksumFormat` before parsing.
+pub fn parse_checksums_bytes(bytes: [u8]) -> Vec<ChecksumEntry> fails { UpdateError } {
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(t) => t
+        .Err(_) => fail invalid_checksum()
+    }
+    parse_checksums(text)?
+}
+
+/// Digest hex for the exact `filename` entry, or `.None` when the manifest has no such line.
+pub fn checksum_lookup(entries: [ChecksumEntry], filename: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].filename == filename {
+            return .Some(entries[i].digest_hex.clone())
+        }
+    }
+    .None
+}

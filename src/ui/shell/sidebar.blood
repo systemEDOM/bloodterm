@@ -1,0 +1,296 @@
+/// Replica sidebar chrome (split from `shell.blood`; mirrors CppTerm `src/ui/shell.cpp:127-261`):
+/// the 292 px sidebar frame with its 1 px right hairline, brand header (Blood mark, wordmark,
+/// byline, collapse button), search trigger, hosts header ("Hosts · N" + "New host") and the
+/// filter chips row. The host list itself lives in `shell/host_list.blood`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Sidebar (292 incl. 1px right hairline)
+// ---------------------------------------------------------------------------
+
+fn rep_sidebar(s: RepState, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let has_hosts = !s.hosts.is_empty()
+    v.row("rep-sidebar", ui.Box {
+        w: .Fixed(theme.SIDEBAR_W),
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(tsb.bg) }),
+    }) { mut v =>
+        v.col("sb-col", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            rep_sb_header(tsb, mut v)
+            rep_sb_search(tsb, mut v)
+            rep_gap_h(mut v, "sb-gap-hosts", 10.0)
+            rep_sb_hosts_header(s.hosts.len(), tsb, mut v)
+            if has_hosts {
+                rep_sb_chips(s, tsb, mut v)
+            }
+            let (items, shown) = rep_sb_items(s, 0u64)
+            if !has_hosts {
+                rep_sb_empty_hosts(tsb, mut v)
+            } else if shown == 0u64 {
+                rep_sb_filter_empty(tsb, mut v)
+            } else {
+                rep_sb_list(s, items, mut v)
+            }
+            rep_sb_footer(has_hosts && shown > 0u64, s.overlay, tsb, mut v)
+        }
+        v.rect("sb-hairline", ui.Box {
+            w: .Fixed(1.0),
+            h: .Fill,
+            style: v.style(ui.Style { bg: .Some(rep_flat(tsb.hairline, tsb.bg)) }),
+        })
+    }
+}
+
+// Brand header (y 0..54): mark 28 at (14, 13), "BloodTerm" BRAND at (50, 16), "by OmSoft"
+// LABEL at (50 + brandW + 5, 19), collapse iconBtn 30x30 at (254, 12).
+fn rep_sb_header(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let word = "BloodTerm"
+    let brand_w = v.measure_text(word, theme.brand())
+    v.row("sb-head", ui.Box {
+        w: .Fixed(291.0),
+        h: .Fixed(54.0),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 14.0,
+            top: 0.0,
+            right: 7.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        v.col("sb-mark", ui.Box {
+            w: .Fixed(28.0),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 13.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            // Blood mark: loop in the official mark red (`brand`), cursor bar in ink (`text`).
+            rep_brand_mark(mut v, "bm", 28.0, tsb.brand, tsb.text)
+        }
+        rep_gap_w(mut v, "sb-head-g1", 8.0)
+        v.col("sb-word", ui.Box {
+            w: .Fixed(brand_w + 1.0),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 16.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_hug(mut v, "wt", word, theme.brand(), tsb.text, .Left)
+        }
+        // 8 + 1 (box slack) + 4 = 13 px between the mark and the byline, so the byline sits at
+        // x = 50 + brandW + 5 like CppTerm's `drawTextAt` advance.
+        rep_gap_w(mut v, "sb-head-g2", 4.0)
+        v.col("sb-by", ui.Box {
+            w: .Fixed(90.0),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 19.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "by", "by OmSoft", theme.label(), tsb.muted, .Left, 90.0)
+        }
+        v.space()
+        v.col("sb-collapse", ui.Box {
+            w: .Fixed(30.0),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 12.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon_btn(
+                mut v,
+                "collapse-sidebar",
+                .PanelLeft,
+                30.0,
+                30.0,
+                .Ghost,
+                tsb,
+                17.0,
+                tsb.bg,
+                move .Some(.Cmd("collapse-sidebar")),
+            )
+        }
+    }
+}
+
+// Search trigger (14, 54, 264, 36) radius 6: input_bg + hairline, Search 15 at x+10,
+// "Search or connect…" BODY faint at x+33 (ellipsis), kbd "Ctrl K" right at right-10.
+fn rep_sb_search(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    v.row("sb-search-row", ui.Box {
+        w: .Fixed(291.0),
+        h: .Fixed(36.0),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: 14.0,
+            top: 0.0,
+            right: 13.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        v.row("search-trigger", ui.Box {
+            w: .Fixed(264.0),
+            h: .Fixed(36.0),
+            gap: 0.0,
+            align: .Center,
+            style: v.style(ui.Style {
+                bg: .Some(tsb.input_bg),
+                hover_bg: .Some(tsb.raised),
+                pressed_bg: .Some(tsb.press),
+                radius: theme.R_SM,
+                border_w: 1.0,
+                border: .Some(rep_flat(tsb.hairline, tsb.input_bg)),
+                hover_border: .Some(rep_flat(tsb.hairline, tsb.raised)),
+                pressed_border: .Some(rep_flat(tsb.hairline, tsb.press)),
+            }),
+        }) { mut v =>
+            v.on_click(.Cmd("search-trigger"))
+            rep_gap_w(mut v, "s0", 10.0)
+            rep_icon(mut v, "s-ico", .Search, 15.0, tsb.muted)
+            rep_gap_w(mut v, "s1", 8.0)
+            rep_label_w(mut v, "s-ph", "Search or connect…", theme.body(), tsb.faint, .Left, 163.0)
+            v.space()
+            rep_kbd(mut v, "s-kbd", "Ctrl K", tsb)
+            rep_gap_w(mut v, "s2", 10.0)
+        }
+    }
+}
+
+// "Hosts · N" LABEL muted at (14, 100, 160, 28); row is 36 tall so the next block starts at 136.
+// A small Primary "New host" button sits at the right edge once hosts exist.
+fn rep_sb_hosts_header(host_count: u64, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    v.row("sb-hosts", ui.Box {
+        w: .Fixed(291.0),
+        h: .Fixed(36.0),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 14.0,
+            top: 0.0,
+            right: 9.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        v.col("sb-hosts-label", ui.Box {
+            w: .Fixed(160.0),
+            h: .Fixed(28.0),
+            gap: 0.0,
+            justify: .Center,
+            // CppTerm's text baseline carries a +0.5 px optical nudge the engine omits.
+            pad: ui.Insets {
+                left: 0.0,
+                top: 1.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "hl", "Hosts · ${host_count}", theme.label(), tsb.muted, .Left, 160.0)
+        }
+        if host_count > 0u64 {
+            v.space()
+            let bw = rep_btn_w(mut v, "New host", true, true)
+            rep_btn(
+                mut v,
+                "new-host",
+                "New host",
+                .Primary,
+                tsb,
+                true,
+                true,
+                .Some(.Plus),
+                14.0,
+                .Center,
+                tsb.bg,
+                bw,
+                move .Some(.Cmd("new-host")),
+            )
+        }
+    }
+}
+
+// Filter chips (only when hosts exist): All, Favorites, then every group in data order. Wrap at
+// maxX = 278 with 6 px gaps and 30 px row pitch; the block ends 10 px under the last row.
+fn rep_sb_chips(s: RepState, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let ids: Vec<str> = ["filter:all", "filter:fav"]
+    let labels: Vec<str> = ["All", "Favorites"]
+    let sels: Vec<bool> = [s.sidebar_filter == 0u8, s.sidebar_filter == 1u8]
+    for gi in 0..s.groups.len() {
+        let g = s.groups[gi]
+        ids.push("filter:g:${g.id}")
+        labels.push(g.name.clone())
+        sels.push(s.sidebar_filter == 2u8 && s.sidebar_filter_group == g.id)
+    }
+    let widths: Vec<f32> = []
+    for i in 0..labels.len() {
+        widths.push(rep_chip_w(mut v, labels[i].clone()))
+    }
+    let row_of: Vec<u64> = []
+    let last_row = 0u64
+    let cx = 14.0
+    for i in 0..labels.len() {
+        let cw = widths[i]
+        if cx + cw > 278.0 && cx > 14.0 {
+            last_row += 1u64
+            cx = 14.0
+        }
+        row_of.push(last_row)
+        cx += cw + 6.0
+        if cx > 278.0 {
+            last_row += 1u64
+            cx = 14.0
+        }
+    }
+    for r in 0..=last_row {
+        v.row("sb-chips-${r}", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fixed(24.0),
+            gap: 6.0,
+            align: .Center,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            for i in 0..labels.len() {
+                if row_of[i] == r {
+                    rep_filter_chip(
+                        mut v,
+                        "chip-${i}",
+                        labels[i].clone(),
+                        sels[i],
+                        tsb,
+                        tsb.bg,
+                        widths[i],
+                        .Cmd(ids[i].clone()),
+                    )
+                }
+            }
+        }
+        rep_gap_h(mut v, "sb-chips-gap-${r}", 6.0)
+    }
+    rep_gap_h(mut v, "sb-chips-bottom", 4.0)
+}

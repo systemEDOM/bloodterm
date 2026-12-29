@@ -1,0 +1,822 @@
+/// Replica Import / export overlay - import stage (split from import_export.blood): file
+/// pick (`fileOptionCard`/`importPickBody`), preview conflict card + table
+/// (`drawPreviewTable`/`importPreviewBody`) and Import complete (`importDoneBody`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Import: pick a file (`fileOptionCard` 431-459, `importPickBody` 461-538)
+// ---------------------------------------------------------------------------
+
+fn rep_iev_file_card(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    cmd: str,
+    card_w: f32,
+    card_h: f32,
+    is_plain: bool,
+    file_name: str,
+    meta: str,
+    selected: bool,
+    t: theme.Palette,
+) {
+    // Card fill over the opaque dialog panel: selected = accent_soft, else raised.
+    let sel_bg = rep_flat(t.accent_soft, t.panel)
+    let bg = if selected {
+        sel_bg
+    } else {
+        t.raised
+    }
+    let hover_bg = if selected {
+        rep_over(t.accent, sel_bg, 0.18)
+    } else {
+        rep_flat(t.hover, t.raised)
+    }
+    let press_bg = if selected {
+        rep_flat(t.press, t.panel)
+    } else {
+        rep_flat(t.press, t.raised)
+    }
+    let border = if selected {
+        rep_flat(t.accent_line, sel_bg)
+    } else {
+        rep_flat(t.hairline, t.raised)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(press_bg),
+        border_w: 1.0,
+        border: .Some(border),
+        radius: theme.R_MD,
+    })
+    let badge = if is_plain {
+        "Plain text"
+    } else {
+        "Encrypted"
+    }
+    let tone: RepBadgeTone = if is_plain {
+        .Danger
+    } else {
+        .Success
+    }
+    let bw = rep_badge_w(mut v, badge)
+    let rw = card_w - 24.0
+    // Name column: fx = r.x + 12 + 16 + 8 + 15 + 8 = r.x + 59; ends 8 px before the badge.
+    let fw = rw - (16.0 + 8.0 + 15.0 + 8.0) - 8.0 - bw
+    let fi_col = if selected {
+        t.accent_text
+    } else {
+        t.muted
+    }
+    v.col(key, ui.Box {
+        w: .Fixed(card_w),
+        h: .Fixed(card_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 12.0,
+            top: 12.0,
+            right: 12.0,
+            bottom: 0.0,
+        },
+        style: st,
+    }) { mut v =>
+        v.row("l1", ui.Box {
+            w: .Fixed(rw),
+            h: .Fixed(20.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            rep_radio_dot(mut v, "rd", selected, 16.0, t, bg)
+            rep_gap_w(mut v, "g0", 8.0)
+            rep_icon(mut v, "fi", .FileText, 15.0, fi_col)
+            rep_gap_w(mut v, "g1", 8.0)
+            rep_iev_label_row(mut v, "name", file_name, theme.mono_micro(), t.text, .Left, fw, 20.0)
+            rep_gap_w(mut v, "g2", 8.0)
+            rep_badge(mut v, "badge", badge, tone, t, bg, bw)
+        }
+        rep_gap_h(mut v, "g3", 5.0)
+        rep_iev_label_row(mut v, "meta", meta, theme.small(), t.muted, .Left, rw, 17.0)
+    }
+    v.on_click(.Cmd(cmd.clone()))
+}
+
+fn rep_iev_import_pick(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let enc = s.ie.import_file == 0u8
+    rep_form_section(mut v, "ie-sec-file", "Choose a file", cw, t)
+    let card_w = (cw - 10.0) * 0.5
+    let card_h = 12.0 + 20.0 + 5.0 + 17.0 + 12.0
+    v.row("ie-files", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 10.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_file_card(
+            mut v,
+            "fc-enc",
+            "ie:file-encrypted",
+            card_w,
+            card_h,
+            false,
+            REP_IEV_FILE_ENC,
+            REP_IEV_META_ENC,
+            enc,
+            t,
+        )
+        rep_iev_file_card(
+            mut v,
+            "fc-plain",
+            "ie:file-plain",
+            card_w,
+            card_h,
+            true,
+            REP_IEV_FILE_PLAIN,
+            REP_IEV_META_PLAIN,
+            !enc,
+            t,
+        )
+    }
+    if enc {
+        rep_iev_field(
+            mut v,
+            "imp-pw",
+            "ie:import-pw",
+            "Export password",
+            s.ie.import_pw,
+            "Password used when exporting",
+            s.ie.import_error,
+            "",
+            cw,
+            t,
+            true,
+        )
+        // Demo hint row (h 20): "Demo build — use" + kbd "demo" + rest, 7 px gaps.
+        let a = "Demo build — use"
+        let aw = v.measure_text(a, theme.small())
+        let kw = rep_kbd_w(mut v, "demo")
+        let rest_w = std.num.max<f32>(0.0, cw - aw - 7.0 - kw - 7.0)
+        v.row("ie-demo-hint", ui.Box {
+            w: .Fixed(cw),
+            h: .Fixed(20.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            rep_label_hug(mut v, "a", a, theme.small(), t.muted, .Left)
+            rep_gap_w(mut v, "g0", 7.0)
+            rep_kbd(mut v, "demo-kbd", "demo", t)
+            rep_gap_w(mut v, "g1", 7.0)
+            v.row("rest", ui.Box {
+                w: .Fixed(rest_w),
+                h: .Fixed(20.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(
+                    mut v,
+                    "c",
+                    "as the export password. Any other value fails to decrypt.",
+                    theme.small(),
+                    t.muted,
+                    .Left,
+                    rest_w,
+                )
+            }
+        }
+    } else {
+        let _ = rep_note(
+            mut v,
+            "ie-plain-note",
+            .Warning,
+            .Warning,
+            "This file isn't encrypted",
+            "Anyone who can open it can read its contents. Preview still lets you pick what to import — no password is needed.",
+            cw,
+            t,
+            t.panel,
+        )
+    }
+    let _ = rep_note(
+        mut v,
+        "ie-info-note",
+        .Info,
+        .ShieldCheck,
+        "Nothing changes until you confirm",
+        "Preview first: you'll see every new, replaced, skipped or conflicting item before anything is written to your vault.",
+        cw,
+        t,
+        t.panel,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Import preview (`drawPreviewTable` 555-618, `importPreviewBody` 620-753)
+// ---------------------------------------------------------------------------
+
+fn rep_iev_table_count(mut v: ui.View<RepMsg>, key: str, n: u64, w: f32, zero_dash: bool, t: theme.Palette) {
+    if n == 0u64 {
+        if zero_dash {
+            rep_label_w(mut v, key, "—", theme.small(), t.faint, .Left, w)
+        } else {
+            rep_label_w(mut v, key, "0", theme.mono_micro(), t.faint, .Left, w)
+        }
+    } else {
+        rep_label_w(mut v, key, "${n}", theme.mono_medium(), t.text, .Left, w)
+    }
+}
+
+fn rep_iev_table_row(
+    mut v: ui.View<RepMsg>,
+    i: u64,
+    icon: RepIcon,
+    name: str,
+    nw: u64,
+    rp: u64,
+    sk: u64,
+    cf: u64,
+    cw: f32,
+    t: theme.Palette,
+) {
+    let conflict = cf > 0u64
+    let row_bg = if conflict {
+        rep_over(t.danger, t.panel, 0.10)
+    } else {
+        t.panel
+    }
+    let bg: Option<ui.Color> = if conflict {
+        .Some(row_bg)
+    } else {
+        .None
+    }
+    let rule_col = rep_flat(t.hairline_soft, row_bg)
+    let name_col = if conflict {
+        t.danger_text
+    } else {
+        t.muted
+    }
+    v.stack("trow-${i}", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(42.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg }),
+    }) { mut v =>
+        v.row("tr", ui.Box {
+            w: .Fixed(cw),
+            h: .Fixed(42.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon(mut v, "ic", icon, 15.0, name_col)
+            rep_gap_w(mut v, "g0", 8.0)
+            rep_label_w(mut v, "name", name, theme.body_medium(), t.text, .Left, 449.0)
+            rep_gap_w(mut v, "g1", 8.0)
+            rep_iev_table_count(mut v, "c-new", nw, 70.0, false, t)
+            rep_gap_w(mut v, "g2", 8.0)
+            rep_iev_table_count(mut v, "c-rep", rp, 70.0, true, t)
+            rep_gap_w(mut v, "g3", 8.0)
+            rep_iev_table_count(mut v, "c-skip", sk, 56.0, true, t)
+            rep_gap_w(mut v, "g4", 8.0)
+            if conflict {
+                let lbl = "${cf} conflict"
+                let bw = rep_badge_w(mut v, lbl.clone())
+                rep_badge(mut v, "c-cf", lbl.clone(), .Danger, t, row_bg, bw)
+            } else {
+                rep_iev_table_count(mut v, "c-cf", 0u64, 128.0, true, t)
+            }
+        }
+        if i < 4u64 {
+            v.col("rule-col", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(42.0),
+                gap: 0.0,
+                justify: .End,
+            }) { mut v =>
+                v.rect("rule", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rule_col) }),
+                })
+            }
+        }
+    }
+}
+
+fn rep_iev_preview_table(mut v: ui.View<RepMsg>, cw: f32, t: theme.Palette) {
+    let table_h = 32.0 + 5.0 * 42.0
+    let rule_col = rep_flat(t.hairline_soft, t.panel)
+    let st = v.style(ui.Style {
+        bg: .None,
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline, t.panel)),
+        clip_children: true,
+    })
+    let head_rule = v.style(ui.Style { bg: .Some(rule_col) })
+    let head_st = v.style(ui.Style { bg: .Some(t.raised) })
+    v.col("ie-table", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(table_h),
+        gap: 0.0,
+        align: .Start,
+        style: st,
+    }) { mut v =>
+        v.stack("thead", ui.Box {
+            w: .Fixed(cw),
+            h: .Fixed(32.0),
+            gap: 0.0,
+            style: head_st,
+        }) { mut v =>
+            v.row("thr", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(32.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 12.0,
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_gap_w(mut v, "g0", 31.0)
+                rep_label_w(mut v, "c-item", "Item", theme.label(), t.muted, .Left, 441.0)
+                rep_gap_w(mut v, "g1", 8.0)
+                rep_label_w(mut v, "c-new", "New", theme.label(), t.muted, .Left, 70.0)
+                rep_gap_w(mut v, "g2", 8.0)
+                rep_label_w(mut v, "c-rep", "Replace", theme.label(), t.muted, .Left, 70.0)
+                rep_gap_w(mut v, "g3", 8.0)
+                rep_label_w(mut v, "c-skip", "Skip", theme.label(), t.muted, .Left, 56.0)
+                rep_gap_w(mut v, "g4", 8.0)
+                rep_label_w(mut v, "c-cf", "Conflict", theme.label(), t.muted, .Left, 128.0)
+            }
+            v.col("th-rule-col", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(32.0),
+                gap: 0.0,
+                justify: .End,
+            }) { mut v =>
+                v.rect("th-rule", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Fixed(1.0),
+                    style: head_rule,
+                })
+            }
+        }
+        rep_iev_table_row(mut v, 0u64, .Server, "Hosts", 3u64, 1u64, 0u64, 0u64, cw, t)
+        rep_iev_table_row(mut v, 1u64, .Key, "SSH keys", 2u64, 0u64, 1u64, 0u64, cw, t)
+        rep_iev_table_row(mut v, 2u64, .ShieldCheck, "Known hosts", 2u64, 0u64, 0u64, 1u64, cw, t)
+        rep_iev_table_row(mut v, 3u64, .Snippets, "Snippets", 1u64, 1u64, 1u64, 0u64, cw, t)
+        rep_iev_table_row(mut v, 4u64, .Forward, "Port forwards", 1u64, 0u64, 2u64, 0u64, cw, t)
+    }
+}
+
+fn rep_iev_import_preview(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let enc = s.ie.import_file == 0u8
+    let file_name = if enc {
+        REP_IEV_FILE_ENC
+    } else {
+        REP_IEV_FILE_PLAIN
+    }
+    let meta = if enc {
+        REP_IEV_META_ENC
+    } else {
+        REP_IEV_META_PLAIN
+    }
+
+    // 1. File summary card (h 54): FileText 16 accent_text at +10, name MONO_MICRO + meta
+    // SMALL muted at x+35, "Change file" Subtle small (28 h) right inset 10 -> ie:import-back.
+    let change_w = rep_btn_w(mut v, "Change file", true, false)
+    let sum_col_w = std.num.max<f32>(0.0, cw - 55.0 - change_w)
+    let sum_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.raised)),
+    })
+    v.row("ie-fsum", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(54.0),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 10.0,
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+        },
+        style: sum_st,
+    }) { mut v =>
+        v.col("ic-col", ui.Box {
+            w: .Fixed(16.0),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 19.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon(mut v, "ic", .FileText, 16.0, t.accent_text)
+        }
+        rep_gap_w(mut v, "g0", 9.0)
+        v.col("txt", ui.Box {
+            w: .Fixed(sum_col_w),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            align: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 10.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_iev_label_row(mut v, "name", file_name, theme.mono_micro(), t.text, .Left, sum_col_w, 16.0)
+            rep_gap_h(mut v, "ng", 1.0)
+            rep_iev_label_row(mut v, "meta", meta, theme.small(), t.muted, .Left, sum_col_w, 17.0)
+        }
+        rep_gap_w(mut v, "g1", 10.0)
+        v.col("btn-col", ui.Box {
+            w: .Fixed(change_w),
+            h: .Fixed(54.0),
+            gap: 0.0,
+            align: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 13.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "ie-change-file",
+                "Change file",
+                .Subtle,
+                t,
+                true,
+                true,
+                .None,
+                14.0,
+                .Center,
+                t.raised,
+                change_w,
+                .Some(.Cmd("ie:import-back")),
+            )
+        }
+    }
+
+    // 2. Preview section.
+    rep_form_section(mut v, "ie-sec-prev", "Preview", cw, t)
+
+    // 3. Host-key conflict card (danger_soft fill, danger@45% border, pad 13).
+    let inner_w = cw - 26.0
+    let desc = "The file trusts a different host key for this server than your vault does. Importing it blindly would replace a trusted server identity."
+    let desc_h = rep_wrap_h(mut v, desc, theme.small(), inner_w)
+    let fp_card_h = 9.0 + 17.0 + 4.0 + 17.0 + 9.0
+    let sw_label = "Keep my trusted key and skip the imported one"
+    let sw_help = "Recommended. The ci-runner-03 entry in the file is ignored; your trusted fingerprint stays in place."
+    let sw_h = rep_switch_row_h(mut v, sw_help, inner_w)
+    let card_h = 13.0 + 20.0 + 10.0 + desc_h + 10.0 + fp_card_h + 10.0 + sw_h + 13.0
+    let card_bg = rep_flat(t.danger_soft, t.panel)
+    let conflict_st = v.style(ui.Style {
+        bg: .Some(card_bg),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_over(t.danger, card_bg, 0.45)),
+    })
+    let badge_lbl = "Needs a decision"
+    let bw = rep_badge_w(mut v, badge_lbl)
+    let title_w = inner_w - 16.0 - 8.0 - bw - 8.0
+    let fp_w = inner_w - 18.0 - 88.0 - 8.0
+    let fp_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.panel)),
+    })
+    v.col("ie-conflict", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.all(13.0),
+        style: conflict_st,
+    }) { mut v =>
+        v.row("hd", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(20.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            rep_icon(mut v, "wi", .Warning, 16.0, t.danger_text)
+            rep_gap_w(mut v, "g0", 8.0)
+            rep_label_w(
+                mut v,
+                "title",
+                "Host key conflict · ci-runner-03:22",
+                theme.body_semi(),
+                t.danger_text,
+                .Left,
+                title_w,
+            )
+            rep_gap_w(mut v, "g1", 8.0)
+            rep_badge(mut v, "badge", badge_lbl, .Danger, t, card_bg, bw)
+        }
+        rep_gap_h(mut v, "g-desc", 10.0)
+        rep_iev_wrap(mut v, "desc", desc, theme.small(), t.text_soft, inner_w)
+        rep_gap_h(mut v, "g-fp", 10.0)
+        v.col("fp-card", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(fp_card_h),
+            gap: 0.0,
+            align: .Start,
+            pad: ui.Insets.all(9.0),
+            style: fp_st,
+        }) { mut v =>
+            v.row("fp1", ui.Box {
+                w: .Fixed(inner_w - 18.0),
+                h: .Fixed(17.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_iev_label_row(mut v, "lab", "This device", theme.small(), t.muted, .Left, 88.0, 17.0)
+                rep_gap_w(mut v, "g0", 8.0)
+                rep_label_w(mut v, "fp", REP_IEV_FP_DEVICE, theme.mono_micro(), t.text_soft, .Left, fp_w)
+            }
+            rep_gap_h(mut v, "fg", 4.0)
+            v.row("fp2", ui.Box {
+                w: .Fixed(inner_w - 18.0),
+                h: .Fixed(17.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_iev_label_row(mut v, "lab", "In the file", theme.small(), t.muted, .Left, 88.0, 17.0)
+                rep_gap_w(mut v, "g0", 8.0)
+                rep_label_w(mut v, "fp", REP_IEV_FP_FILE, theme.mono_micro(), t.danger_text, .Left, fp_w)
+            }
+        }
+        rep_gap_h(mut v, "g-sw", 10.0)
+        let _ = rep_switch_row(
+            mut v,
+            "ie-conflict-keep",
+            sw_label,
+            sw_help,
+            inner_w,
+            s.ie.import_conflict_keep,
+            true,
+            t,
+            card_bg,
+            .Some(.Cmd("ie:conflict-keep")),
+        )
+    }
+
+    // 4. Preview table (32 header + 5 x 42 rows).
+    rep_iev_preview_table(mut v, cw, t)
+
+    // 5. Summary lines.
+    rep_iev_wrap(
+        mut v,
+        "ie-prev-sum",
+        "16 items in the file · 4 identical items skipped · 11 will be applied",
+        theme.small(),
+        t.muted,
+        cw,
+    )
+    if !s.ie.import_conflict_keep {
+        rep_iev_wrap(
+            mut v,
+            "ie-prev-block",
+            "Resolve the host key conflict above to enable importing.",
+            theme.small(),
+            t.danger_text,
+            cw,
+        )
+    }
+
+    // 6. Local-only note.
+    let _ = rep_note(
+        mut v,
+        "ie-prev-note",
+        .Info,
+        .ShieldCheck,
+        "Local-only items are kept",
+        "Anything already in this vault that isn't in the file — other hosts, keys, snippets, forward rules and every setting — stays exactly as it is.",
+        cw,
+        t,
+        t.panel,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Import done (`importDoneBody`, ie.cpp:759-865); gap 14, pad 18, no footer
+// ---------------------------------------------------------------------------
+
+struct RepIevResultLine {
+    icon: RepIcon = .Server,
+    label: str = "",
+    detail: str = "",
+    accent: bool = false,
+}
+
+fn rep_iev_import_done(s: RepState, t: theme.Palette, cw: f32, mut v: ui.View<RepMsg>) {
+    let enc = s.ie.import_file == 0u8
+    let file_name = if enc {
+        REP_IEV_FILE_ENC
+    } else {
+        REP_IEV_FILE_PLAIN
+    }
+    let applied = s.ie.import_report.hosts_added + s.ie.import_report.hosts_replaced
+        + s.ie.import_report.keys_added + s.ie.import_report.known_added + s.ie.import_report.snippets_added
+        + s.ie.import_report.snippets_replaced + s.ie.import_report.forwards_added
+
+    // 1. Header row.
+    rep_iev_success_header(mut v, "imp-done", "Import complete", "${applied} items applied from ${file_name}", cw, t)
+
+    // 2. Results card (raised, hairline_soft border, pad 12; rows pad 7 top/bottom).
+    let lines: Vec<RepIevResultLine> = []
+    lines.push(RepIevResultLine {
+        icon: .Server,
+        label: "Hosts",
+        detail: "3 added · 1 replaced · kept every other host",
+        accent: false,
+    })
+    lines.push(RepIevResultLine {
+        icon: .Key,
+        label: "SSH keys",
+        detail: "2 added · 1 identical skipped",
+        accent: false,
+    })
+    lines.push(RepIevResultLine {
+        icon: .ShieldCheck,
+        label: "Known hosts",
+        detail: "2 added · ci-runner-03 kept this device's trusted key",
+        accent: true,
+    })
+    lines.push(RepIevResultLine {
+        icon: .Snippets,
+        label: "Snippets",
+        detail: "1 added · 1 replaced · 1 identical skipped",
+        accent: false,
+    })
+    lines.push(RepIevResultLine {
+        icon: .Forward,
+        label: "Port forwards",
+        detail: "1 added · 2 identical skipped",
+        accent: false,
+    })
+    let inner = cw - 24.0
+    let detail_w = std.num.max<f32>(0.0, inner - 26.0 - 9.0 - 126.0 - 9.0)
+    let rows_h = 0.0
+    for i in 0..lines.len() {
+        let dh = rep_wrap_h(mut v, lines[i].detail.clone(), theme.small(), detail_w)
+        rows_h += 7.0 + std.num.max<f32>(26.0, dh) + 7.0
+    }
+    let card_h = 12.0 + rows_h + 12.0
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, t.raised)),
+    })
+    v.col("ie-results", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(card_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.all(12.0),
+        style: card_st,
+    }) { mut v =>
+        for i in 0..lines.len() {
+            let ln = lines[i].clone()
+            let dh = rep_wrap_h(mut v, ln.detail.clone(), theme.small(), detail_w)
+            let content_h = std.num.max<f32>(26.0, dh)
+            let row_h = 7.0 + content_h + 7.0
+            let off = 7.0 + (content_h - 26.0) * 0.5
+            let tile_bg = if ln.accent {
+                rep_flat(t.accent_soft, t.raised)
+            } else {
+                rep_flat(t.success_soft, t.raised)
+            }
+            let ic_col = if ln.accent {
+                t.accent_text
+            } else {
+                t.success_text
+            }
+            let tile_st = v.style(ui.Style {
+                bg: .Some(tile_bg),
+                radius: theme.R_SM,
+            })
+            let dt_off = 7.0 + (content_h - dh) * 0.5
+            v.row("res-${i}", ui.Box {
+                w: .Fixed(inner),
+                h: .Fixed(row_h),
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                v.col("tc", ui.Box {
+                    w: .Fixed(26.0),
+                    h: .Fixed(row_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: off,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    v.row("tile", ui.Box {
+                        w: .Fixed(26.0),
+                        h: .Fixed(26.0),
+                        gap: 0.0,
+                        align: .Center,
+                        justify: .Center,
+                        style: tile_st,
+                    }) { mut v =>
+                        rep_icon(mut v, "ic", ln.icon, 13.0, ic_col)
+                    }
+                }
+                rep_gap_w(mut v, "g0", 9.0)
+                v.col("lc", ui.Box {
+                    w: .Fixed(126.0),
+                    h: .Fixed(row_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: off,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_iev_label_row(mut v, "lbl", ln.label.clone(), theme.body_medium(), t.text, .Left, 126.0, 26.0)
+                }
+                rep_gap_w(mut v, "g1", 9.0)
+                v.col("dc", ui.Box {
+                    w: .Fixed(detail_w),
+                    h: .Fixed(row_h),
+                    gap: 0.0,
+                    align: .Start,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: dt_off,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_iev_wrap(mut v, "d", ln.detail.clone(), theme.small(), t.text_soft, detail_w)
+                }
+            }
+        }
+    }
+
+    // 3. Info note.
+    let _ = rep_note(
+        mut v,
+        "ie-id-note",
+        .Info,
+        .Info,
+        "Local-only items were kept",
+        "Settings, other hosts, keys, snippets and tunnels are unchanged. New hosts are already in your sidebar.",
+        cw,
+        t,
+        t.panel,
+    )
+
+    // 4. Done button (Primary, 34 h, Check 15) -> overlay:close.
+    let done_w = rep_btn_w(mut v, "Done", false, true)
+    v.row("ie-id-done-row", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(34.0),
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_btn(
+            mut v,
+            "id-done",
+            "Done",
+            .Primary,
+            t,
+            true,
+            .Some(.Check),
+            15.0,
+            t.panel,
+            done_w,
+            34.0,
+            .Some(.Cmd("overlay:close")),
+        )
+    }
+}

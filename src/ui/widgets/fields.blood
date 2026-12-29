@@ -1,0 +1,251 @@
+/// Replica shared widgets — single-line field and masking helpers (split from `widgets.blood`;
+/// mirrors CppTerm `src/ui/ui.cpp` `textField`): `RepFieldSpec`, `rep_mask_bullets`,
+/// `rep_cp_vec`, `rep_cp_str`, `rep_mask_edit`, `rep_field` (built on the engine's `View.field`).
+/// `rep_cp_vec` / `rep_cp_str` also serve `widgets/textarea.blood` in the same namespace.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Text field (ui.cpp textField): radius 6, input_bg fill, 1 px hairline border; focused and
+// invalid use 1.5 px (invalid -> danger, focused -> focus); inner pad x 10 / y 8; BODY (or
+// MONO) value in `text`; placeholder `faint` with ellipsis; secure = one "•" per codepoint
+// unless revealed. Built on the engine's single-line field (`View.field`), which owns the
+// caret (1.5 x 18), selection, clipboard and IME; the focused border is driven by the engine's
+// FOCUS paint state (`pressed_border`) and keeps the 1 px width.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct RepFieldSpec {
+    w: f32 = 280.0
+    h: f32 = 34.0
+    mono: bool = false
+    secure: bool = false
+    revealed: bool = false
+    invalid: bool = false
+    enabled: bool = true
+    font: Option<ui.Font> = Option.None
+}
+
+/// One bullet "•" (U+2022) per Unicode scalar of `value`.
+pub fn rep_mask_bullets(value: str) -> str {
+    let b = std.text.Builder.new()
+    for _c: u32 in value.chars() {
+        b.push_scalar(0x2022u32)
+    }
+    b.finish()
+}
+
+fn rep_cp_vec(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+fn rep_cp_str(cps: Vec<u32>) -> str {
+    let b = std.text.Builder.new()
+    for c in cps {
+        b.push_scalar(c)
+    }
+    b.finish()
+}
+
+/// Replays an edit made to the masked bullet display back onto the real secret: untouched
+/// leading/trailing bullets keep their characters and the edited middle (typed or pasted
+/// characters) is spliced in. Same prefix/suffix rule as CppTerm's secure fields.
+pub fn rep_mask_edit(raw: str, edited: str) -> str {
+    let raw_cp = rep_cp_vec(raw)
+    let new_cp = rep_cp_vec(edited)
+    let old_len = raw_cp.len()
+    let new_len = new_cp.len()
+    let pre: u64 = 0u64
+    while pre < old_len && pre < new_len {
+        if new_cp[pre] == 0x2022u32 {
+            pre += 1u64
+        } else {
+            break
+        }
+    }
+    let suf: u64 = 0u64
+    while suf < old_len - pre && suf < new_len - pre {
+        if new_cp[new_len - 1u64 - suf] == 0x2022u32 {
+            suf += 1u64
+        } else {
+            break
+        }
+    }
+    let out: Vec<u32> = []
+    for i in 0..pre {
+        out.push(raw_cp[i])
+    }
+    let ins_end = new_len - suf
+    let j = pre
+    while j < ins_end {
+        out.push(new_cp[j])
+        j += 1u64
+    }
+    for i in 0..suf {
+        out.push(raw_cp[old_len - suf + i])
+    }
+    rep_cp_str(out)
+}
+
+/// Text field wrapper over the engine's single-line field (`View.field`). `value` is the real
+/// (unmasked) value; `send` receives the next real value after an edit (for secure fields the
+/// engine edits bullets and `rep_mask_edit` maps the change back to the secret).
+///
+/// An empty editable engine field displays its `label` argument as hint text in the style
+/// colour, so while `value` is empty this wrapper passes `placeholder` (or `label` when no
+/// placeholder is given) as the hint and tints the text `faint`; a non-empty value uses
+/// `label` as the accessible name and `text` ink. The caret stays `text`-coloured through
+/// `caret_ink`. Focus is shown by the engine's FOCUS paint state (`pressed_border` = focus;
+/// width stays 1 px where CppTerm uses 1.5 px) plus the engine's keyboard focus ring, which
+/// CppTerm does not draw. Disabled fields render the same box as a static row without input.
+pub fn rep_field<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    spec: RepFieldSpec,
+    t: theme.Palette,
+    send: |move str| -> M,
+) {
+    rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, Option<M>.None)
+}
+
+/// Like `rep_field`, plus Enter while this field holds keyboard focus dispatches `move submit`.
+/// CppTerm's window maps Enter inside a focused input to `"submit:" + focus` (`app_qt.h:406-410`),
+/// and the overlay command handlers already own those `submit:*` ids. The binding is focus-owned
+/// (`View.on_key` on the field node), so Enter still activates a focused button elsewhere in the
+/// same form and never leaks to the other fields.
+pub fn rep_field_enter<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    spec: RepFieldSpec,
+    t: theme.Palette,
+    send: |move str| -> M,
+    move submit: M,
+) {
+    rep_field_impl(mut v, key, label, value, placeholder, spec, t, send, .Some(move submit))
+}
+
+priv fn rep_field_impl<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    spec: RepFieldSpec,
+    t: theme.Palette,
+    send: |move str| -> M,
+    move enter: Option<M>,
+) {
+    let font = match spec.font {
+        .Some(f) => f,
+        .None => if spec.mono {
+            theme.mono()
+        } else {
+            theme.body()
+        },
+    }
+    let masked = spec.secure && !spec.revealed
+    let shown = if masked {
+        rep_mask_bullets(value)
+    } else {
+        value.clone()
+    }
+    let border = if spec.invalid {
+        t.danger
+    } else {
+        rep_flat(t.hairline, t.input_bg)
+    }
+    let focus_border = if spec.invalid {
+        t.danger
+    } else {
+        t.focus
+    }
+    let bw = if spec.invalid {
+        1.5
+    } else {
+        1.0
+    }
+    let pad = ui.Insets {
+        left: 10.0,
+        top: 8.0,
+        right: 10.0,
+        bottom: 8.0,
+    }
+    let empty = shown.is_empty()
+    v.stack("rf-${key}", ui.Box {
+        w: .Fixed(spec.w),
+        h: .Fixed(spec.h),
+        gap: 0.0,
+    }) { mut v =>
+        if spec.enabled {
+            let ink = if empty {
+                t.faint
+            } else {
+                t.text
+            }
+            let st = v.style(ui.Style {
+                bg: .Some(t.input_bg),
+                radius: theme.R_SM,
+                border_w: bw,
+                border: .Some(border),
+                pressed_border: .Some(focus_border),
+                pad,
+                color: .Some(ink),
+                caret_ink: .Some(t.text),
+            })
+            let hint = if empty && !placeholder.is_empty() {
+                placeholder
+            } else {
+                label
+            }
+            let fspec = ui.FieldSpec {
+                w: ui.Sizing.Fixed { pt: spec.w },
+                h: ui.Sizing.Fixed { pt: spec.h },
+                font: .Some(font),
+                style: st,
+            }
+            if masked {
+                v.field("in", hint, shown, fspec, { move next: str => send(rep_mask_edit(value, next)) })
+            } else {
+                v.field("in", hint, shown, fspec, send)
+            }
+            match move enter {
+                .Some(m) => v.on_key(ui.KeyIn.Enter, ui.Mods {}, move m),
+                .None => ()
+            }
+        } else {
+            let st = v.style(ui.Style {
+                bg: .Some(t.input_bg),
+                radius: theme.R_SM,
+                border_w: bw,
+                border: .Some(border),
+                pad,
+            })
+            let text_col = rep_flat(t.disabled, t.input_bg)
+            v.row("in-off", ui.Box {
+                w: .Fixed(spec.w),
+                h: .Fixed(spec.h),
+                gap: 0.0,
+                align: .Center,
+                style: st,
+            }) { mut v =>
+                if empty {
+                    if !placeholder.is_empty() {
+                        rep_label_w(mut v, "ph", placeholder, font, t.faint, .Left, spec.w - 20.0)
+                    }
+                } else {
+                    let short = rep_elide(mut v, shown, font, spec.w - 20.0)
+                    rep_label_w(mut v, "val", short, font, text_col, .Left, spec.w - 20.0)
+                }
+            }
+        }
+    }
+}

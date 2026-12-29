@@ -1,0 +1,493 @@
+/// Replica overlay command handlers: palette quick-connect parse, results, actions and cmd
+/// (palette.cpp:38-386, 620-671).
+namespace bloodterm
+
+// ===========================================================================
+// 7. PALETTE (palette.cpp:38-386, 620-671)
+// ===========================================================================
+/// Parsed `user@host[:port]` quick-connect target (`palette.cpp:38-42` QcTarget).
+struct RepQcTarget {
+    ok: bool = false,
+    user: str = "",
+    host: str = "",
+    port: u16 = 22u16,
+}
+
+/// `palette.cpp parsePort`: digits only, 1..65535; -1 when invalid.
+fn rep_pal_qc_port(digits: str) -> i64 {
+    if digits.is_empty() {
+        return -1i64
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        if v > 65535i64 {
+            return -1i64
+        }
+        i += 1u64
+    }
+    if v < 1i64 {
+        return -1i64
+    }
+    v
+}
+
+/// `parseQuickConnect` (palette.cpp:84-131): trimmed query with `user@host[:port]`; `[v6]:port`
+/// accepted; spaces anywhere reject.
+fn rep_parse_quick_connect(query: str) -> RepQcTarget {
+    let out = RepQcTarget {}
+    let q = query.trim().clone()
+    let at = rep_find_byte(q.clone(), 64u8)
+    if at < 0i64 {
+        return out
+    }
+    let atu = at.to_u64()
+    let user = q[0u64..atu].trim().clone()
+    let rest = q[(atu + 1u64)..].clone()
+    if user.is_empty() || rest.is_empty() || rep_has_ws(user.clone()) || rep_has_ws(rest.clone()) {
+        return out
+    }
+    let host = ""
+    let mut_port: i64 = 22i64
+    if rest.byte(0u64) == 91u8 {
+        // '[' IPv6 literal: `[host]` with optional `:port`.
+        let rb = rep_find_byte(rest.clone(), 93u8)
+        if rb < 0i64 {
+            return out
+        }
+        let rbu = rb.to_u64()
+        host = rest[1u64..rbu].clone()
+        let tail = rest[(rbu + 1u64)..].clone()
+        if !tail.is_empty() {
+            if tail.byte(0u64) != 58u8 {
+                return out
+            }
+            let p = rep_pal_qc_port(tail[1u64..].clone())
+            if p < 0i64 {
+                return out
+            }
+            mut_port = p
+        }
+    } else {
+        let colon = rep_rfind_byte(rest.clone(), 58u8)
+        if colon >= 0i64 {
+            let p = rep_pal_qc_port(rest[(colon.to_u64() + 1u64)..].clone())
+            if p < 0i64 {
+                return out
+            }
+            mut_port = p
+            host = rest[0u64..colon.to_u64()].clone()
+        } else {
+            host = rest.clone()
+        }
+    }
+    if host.is_empty() {
+        return out
+    }
+    out.ok = true
+    out.user = user
+    out.host = host
+    out.port = mut_port.to_u16()
+    out
+}
+
+const REP_PAL_ACTION_COUNT: u64 = 9u64
+
+fn rep_pal_action_title(i: u64) -> str {
+    if i == 0u64 {
+        "New host"
+    } else if i == 1u64 {
+        "Open keychain"
+    } else if i == 2u64 {
+        "Known hosts"
+    } else if i == 3u64 {
+        "Open snippets"
+    } else if i == 4u64 {
+        "Port forwarding"
+    } else if i == 5u64 {
+        "Browse files (SFTP)"
+    } else if i == 6u64 {
+        "Import or export"
+    } else if i == 7u64 {
+        "Lock vault"
+    } else {
+        "Settings"
+    }
+}
+
+fn rep_pal_action_detail(i: u64) -> str {
+    if i == 0u64 {
+        "Add an SSH host to the sidebar"
+    } else if i == 1u64 {
+        "SSH keys, fingerprints and public keys"
+    } else if i == 2u64 {
+        "Servers you trust (TOFU)"
+    } else if i == 3u64 {
+        "Reusable commands for any session"
+    } else if i == 4u64 {
+        "Local, remote and dynamic tunnels"
+    } else if i == 5u64 {
+        "Browse local and remote files"
+    } else if i == 6u64 {
+        "Move your vault between devices"
+    } else if i == 7u64 {
+        "Close sessions and seal the vault"
+    } else {
+        "Appearance, terminal and security"
+    }
+}
+
+fn rep_pal_action_slug(i: u64) -> str {
+    if i == 0u64 {
+        "new-host"
+    } else if i == 1u64 {
+        "keychain"
+    } else if i == 2u64 {
+        "known-hosts"
+    } else if i == 3u64 {
+        "snippets"
+    } else if i == 4u64 {
+        "forwarding"
+    } else if i == 5u64 {
+        "sftp"
+    } else if i == 6u64 {
+        "transfer"
+    } else if i == 7u64 {
+        "lock"
+    } else {
+        "settings"
+    }
+}
+
+fn rep_pal_action_index(slug: str) -> i64 {
+    let i = 0u64
+    while i < REP_PAL_ACTION_COUNT {
+        if rep_pal_action_slug(i) == slug {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_pal_action_icon(i: u64) -> str {
+    if i == 0u64 {
+        "Plus"
+    } else if i == 1u64 {
+        "Key"
+    } else if i == 2u64 {
+        "ShieldCheck"
+    } else if i == 3u64 {
+        "Snippets"
+    } else if i == 4u64 {
+        "Forward"
+    } else if i == 5u64 {
+        "Folder"
+    } else if i == 6u64 {
+        "Transfer"
+    } else if i == 7u64 {
+        "Lock"
+    } else {
+        "Sliders"
+    }
+}
+
+/// Builds the palette results for `s.palette.query` (pure; mirrors `palette.cpp buildResults`
+/// 170-247). Row order: quick connect (when the query parses), hosts (all on empty query),
+/// snippets (only while searching), actions (filtered; 9 on empty query — the theme toggle was
+/// removed with the dark-only theme). Matching is case-insensitive substring over: hosts =
+/// label/hostname/username/group name/tags; snippets = name/command/description; actions =
+/// title/detail.
+///
+/// UI lanes call this to render the palette; `palette:up/down/run/item` use the same list so the
+/// selected index always matches. `icon` is a `RepIcon` variant name ("Bolt", "Server", "Snippets",
+/// "Plus", "Key", "ShieldCheck", "Forward", "Folder", "Transfer", "Lock", "Sliders").
+pub fn rep_palette_results(s: RepState) -> Vec<RepPaletteResult> {
+    let items: Vec<RepPaletteResult> = []
+    let q = s.palette.query.trim().clone()
+    let ql = rep_ascii_lower(q.clone())
+    let empty_q = q.is_empty()
+    // 1) Quick connect — always first whenever the query parses as user@host[:port].
+    let qc = rep_parse_quick_connect(q.clone())
+    if qc.ok {
+        let target = "${qc.user}@${qc.host}:${qc.port}"
+        let title = if s.demo {
+            "Connect once to ${target}"
+        } else {
+            "Save and connect to ${target}"
+        }
+        let detail = if s.demo {
+            "One-off session — not saved to your hosts"
+        } else {
+            "Saved as a host so the session can use a key or password"
+        }
+        items.push(RepPaletteResult {
+            kind: REP_PAL_QUICK,
+            section: "Quick connect",
+            title,
+            detail,
+            badge: "Connect once",
+            icon: "Bolt",
+            ref_id: "",
+            action: -1i64,
+            qc_user: qc.user.clone(),
+            qc_host: qc.host.clone(),
+            qc_port: qc.port,
+        })
+    }
+    // 2) Hosts — empty query lists every host in data order.
+    let h = 0u64
+    while h < s.hosts.len() {
+        let group = rep_group_name_of(s, s.hosts[h].group_id.clone())
+        let mut_hit = empty_q
+        if !empty_q {
+            let b = std.text.Builder.new()
+            b.push_str(s.hosts[h].label.clone())
+            b.push_str(" ")
+            b.push_str(s.hosts[h].hostname.clone())
+            b.push_str(" ")
+            b.push_str(s.hosts[h].username.clone())
+            b.push_str(" ")
+            b.push_str(group.clone())
+            let tg = 0u64
+            while tg < s.hosts[h].tags.len() {
+                b.push_str(" ")
+                b.push_str(s.hosts[h].tags[tg].clone())
+                tg += 1u64
+            }
+            mut_hit = rep_ascii_lower(b.finish()).contains(ql.clone())
+        }
+        if mut_hit {
+            let group_label = if group.is_empty() {
+                "Ungrouped".clone()
+            } else {
+                group.clone()
+            }
+            let target = rep_host_target(s.hosts[h].hostname.clone(), s.hosts[h].port, s.hosts[h].username.clone())
+            items.push(RepPaletteResult {
+                kind: REP_PAL_HOST,
+                section: "Hosts",
+                title: s.hosts[h].label.clone(),
+                detail: "${target} · ${group_label}",
+                badge: "Host",
+                icon: "Server",
+                ref_id: s.hosts[h].id.clone(),
+                action: -1i64,
+                qc_user: "",
+                qc_host: "",
+                qc_port: 0u16,
+            })
+        }
+        h += 1u64
+    }
+    // 3) Snippets — only while searching.
+    if !empty_q {
+        let sn = 0u64
+        while sn < s.snippets.len() {
+            let hay = "${s.snippets[sn].name} ${s.snippets[sn].command} ${s.snippets[sn].description}"
+            if rep_ascii_lower(hay).contains(ql.clone()) {
+                items.push(RepPaletteResult {
+                    kind: REP_PAL_SNIPPET,
+                    section: "Snippets",
+                    title: s.snippets[sn].name.clone(),
+                    detail: s.snippets[sn].command.clone(),
+                    badge: "Snippet",
+                    icon: "Snippets",
+                    ref_id: s.snippets[sn].id.clone(),
+                    action: -1i64,
+                    qc_user: "",
+                    qc_host: "",
+                    qc_port: 0u16,
+                })
+            }
+            sn += 1u64
+        }
+    }
+    // 4) Actions — fixed order, filtered by title/detail.
+    let ai = 0u64
+    while ai < REP_PAL_ACTION_COUNT {
+        let title = rep_pal_action_title(ai)
+        let detail = rep_pal_action_detail(ai)
+        let mut_hit = empty_q
+        if !empty_q {
+            let hay = "${title} ${detail}"
+            mut_hit = rep_ascii_lower(hay).contains(ql.clone())
+        }
+        if mut_hit {
+            items.push(RepPaletteResult {
+                kind: REP_PAL_ACTION,
+                section: "Actions",
+                title,
+                detail,
+                badge: "Action",
+                icon: rep_pal_action_icon(ai),
+                ref_id: "",
+                action: ai.to_i64(),
+                qc_user: "",
+                qc_host: "",
+                qc_port: 0u16,
+            })
+        }
+        ai += 1u64
+    }
+    items
+}
+
+/// `runAction` (palette.cpp:299-344): close palette, then run action `idx` (0..8).
+fn rep_palette_run_action(mut s: RepState, idx: i64) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if idx < 0i64 || idx >= REP_PAL_ACTION_COUNT.to_i64() {
+        return
+    }
+    s.palette.query = ""
+    s.palette.selected = 0i64
+    rep_close_overlay(mut s)
+    if idx == 0i64 {
+        rep_open_host_editor(mut s, "", "search-trigger")
+    } else if idx == 1i64 {
+        rep_open_keychain(mut s, "tool-keys")
+    } else if idx == 2i64 {
+        rep_open_known_hosts(mut s, "tool-known-hosts")
+    } else if idx == 3i64 {
+        rep_open_snippets(mut s, "", "tool-snippets")
+    } else if idx == 4i64 {
+        rep_open_forwarding(mut s, "tool-forwards")
+    } else if idx == 5i64 {
+        // Browse files (SFTP): full-window Files view with the demo tree when none is loaded.
+        if s.sftp.local_dirs.is_empty() {
+            s.sftp = rep_sftp_demo_state()
+        }
+        s.view = .Sftp
+        s.files_dock = false
+    } else if idx == 6i64 {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+    } else if idx == 7i64 {
+        rep_lock_vault(mut s)
+    } else {
+        rep_open_settings(mut s, "tool-settings")
+    }
+}
+
+/// `runItem` (palette.cpp:346-378).
+fn rep_palette_run_result(mut s: RepState, r: RepPaletteResult) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if r.kind == REP_PAL_QUICK {
+        let input = "${r.qc_user}@${r.qc_host}:${r.qc_port}"
+        s.palette.query = ""
+        s.palette.selected = 0i64
+        rep_close_overlay(mut s)
+        if s.demo {
+            rep_connect_quick_demo(mut s, input)
+        } else {
+            // Live: a saved host with the same natural key opens its tab; otherwise an ephemeral
+            // live tab (empty host id, password auth with empty password) is queued to connect.
+            rep_live_quick_connect(mut s, r.qc_user.clone(), r.qc_host.clone(), r.qc_port)
+        }
+    } else if r.kind == REP_PAL_HOST {
+        let host_id = r.ref_id.clone()
+        s.palette.query = ""
+        s.palette.selected = 0i64
+        rep_close_overlay(mut s)
+        rep_open_host(mut s, host_id)
+    } else if r.kind == REP_PAL_SNIPPET {
+        let snippet_id = r.ref_id.clone()
+        s.palette.query = ""
+        s.palette.selected = 0i64
+        rep_close_overlay(mut s)
+        rep_open_snippets(mut s, snippet_id, "tool-snippets")
+    } else {
+        rep_palette_run_action(mut s, r.action)
+    }
+}
+
+fn rep_palette_run_selected(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let results = rep_palette_results(s)
+    if results.is_empty() {
+        return
+    }
+    let idx = rep_clamp_i64(s.palette.selected, 0i64, results.len().to_i64() - 1i64).to_u64()
+    rep_palette_run_result(mut s, results[idx].clone())
+}
+
+fn rep_cmd_palette(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if !(s.overlay is .Palette) {
+        return false
+    }
+    if id == "palette:panel" {
+        return true
+    }
+    if id == "submit:palette-query" || id == "palette:run" {
+        rep_palette_run_selected(mut s)
+        return true
+    }
+    if id == "palette:clear" {
+        s.palette.query = ""
+        s.palette.selected = 0i64
+        return true
+    }
+    if id == "palette:up" || id == "palette:down" {
+        let results = rep_palette_results(s)
+        let n = results.len().to_i64()
+        if n == 0i64 {
+            s.palette.selected = 0i64
+            return true
+        }
+        let cur = rep_clamp_i64(s.palette.selected, 0i64, n - 1i64)
+        let next = if id == "palette:up" {
+            if cur == 0i64 {
+                n - 1i64
+            } else {
+                cur - 1i64
+            }
+        } else {
+            if cur + 1i64 >= n {
+                0i64
+            } else {
+                cur + 1i64
+            }
+        }
+        s.palette.selected = next
+        return true
+    }
+    if id.starts_with("palette:item:") {
+        let idx = rep_parse_int_or(id[13u64..].clone(), -1i64)
+        let results = rep_palette_results(s)
+        if idx >= 0i64 && idx.to_u64() < results.len() {
+            s.palette.selected = idx
+            let picked = results[idx.to_u64()].clone()
+            rep_palette_run_result(mut s, picked)
+        }
+        return true
+    }
+    if id.starts_with("palette:act:") {
+        let ai = rep_pal_action_index(id[12u64..].clone())
+        if ai >= 0i64 {
+            rep_palette_run_action(mut s, ai)
+        }
+        return true
+    }
+    false
+}

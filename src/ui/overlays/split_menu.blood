@@ -1,0 +1,356 @@
+/// Replica split menu popover (CppTerm `src/ui/split_menu.cpp`, shell spec §5): anchored under the
+/// Split button at the top-right of the tab strip — `pw = min(324, w)`, `x = w - 10 - pw`,
+/// `y = TAB_STRIP_H + 6 = 50`; scrim over the whole window, panel `R_LG`, `shadow dy 12`,
+/// two option rows (icon tile 28, title, wrapped helper, 16 px check slot) and a footer with the
+/// `Ctrl Shift S` kbd hint. Emits `split:panel` (swallow), `overlay:scrim` (close) and
+/// `split:terminal` / `split:dock-files` (only while enabled).
+namespace bloodterm
+
+const REP_SMV_PANEL_W: f32 = 324.0
+const REP_SMV_PAD: f32 = 6.0
+const REP_SMV_ITEM_GAP: f32 = 2.0
+const REP_SMV_ITEM_PX: f32 = 8.0
+const REP_SMV_ITEM_PY: f32 = 7.0
+const REP_SMV_ICON: f32 = 28.0
+const REP_SMV_CHECK_W: f32 = 16.0
+const REP_SMV_CHECK_H: f32 = 18.0
+const REP_SMV_GAP_X: f32 = 9.0
+const REP_SMV_FOOTER_PT: f32 = 4.0
+const REP_SMV_KBD_H: f32 = 20.0
+const REP_SMV_FOOTER_H: f32 = 26.0
+const REP_SMV_DIVIDER_H: f32 = 1.0
+
+/// One split-menu option (`MenuItem`, `split_menu.cpp:29-36`).
+struct RepSmvItem {
+    id: str = "",
+    title: str = "",
+    helper: str = "",
+    icon: RepIcon = .Folder,
+    checked: bool = false,
+    enabled: bool = false,
+    helper_h: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+fn rep_smv_item(
+    id: str,
+    title: str,
+    helper: str,
+    icon: RepIcon,
+    checked: bool,
+    enabled: bool,
+    mut v: ui.View<RepMsg>,
+) -> RepSmvItem {
+    let item_w = REP_SMV_PANEL_W - REP_SMV_PAD * 2.0
+    let col_w = item_w - REP_SMV_ITEM_PX * 2.0 - REP_SMV_ICON - REP_SMV_CHECK_W - REP_SMV_GAP_X * 2.0
+    let helper_h = rep_wrap_h(mut v, helper, theme.small(), col_w)
+    RepSmvItem {
+        id: id.clone(),
+        title: title.clone(),
+        helper: helper.clone(),
+        icon,
+        checked,
+        enabled,
+        helper_h,
+        h: REP_SMV_ITEM_PY + theme.small_medium().line_height + 1.0 + helper_h + REP_SMV_ITEM_PY,
+    }
+}
+
+/// `buildItems` (`split_menu.cpp:38-76`): "Split terminal" then "Dock Files" with their helper copy
+/// chosen from `split_tab`, `files_dock`, `view`, the tab count and the window width.
+fn rep_smv_build_items(s: RepState, mut v: ui.View<RepMsg>, vw: f32) -> Vec<RepSmvItem> {
+    let items: Vec<RepSmvItem> = []
+    // 1) Split terminal.
+    let split_on = s.split_tab >= 0i64
+    let split_enabled = split_on || s.tabs.len() > 1u64
+    let split_helper = if split_on {
+        "On — two terminal panes side by side. Choose to stop."
+    } else if !split_enabled {
+        "Open another host or tab first."
+    } else {
+        "Side by side with another open tab."
+    }
+    items.push(rep_smv_item(
+        "split:terminal",
+        "Split terminal",
+        split_helper,
+        .PanelRight,
+        split_on,
+        split_enabled,
+        mut v,
+    ))
+    // 2) Dock Files.
+    let files_on = s.files_dock || s.view is .Sftp
+    let files_enabled = files_on || !s.tabs.is_empty()
+    let files_helper = if files_on && !s.files_dock && s.view is .Sftp {
+        "On — Files is open. Choose to hide."
+    } else if files_on && vw < REP_FILES_DOCK_MIN_W {
+        "On — full window while the window is narrow. Choose to hide."
+    } else if files_on {
+        "On — docked beside the terminal. Choose to hide."
+    } else if !files_enabled {
+        "Connect to a host first."
+    } else {
+        "SFTP files beside the active terminal."
+    }
+    items.push(rep_smv_item(
+        "split:dock-files",
+        "Dock Files",
+        files_helper,
+        .Folder,
+        files_on,
+        files_enabled,
+        mut v,
+    ))
+    items
+}
+
+/// One option row (`split_menu.cpp:114-152`): radius 6; checked = accent_soft fill + accent_line
+/// border; hover accent@22% / hover; press press. 28 px icon tile, SMALL_MEDIUM title (ellipsis),
+/// SMALL wrapped helper at +25, 16x18 check slot at the right edge with a 14 px Check glyph.
+fn rep_smv_row(item: RepSmvItem, item_w: f32, col_w: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let checked = item.checked
+    let enabled = item.enabled
+    // The row sits on the opaque panel fill; the translucent fills are pre-composited over it.
+    let rest_bg = rep_flat(t.accent_soft, t.panel)
+    let hover_bg = if checked {
+        rep_over(t.accent, t.panel, 0.22)
+    } else {
+        rep_flat(t.hover, t.panel)
+    }
+    let press_bg = rep_flat(t.press, t.panel)
+    let bg: Option<ui.Color> = if checked {
+        .Some(rest_bg)
+    } else {
+        .None
+    }
+    let border: Option<ui.Color> = if checked {
+        .Some(rep_flat(t.accent_line, rest_bg))
+    } else {
+        .None
+    }
+    let hover_border: Option<ui.Color> = if checked {
+        .Some(rep_flat(t.accent_line, hover_bg))
+    } else {
+        .None
+    }
+    let press_border: Option<ui.Color> = if checked {
+        .Some(rep_flat(t.accent_line, press_bg))
+    } else {
+        .None
+    }
+    let row_st = v.style(ui.Style {
+        bg,
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(press_bg),
+        border_w: if checked {
+            1.0
+        } else {
+            0.0
+        },
+        border,
+        hover_border,
+        pressed_border: press_border,
+        radius: theme.R_SM,
+    })
+    // Icon tile: checked -> accent@20% over the checked row fill + accent_line border; else raised
+    // + hairline_soft border; icon 15 px in accent_text when enabled or checked, else muted.
+    let tile_bg = if checked {
+        rep_over(t.accent, rest_bg, 0.20)
+    } else {
+        t.raised
+    }
+    let tile_border = if checked {
+        rep_flat(t.accent_line, tile_bg)
+    } else {
+        rep_flat(t.hairline_soft, t.raised)
+    }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(tile_border),
+    })
+    let icon_col = if enabled || checked {
+        t.accent_text
+    } else {
+        t.muted
+    }
+    let title_col = if enabled {
+        t.text
+    } else {
+        t.muted
+    }
+    let helper_col = if enabled {
+        t.muted
+    } else {
+        t.faint
+    }
+    let helper_lines = rep_wrap_split(mut v, item.helper, theme.small(), col_w)
+    v.row(item.id.clone(), ui.Box {
+        w: .Fixed(item_w),
+        h: .Fixed(item.h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: REP_SMV_ITEM_PX,
+            top: REP_SMV_ITEM_PY,
+            right: REP_SMV_ITEM_PX,
+            bottom: REP_SMV_ITEM_PY,
+        },
+        style: row_st,
+    }) { mut v =>
+        v.row("tile", ui.Box {
+            w: .Fixed(REP_SMV_ICON),
+            h: .Fixed(REP_SMV_ICON),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+            style: tile_st,
+        }) { mut v =>
+            rep_icon(mut v, "ic", item.icon, 15.0, icon_col)
+        }
+        rep_gap_w(mut v, "g0", REP_SMV_GAP_X)
+        v.col("txt", ui.Box {
+            w: .Fixed(col_w),
+            h: .Hug,
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_label_w(mut v, "title", item.title, theme.small_medium(), title_col, .Left, col_w)
+            rep_gap_h(mut v, "tg", 1.0)
+            rep_text_lines(mut v, "helper", helper_lines, theme.small(), helper_col, .Left, col_w)
+        }
+        rep_gap_w(mut v, "g1", REP_SMV_GAP_X)
+        v.row("check-slot", ui.Box {
+            w: .Fixed(REP_SMV_CHECK_W),
+            h: .Fixed(REP_SMV_CHECK_H),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            if checked {
+                rep_icon(mut v, "check", .Check, 14.0, t.accent_text)
+            }
+        }
+    }
+    if enabled {
+        v.on_click(.Cmd(item.id.clone()))
+    }
+}
+
+/// Split menu overlay layer: scrim + popover panel (`paintSplitMenu`, `split_menu.cpp:80-166`).
+/// Call inside the root stack while `s.overlay` is `.SplitMenu`; emits `overlay:scrim`,
+/// `split:panel`, `split:terminal`, `split:dock-files` and `overlay:close` (Esc).
+pub fn rep_split_menu_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let items = rep_smv_build_items(s, mut v, vw)
+    let pw = std.num.min<f32>(REP_SMV_PANEL_W, vw)
+    let item_w = pw - REP_SMV_PAD * 2.0
+    let col_w = item_w - REP_SMV_ITEM_PX * 2.0 - REP_SMV_ICON - REP_SMV_CHECK_W - REP_SMV_GAP_X * 2.0
+    let list_h = 0.0
+    for it in items {
+        list_h += it.h + REP_SMV_ITEM_GAP
+    }
+    let panel_h = REP_SMV_PAD + list_h + REP_SMV_DIVIDER_H + REP_SMV_ITEM_GAP + REP_SMV_FOOTER_H + REP_SMV_PAD
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_LG,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.overlay_border, t.panel)),
+        shadow_blur: 6.0,
+        shadow_dy: 12.0,
+        shadow_alpha: rep_clamp01(t.shadow.a),
+    })
+    let rule_st = v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) })
+    let kbd_label = "Ctrl Shift S"
+    let kbd_w = rep_kbd_w(mut v, kbd_label)
+    // Hint rect: from kx + kw + 7 to (px + pw - 6 - 8) = pw - 14 from the panel's left edge; the
+    // footer row starts at px + 14, so the label box is pw - 35 - kw wide.
+    let hint_w = pw - REP_SMV_PAD - REP_SMV_ITEM_PX - (REP_SMV_PAD + REP_SMV_ITEM_PX + kbd_w + 7.0)
+
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + panel) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-split-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "split-scrim", t, .Some(.Cmd("overlay:scrim")))
+        v.col("split-pos", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            align: .End,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: theme.TAB_STRIP_H + 6.0,
+                right: 10.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.col("split-panel", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(panel_h),
+                gap: 0.0,
+                align: .Start,
+                pad: ui.Insets {
+                    left: REP_SMV_PAD,
+                    top: REP_SMV_PAD,
+                    right: REP_SMV_PAD,
+                    bottom: REP_SMV_PAD,
+                },
+                style: panel_st,
+            }) { mut v =>
+                for i in 0..items.len() {
+                    if i > 0u64 {
+                        rep_gap_h(mut v, "ig${i}", REP_SMV_ITEM_GAP)
+                    }
+                    rep_smv_row(items[i].clone(), item_w, col_w, t, mut v)
+                }
+                rep_gap_h(mut v, "dg", REP_SMV_ITEM_GAP)
+                v.rect("split-rule", ui.Box {
+                    w: .Fixed(item_w),
+                    h: .Fixed(REP_SMV_DIVIDER_H),
+                    style: rule_st,
+                })
+                rep_gap_h(mut v, "fg", REP_SMV_ITEM_GAP)
+                v.row("split-foot", ui.Box {
+                    w: .Fixed(item_w),
+                    h: .Fixed(REP_SMV_FOOTER_H),
+                    gap: 0.0,
+                    align: .Start,
+                    pad: ui.Insets {
+                        left: REP_SMV_ITEM_PX,
+                        top: REP_SMV_FOOTER_PT,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_kbd(mut v, "split-kbd", kbd_label, t)
+                    rep_gap_w(mut v, "kg", 7.0)
+                    v.row("hint-row", ui.Box {
+                        w: .Fixed(std.num.max<f32>(20.0, hint_w)),
+                        h: .Fixed(REP_SMV_KBD_H),
+                        gap: 0.0,
+                        align: .Center,
+                    }) { mut v =>
+                        rep_label_w(
+                            mut v,
+                            "hint",
+                            "toggles the Files dock",
+                            theme.small(),
+                            t.muted,
+                            .Left,
+                            std.num.max<f32>(20.0, hint_w),
+                        )
+                    }
+                }
+            }
+            v.on_click(.Cmd("split:panel"))
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+}

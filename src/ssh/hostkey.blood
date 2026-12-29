@@ -1,0 +1,48 @@
+/// Host key fingerprinting and exchange-hash helpers.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Host keys and fingerprints
+// ---------------------------------------------------------------------------
+fn b64_nopad(bytes: [u8]) -> str {
+    let s = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 61u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+pub fn fingerprint_sha256(key_blob: [u8]) -> str {
+    let digest = std.crypto.sha256(key_blob)
+    "SHA256:${b64_nopad(digest)}"
+}
+
+fn sha256_concat(parts: Vec<Vec<u8>>) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    for p in parts {
+        h.update(p)
+    }
+    h.finish()
+}
+
+fn str_chunk(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 4u64)
+    b.push_u32_be(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+    b.into_vec()
+}
+
+fn raw_chunk(s: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    b.push_u32_be(s.len().to_u32())
+    b.push_bytes(s)
+    b.into_vec()
+}
+
+fn mpint_chunk(raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    put_mpint(mut b, raw)
+    b.into_vec()
+}

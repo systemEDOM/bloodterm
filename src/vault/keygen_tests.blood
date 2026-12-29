@@ -1,0 +1,413 @@
+/// Key generation tests: OpenSSH armor structure, uniqueness, vault save/unseal, duplicates.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+fn kg_read_str(mut r: std.bytes.Reader) -> Vec<u8> {
+    let n = r.u32_be() ?? 0u32
+    match r.take(n.to_u64()) {
+        .Some(s) => bytes_of(s)
+        .None => []
+    }
+}
+
+fn kg_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+fn kg_renamed(gen: GeneratedKey, name: str) -> GeneratedKey {
+    GeneratedKey {
+        name: name.clone(),
+        key_type: gen.key_type.clone(),
+        fingerprint_sha256: gen.fingerprint_sha256.clone(),
+        public_key: gen.public_key.clone(),
+        has_passphrase: gen.has_passphrase,
+        private_key_openssh: gen.private_key_openssh.clone(),
+    }
+}
+
+/// Reads (has_passphrase, private_key_sealed, passphrase_sealed) for one ssh_keys row.
+fn kg_key_row(
+    dir: str,
+    key_id: str,
+) -> (i64, Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(db_path(dir))?
+    defer close_db(move db)
+    let rows = xquery(
+        mut db,
+        "SELECT has_passphrase, private_key_sealed, passphrase_sealed FROM ssh_keys WHERE id = ?",
+        [bsqlite.OwnedVal.text(key_id)],
+    )?
+    if rows.len() != 1u64 {
+        fail VaultError.NotFound
+    }
+    (ci64(rows, 0u64, 0u64), cblob(rows, 0u64, 1u64), cblob(rows, 0u64, 2u64))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "generated ed25519 key: public line, fingerprint and armor structure" {
+  provide { std.sys.Host } {
+    let name = "release-signing"
+    let comment = "release-signing@cppterm"
+    let gen = generate_ed25519_key(name, comment)?
+
+    assert gen.name == name
+    assert gen.key_type == "ssh-ed25519"
+    assert !gen.has_passphrase
+
+    // Fingerprint: "SHA256:" + 43 unpadded standard-base64 chars (no '=').
+    assert gen.fingerprint_sha256.starts_with("SHA256:")
+    assert gen.fingerprint_sha256.len() == 50u64
+    let fp_body = gen.fingerprint_sha256[7u64..].clone()
+    assert fp_body.len() == 43u64
+    for c in fp_body.chars() {
+        let ok_char = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+            || (c >= 48u32 && c <= 57u32) || c == 43u32 || c == 47u32
+        assert ok_char
+        assert c != 61u32
+    }
+
+    // Public line: ssh-ed25519 <b64(pubBlob)> <comment>.
+    let parts = gen.public_key.split(" ")
+    assert parts.len() == 3u64
+    assert parts[0u64] == "ssh-ed25519"
+    assert parts[2u64] == comment
+    let pub_blob = bloodterm.crypto.b64_decode(parts[1u64].clone())?
+    assert pub_blob.len() == 51u64
+    let pr = std.bytes.Reader.new(pub_blob)
+    let pk_type = std.text.from_utf8(kg_read_str(mut pr)) ?? ""
+    let pk = kg_read_str(mut pr)
+    assert pk_type == "ssh-ed25519"
+    assert pk.len() == 32u64
+    assert pr.remaining() == 0u64
+    let pub32 = key32(pk.clone())?
+
+    // Fingerprint derived independently, and equal to the ssh module's blob fingerprint.
+    let digest = std.crypto.sha256(pub_blob.view_of())
+    let expected_fp = "SHA256:${std.enc.base64_str(digest, std.enc.Base64.StandardNoPad)}"
+    assert gen.fingerprint_sha256 == expected_fp
+    assert bloodterm.ssh.fingerprint_sha256(pub_blob.view_of()) == gen.fingerprint_sha256
+
+    // Armor markers and 70-column base64 wrapping.
+    let begin = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    let end = "-----END OPENSSH PRIVATE KEY-----\n"
+    let armor = gen.private_key_openssh
+    assert armor.starts_with(begin)
+    assert armor.ends_with(end)
+    let body = armor[begin.len()..(armor.len() - end.len())].clone()
+    let b64 = std.text.Builder.new()
+    let at: u64 = 0u64
+    let line_count: u64 = 0u64
+    while at < body.len() {
+        let nl = body.find_from("\n", at) ?? body.len()
+        let ln = body[at..nl].clone()
+        assert ln.len() > 0u64
+        assert ln.len() <= 70u64
+        if nl + 1u64 < body.len() {
+            assert ln.len() == 70u64
+        }
+        b64.push_str(ln)
+        line_count += 1u64
+        at = nl + 1u64
+    }
+    assert line_count == 5u64
+    let raw = bloodterm.crypto.b64_decode(b64.finish())?
+
+    // openssh-key-v1 container: magic, "none"/"none"/"", 1 key, public blob, private section.
+    assert raw.len() == 258u64
+    let magic = b"openssh-key-v1\x00"
+    for i in 0..15u64 {
+        assert raw[i] == magic[i]
+    }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(15u64)
+    let cipher = std.text.from_utf8(kg_read_str(mut r)) ?? ""
+    let kdf = std.text.from_utf8(kg_read_str(mut r)) ?? ""
+    let kdfopts = kg_read_str(mut r)
+    let nkeys = r.u32_be() ?? 0u32
+    assert cipher == "none"
+    assert kdf == "none"
+    assert kdfopts.len() == 0u64
+    assert nkeys == 1u32
+    let outer_pub = kg_read_str(mut r)
+    assert outer_pub == pub_blob
+    let priv_sec = kg_read_str(mut r)
+    assert r.remaining() == 0u64
+    assert priv_sec.len() == 160u64
+    assert priv_sec.len() % 8u64 == 0u64
+
+    // Private section: checkint x2, key type, pub32, priv64(seed||pub), comment, padding.
+    let p = std.bytes.Reader.new(priv_sec)
+    let c1 = p.u32_be() ?? 0u32
+    let c2 = p.u32_be() ?? 1u32
+    assert c1 == c2
+    let inner_type = std.text.from_utf8(kg_read_str(mut p)) ?? ""
+    assert inner_type == "ssh-ed25519"
+    let inner_pub = kg_read_str(mut p)
+    assert inner_pub == pk
+    let sk = kg_read_str(mut p)
+    assert sk.len() == 64u64
+    let seed = key32(sk[0u64..32u64].to_vec())?
+    assert key32(sk[32u64..64u64].to_vec())? == pub32
+    assert std.crypto.ed25519_public(seed) == pub32
+    let inner_comment = std.text.from_utf8(kg_read_str(mut p)) ?? ""
+    assert inner_comment == comment
+    let pad_len = p.remaining()
+    assert pad_len == 6u64
+    let pi: u64 = 0u64
+    while pi < pad_len {
+        assert (p.u8() ?? 0u8) == (pi + 1u64).to_u8()
+        pi += 1u64
+    }
+    assert p.remaining() == 0u64
+
+    // Keypair usability with std ed25519: the seed signs and pub32 verifies.
+    let msg = b"bloodterm-keygen-test"
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    let sig_ok = match std.crypto.ed25519_verify_bytes(pub32, msg, sig) {
+        .Valid => true
+        .Invalid => false
+    }
+    assert sig_ok
+    let wrong_ok = match std.crypto.ed25519_verify_bytes(pub32, b"other-message", sig) {
+        .Valid => true
+        .Invalid => false
+    }
+    assert !wrong_ok
+  }
+}
+
+test "two generated ed25519 keys differ" {
+  provide { std.sys.Random.Live } {
+    let a = generate_ed25519_key("release-signing", "release-signing@cppterm")?
+    let b = generate_ed25519_key("release-signing", "release-signing@cppterm")?
+    assert a.name == b.name
+    assert a.key_type == b.key_type
+    assert !a.has_passphrase && !b.has_passphrase
+    assert a.fingerprint_sha256 != b.fingerprint_sha256
+    assert a.public_key != b.public_key
+    assert a.private_key_openssh != b.private_key_openssh
+  }
+}
+
+test "save_generated_key stores sealed armor readable via list_keys and key_private_material" {
+  provide { std.sys.Host } {
+    let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-keygen-save-${bloodterm.model.now_millis()}"
+    defer kg_cleanup(dir.clone())
+    let s = create_vault(dir.clone(), "correct-horse-12345")?
+    let gen = generate_ed25519_key("release-signing", "release-signing@cppterm")?
+    let saved = save_generated_key(s, gen)?
+
+    assert saved.id.len() == 36u64
+    assert bloodterm.model.is_uuid_like(saved.id)
+    assert saved.name == "release-signing"
+    assert saved.key_type == "ssh-ed25519"
+    assert saved.fingerprint_sha256 == gen.fingerprint_sha256
+    assert saved.public_key == gen.public_key
+    assert !saved.has_passphrase
+    assert saved.created_at > 0i64
+    assert saved.updated_at == saved.created_at
+
+    let keys = list_keys(s)?
+    assert keys.len() == 1u64
+    assert keys[0u64].id == saved.id
+    assert keys[0u64].name == "release-signing"
+    assert keys[0u64].key_type == "ssh-ed25519"
+    assert keys[0u64].fingerprint_sha256 == gen.fingerprint_sha256
+    assert keys[0u64].public_key == gen.public_key
+    assert !keys[0u64].has_passphrase
+    assert keys[0u64].created_at == saved.created_at
+
+    let (pem, pass) = key_private_material(s, saved.id)?
+    assert pem == gen.private_key_openssh
+    assert pass == ""
+
+    // Row shape: has_passphrase 0, passphrase NULL, sealed blob 0x01|nonce(24)|armor ct+tag.
+    let (has_pass, sealed, pass_blob) = kg_key_row(dir.clone(), saved.id)?
+    assert has_pass == 0i64
+    assert pass_blob.len() == 0u64
+    assert sealed.len() == 41u64 + gen.private_key_openssh.len()
+    assert sealed[0u64] == 1u8
+    // The ciphertext body is not the plaintext armor.
+    let cipher_body = bytes_of(sealed[25u64..(25u64 + gen.private_key_openssh.len())])
+    assert cipher_body != std.bytes.of_str(gen.private_key_openssh)
+
+    // Same AAD scheme as other sealed fields: opens with the key's own field, not another.
+    let opened = bloodterm.crypto.open_record_string(
+        s.dek,
+        s.vault_id,
+        "ssh_keys",
+        saved.id,
+        "private_key",
+        sealed,
+    )?
+    assert opened == gen.private_key_openssh
+    let wrong_field = try {
+        bloodterm.crypto.open_record_string(
+            s.dek,
+            s.vault_id,
+            "ssh_keys",
+            saved.id,
+            "passphrase",
+            sealed,
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    assert !wrong_field
+    let wrong_record = try {
+        bloodterm.crypto.open_record_string(
+            s.dek,
+            s.vault_id,
+            "ssh_keys",
+            "00000000-0000-7000-8000-000000000000",
+            "private_key",
+            sealed,
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    assert !wrong_record
+
+    // Persisted for a fresh unlock.
+    let vid = s.vault_id.clone()
+    s.close()
+    let s2 = unlock_vault(dir.clone(), "correct-horse-12345")?
+    assert s2.vault_id == vid
+    let keys2 = list_keys(s2)?
+    assert keys2.len() == 1u64
+    assert keys2[0u64].fingerprint_sha256 == gen.fingerprint_sha256
+    let (pem2, pass2) = key_private_material(s2, saved.id)?
+    assert pem2 == gen.private_key_openssh
+    assert pass2 == ""
+    s2.close()
+  }
+}
+
+test "generate_and_save_key, duplicate name/fingerprint conflicts, invalid names" {
+  provide { std.sys.Host } {
+    let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-keygen-dup-${bloodterm.model.now_millis()}"
+    defer kg_cleanup(dir.clone())
+    let s = create_vault(dir.clone(), "correct-horse-12345")?
+
+    // Default comment is <trimmed name>@cppterm.
+    let k1 = generate_and_save_key(s, "  release-signing  ")?
+    assert k1.name == "release-signing"
+    assert k1.key_type == "ssh-ed25519"
+    assert k1.public_key.starts_with("ssh-ed25519 ")
+    assert k1.public_key.ends_with(" release-signing@cppterm")
+    let (pem1, pass1) = key_private_material(s, k1.id)?
+    assert pass1 == ""
+    assert pem1.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    assert pem1.ends_with("-----END OPENSSH PRIVATE KEY-----\n")
+
+    // Duplicate name (exact and ASCII case-insensitive) -> Conflict.
+    let dup_exact = try {
+        let _ = generate_and_save_key(s, "release-signing")?
+        2u8
+    } catch {
+        VaultError.Conflict(m) => if m == "A key with this name already exists." {
+            0u8
+        } else {
+            3u8
+        }
+        _ => 4u8
+    }
+    assert dup_exact == 0u8
+    let dup_case = try {
+        let _ = generate_and_save_key(s, "Release-Signing")?
+        2u8
+    } catch {
+        VaultError.Conflict(_) => 0u8
+        _ => 4u8
+    }
+    assert dup_case == 0u8
+
+    // Explicit comment variant.
+    let k2 = generate_and_save_key_with_comment(s, "staging-ci", "ci@staging")?
+    assert k2.name == "staging-ci"
+    assert k2.public_key.ends_with(" ci@staging")
+    assert k2.fingerprint_sha256 != k1.fingerprint_sha256
+
+    // Duplicate fingerprint under a different name -> Conflict.
+    let gen3 = generate_ed25519_key("fingerprint-owner", "owner@cppterm")?
+    let k3 = save_generated_key(s, gen3)?
+    assert k3.name == "fingerprint-owner"
+    let alias = kg_renamed(gen3, "fingerprint-alias")
+    let dup_fp = try {
+        let _ = save_generated_key(s, alias)?
+        2u8
+    } catch {
+        VaultError.Conflict(m) => if m == "A key with this fingerprint already exists." {
+            0u8
+        } else {
+            3u8
+        }
+        _ => 4u8
+    }
+    assert dup_fp == 0u8
+
+    // Invalid names / key type / locked session are rejected.
+    let bad_empty = try {
+        let _ = generate_and_save_key(s, "   ")?
+        2u8
+    } catch {
+        VaultError.InvalidInput(_) => 0u8
+        _ => 4u8
+    }
+    assert bad_empty == 0u8
+    let bad_type = try {
+        let bad = GeneratedKey {
+            name: "rsa-key",
+            key_type: "ssh-rsa",
+            fingerprint_sha256: gen3.fingerprint_sha256.clone(),
+            public_key: gen3.public_key.clone(),
+            has_passphrase: false,
+            private_key_openssh: gen3.private_key_openssh.clone(),
+        }
+        let _ = save_generated_key(s, bad)?
+        2u8
+    } catch {
+        VaultError.InvalidInput(_) => 0u8
+        _ => 4u8
+    }
+    assert bad_type == 0u8
+    let held = generate_ed25519_key("locked-key", "locked@cppterm")?
+    let locked = VaultSession {
+        data_dir: dir.clone(),
+        vault_id: s.vault_id.clone(),
+        dek: s.dek,
+        unlocked: false,
+    }
+    let bad_locked = try {
+        let _ = save_generated_key(locked, held)?
+        2u8
+    } catch {
+        VaultError.Locked => 0u8
+        _ => 4u8
+    }
+    assert bad_locked == 0u8
+
+    // Only the three valid keys exist, ordered by name, and each unseals its own armor.
+    let keys = list_keys(s)?
+    assert keys.len() == 3u64
+    assert keys[0u64].name == "fingerprint-owner"
+    assert keys[1u64].name == "release-signing"
+    assert keys[2u64].name == "staging-ci"
+    let (pem3, pass3) = key_private_material(s, k3.id)?
+    assert pass3 == ""
+    assert pem3 != pem1
+    assert pem3.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    s.close()
+  }
+}

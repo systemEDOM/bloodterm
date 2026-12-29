@@ -1,0 +1,228 @@
+/// Raw socket helpers and SSH wire encoding/decoding primitives.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Raw socket helpers (raw i32 descriptors; std.os.Fd is linear so each call
+// wraps/unwraps it without closing)
+// ---------------------------------------------------------------------------
+@derive(Eq) enum RawRecv {
+    Data(Vec<u8>), Eof, WouldBlock, Error
+}
+
+fn raw_send_all(raw: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return true
+    }
+    let fd = std.os.from_raw(raw)
+    let tx = std.bytes.Bytes.with_capacity(total)
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let ok = false
+    let deadline = std.perf.now_ns() + 3_000_000_000u64
+    loop {
+        let step: i64 = try {
+            let n = std.sys.Net.send_from(fd, tx, sent)?
+            sent += n
+            if sent >= total {
+                1i64
+            } else if n == 0u64 {
+                -2i64
+            } else {
+                0i64
+            }
+        } catch {
+            std.sys.IoError {
+                kind, ..
+            } => if kind is .WouldBlock {
+                0i64
+            } else {
+                -2i64
+            }
+        }
+        if step == 1i64 {
+            ok = true
+            break
+        }
+        if step < 0i64 {
+            break
+        }
+        if std.perf.now_ns() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+fn raw_recv(raw: i32) -> RawRecv needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let res: RawRecv = try {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+        if n == 0u64 {
+            RawRecv.Eof
+        } else {
+            RawRecv.Data(buf.into_vec())
+        }
+    } catch {
+        std.sys.IoError {
+            kind, ..
+        } => if kind is .WouldBlock {
+            RawRecv.WouldBlock
+        } else {
+            RawRecv.Error
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn raw_set_nonblocking(raw: i32, on: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+pub fn raw_close(raw: i32) needs { std.sys.Net, std.sys.Clock } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn tcp_connect(
+    host: str,
+    port: u16,
+) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { SshFailure } {
+    let ip_opt: Option<str> = try {
+        let _a = std.sys.SocketAddr.parse_ip(host, port)?
+        .Some(host.clone())
+    } catch {
+        _ => .None
+    }
+    let ip = match ip_opt {
+        .Some(h) => h
+        .None => {
+            let addrs: Vec<str> = try {
+                std.sys.Dns.resolve(host)?
+            } catch {
+                _ => fail SshFailure.Network("Couldn't resolve ${host}.")
+            }
+            if addrs.len() == 0u64 {
+                fail SshFailure.Network("Couldn't resolve ${host}.")
+            }
+            addrs[0u64].clone()
+        }
+    }
+    let addr = match (try std.sys.SocketAddr.parse_ip(
+        ip,
+        port,
+    )) { .Ok(a) => a, .Err(_) => fail SshFailure.Network("Invalid address for ${host}.") }
+    // 2s cap: an unreachable host must fail with a toast instead of freezing the UI thread until
+    // the OS TCP timeout (~21-40 s), which makes Windows mark the window as hung ("AppHang").
+    let dial_timeout = std.os.Timespec {
+        sec: 2i64,
+        nsec: 0i64,
+    }
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .Some(dial_timeout))) {
+        .Ok(f) => f
+        .Err(_) => fail SshFailure.Network("Couldn't connect to ${host}:${port} (unreachable or timed out).")
+    }
+    std.os.into_raw(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------------
+fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_be(v)
+}
+
+fn put_str(mut b: std.bytes.Bytes, s: [u8]) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_bytes(s)
+}
+
+fn put_str_s(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_be(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+fn put_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v {
+        1u8
+    } else {
+        0u8
+    })
+}
+
+fn put_mpint(mut b: std.bytes.Bytes, raw: [u8]) {
+    let start: u64 = 0u64
+    while start < raw.len() && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let n = raw.len() - start
+    if n == 0u64 {
+        b.push_u32_be(0u32)
+        return
+    }
+    let neg = raw[start] >= 128u8
+    b.push_u32_be((n + if neg {
+        1u64
+    } else {
+        0u64
+    }).to_u32())
+    if neg {
+        b.push_byte(0u8)
+    }
+    b.push_bytes(raw[start..])
+}
+
+fn r_u32(mut r: std.bytes.Reader) -> Option<u32> {
+    r.u32_be()
+}
+fn r_str(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let len_opt = r.u32_be()
+    let len = len_opt ?? 0u32
+    match r.take(len.to_u64()) {
+        .Some(s) => .Some(bytes_copy(s))
+        .None => .None
+    }
+}
+fn r_str_owned(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    r_str(mut r)
+}
+fn r_bool(mut r: std.bytes.Reader) -> Option<bool> {
+    r.bool()
+}
+
+fn bytes_copy(s: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b.into_vec()
+}
+
+fn list_contains(list: str, item: str) -> bool {
+    for part in list.split(",") {
+        if part == item {
+            return true
+        }
+    }
+    false
+}
+
+fn first_item(list: str) -> str {
+    for part in list.split(",") {
+        return part.clone()
+    }
+    ""
+}

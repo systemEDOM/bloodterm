@@ -1,0 +1,162 @@
+/// Replica SFTP / Files lane — inline new-folder / rename bar (split from `sftp.blood`):
+/// `paintInlineBar` (`sftp.cpp:316-386`) with the `.Edit` field, danger/error line and
+/// Create folder / Rename + Cancel actions (one row full view, two rows docked).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Inline new-folder / rename bar (`paintInlineBar`, `sftp.cpp:316-386`)
+// ---------------------------------------------------------------------------
+
+fn rep_sftp_inline_bar(s: RepState, t: theme.Palette, w: f32, dock: bool, mut v: ui.View<RepMsg>) {
+    let is_folder = s.sftp.folder_open
+    let side = if is_folder {
+        s.sftp.active_side
+    } else {
+        s.sftp.rename_side
+    }
+    let where_str = if side == REP_SIDE_LOCAL {
+        "local folder"
+    } else {
+        "remote folder"
+    }
+    let title = if is_folder {
+        "New folder in ${where_str}"
+    } else {
+        "Rename ${REP_SF_LQUOTE}${s.sftp.rename_from}${REP_SF_RQUOTE} in ${where_str}"
+    }
+    let value = if is_folder {
+        s.sftp.folder_edit.clone()
+    } else {
+        s.sftp.rename_edit.clone()
+    }
+    let error = if is_folder {
+        s.sftp.folder_error.clone()
+    } else {
+        s.sftp.rename_error.clone()
+    }
+    let input_id = if is_folder {
+        "sftp:folder-input"
+    } else {
+        "sftp:rename-input"
+    }
+    let placeholder = if is_folder {
+        "Folder name"
+    } else {
+        "New name"
+    }
+    let apply_label = if is_folder {
+        "Create folder"
+    } else {
+        "Rename"
+    }
+    let pad_x = if dock { 10.0 } else { 16.0 }
+    let py = if dock { 6.0 } else { 8.0 }
+    let gap = if dock { 6.0 } else { 8.0 }
+    let input_h = if dock { 30.0 } else { 34.0 }
+    let err_gap = if dock { 3.0 } else { 4.0 }
+    let err_h = if error.is_empty() {
+        0.0
+    } else {
+        err_gap + 17.0
+    }
+    let total_h = rep_sf_inline_h(s, dock)
+    let apply_w = rep_btn_w(mut v, apply_label.clone(), true, false)
+    let cancel_w = rep_btn_w(mut v, "Cancel", true, false)
+    let content_right = w - pad_x
+    let apply_x = content_right - apply_w
+    let cancel_x = apply_x - gap - cancel_w
+    let raw_title_w = v.measure_text(title.clone(), theme.small_medium())
+    let title_w = if dock {
+        w - pad_x * 2.0
+    } else {
+        std.num.min<f32>(raw_title_w, 230.0) + 2.0
+    }
+    let col_x = if dock {
+        pad_x
+    } else {
+        pad_x + std.num.min<f32>(raw_title_w, 230.0) + gap
+    }
+    let col_w = if dock {
+        std.num.max<f32>(40.0, cancel_x - gap - col_x)
+    } else {
+        std.num.max<f32>(60.0, cancel_x - gap - col_x)
+    }
+    let title_y = if dock { py } else { py + 8.0 }
+    let field_y = if dock { py + 17.0 + 4.0 } else { py }
+    let btn_y = if dock { field_y } else { field_y + 1.0 }
+    v.stack("inline", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(total_h),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.raised) }),
+    }) { mut v =>
+        rep_sf_at(mut v, "ttl", pad_x, title_y, |mut v| {
+            rep_sf_text(mut v, "t", title, theme.small_medium(), t.text_soft, .Left, title_w)
+        })
+        rep_sf_at(mut v, "field", col_x, field_y, |mut v| {
+            // Enter submits the inline bar while the field is focused (the SFTP view also binds
+            // Enter at view scope for the unfocused case).
+            rep_field_enter(
+                mut v,
+                "in",
+                input_id,
+                value,
+                placeholder,
+                RepFieldSpec {
+                    w: col_w,
+                    h: input_h,
+                    invalid: !error.is_empty(),
+                },
+                t,
+                { move next: str => .Edit(input_id.clone(), next) },
+                .Cmd("submit:${input_id}"),
+            )
+        })
+        if !error.is_empty() {
+            rep_sf_at(mut v, "err", col_x, field_y + input_h + err_gap, |mut v| {
+                rep_sf_text(mut v, "e", error, theme.small(), t.danger_text, .Left, col_w)
+            })
+        }
+        rep_sf_at(mut v, "apply", apply_x, btn_y, |mut v| {
+            rep_btn(
+                mut v,
+                "apply",
+                apply_label,
+                .Primary,
+                t,
+                true,
+                true,
+                .None,
+                15.0,
+                .Center,
+                t.raised,
+                apply_w,
+                .Some(.Cmd("sftp:inline-apply")),
+            )
+        })
+        rep_sf_at(mut v, "cancel", cancel_x, btn_y, |mut v| {
+            rep_btn(
+                mut v,
+                "cancel",
+                "Cancel",
+                .Ghost,
+                t,
+                true,
+                true,
+                .None,
+                15.0,
+                .Center,
+                t.raised,
+                cancel_w,
+                .Some(.Cmd("sftp:inline-cancel")),
+            )
+        })
+        rep_sf_at(mut v, "line", 0.0, total_h - 1.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.raised)) }),
+            })
+        })
+    }
+}

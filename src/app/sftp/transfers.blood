@@ -1,0 +1,323 @@
+/// Replica demo SFTP command layer: demo transfer tick and queue transfers (`app.cpp:843-854`
+/// tick; `sftp.cpp:816-882` enqueueTransfer, refresh, delete).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Demo transfer tick (`app.cpp:843-854`)
+// ---------------------------------------------------------------------------
+/// True while any transfer has status Active.
+pub fn rep_sftp_has_active_transfer(s: RepState) -> bool {
+    let i = 0u64
+    while i < s.sftp.transfers.len() {
+        if s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True while any demo (non-live) transfer has status Active: the fake `speed` tick only
+/// animates demo rows; live transfers are executed by the live SFTP pump on `.Tick`.
+fn rep_sftp_has_active_demo_transfer(s: RepState) -> bool {
+    for t in s.sftp.transfers {
+        if !t.live && t.status == REP_XFER_ACTIVE {
+            return true
+        }
+    }
+    false
+}
+
+/// True when demo transfers should be ticking: the transfer queue is visible (`view == Sftp` or
+/// the Files dock is open) and at least one demo transfer is Active. `.Tick` scheduling uses this.
+pub fn rep_sftp_tick_wanted(s: RepState) -> bool {
+    (s.view is .Sftp || s.files_dock) && rep_sftp_has_active_demo_transfer(s)
+}
+
+/// Demo transfer tick (app.cpp:843-854): advances every Active demo transfer with a non-zero
+/// total by `speed * dt_ms / 1000` while the queue is visible (`view == Sftp || files_dock`);
+/// clamps at `total` and flips the status to Done. Live rows (`live = true`) are never touched.
+/// Called with `dt_ms = 16.0` from `.Tick`; exposed for tests.
+pub fn rep_sftp_tick(mut s: RepState, dt_ms: f64) {
+    if !(s.view is .Sftp || s.files_dock) {
+        return
+    }
+    let secs = dt_ms / 1000.0
+    let i = 0u64
+    while i < s.sftp.transfers.len() {
+        if s.sftp.transfers[i].status == REP_XFER_ACTIVE && !s.sftp.transfers[i].live
+            && s.sftp.transfers[i].total > 0u64 {
+            let step = s.sftp.transfers[i].speed * secs
+            let nd = s.sftp.transfers[i].done + step
+            let tot = s.sftp.transfers[i].total.to_f64()
+            if nd >= tot {
+                s.sftp.transfers[i].done = tot
+                s.sftp.transfers[i].status = REP_XFER_DONE
+            } else {
+                s.sftp.transfers[i].done = nd
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Arms one 16 ms demo transfer `.Tick` timer when transfers want ticking and none is armed yet.
+/// Snapshot runs (`s.snap`) never advance transfers so static scene fixtures stay intact.
+fn rep_sftp_arm_tick(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.snap {
+        return
+    }
+    if rep_sftp_tick_wanted(s) && !s.sftp_tick_armed {
+        s.sftp_tick_armed = true
+        cmds.after(std.time.millis(16i64), .Tick)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transfers (`sftp.cpp:816-882` enqueueTransfer)
+// ---------------------------------------------------------------------------
+/// Queues a transfer: demo rows animate via the fake tick; live rows (`live = true`) carry the
+/// exact source/destination paths and are executed by the live SFTP pump. `row_index >= 0` names
+/// the source row explicitly (drag & drop); `row_index < 0` uses the source pane's selection
+/// (toolbar buttons). `folder_row >= 0` targets that folder row in the destination pane instead
+/// of its current directory. Toast copy: `Uploading “x” → <destLabel>` /
+/// `Downloading “x” → <destLabel>`.
+fn rep_sftp_enqueue(mut s: RepState, dir: u8, row_index: i64, folder_row: i64) {
+    let upload = dir == REP_XFER_UPLOAD
+    let via_drop = row_index >= 0i64
+    let src_side: u8 = if upload {
+        REP_SIDE_LOCAL
+    } else {
+        REP_SIDE_REMOTE
+    }
+    let src_list = rep_sftp_entries_for(s.sftp, src_side)
+    let entry_idx: i64 = if via_drop {
+        if row_index < src_list.len().to_i64() {
+            row_index
+        } else {
+            -1i64
+        }
+    } else {
+        rep_sftp_selected_index(s.sftp, src_side)
+    }
+    if via_drop {
+        if entry_idx < 0i64 {
+            return // source listing changed under the drag: drop is a silent no-op
+        }
+        if src_list[entry_idx.to_u64()].kind == REP_FILE_DIR {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Folder transfer isn't supported yet.")
+            return
+        }
+    } else {
+        if entry_idx < 0i64 || src_list[entry_idx.to_u64()].kind == REP_FILE_DIR {
+            if upload {
+                rep_push_toast(mut s, REP_TOAST_INFO, "Select a file to upload — folder transfer isn't supported yet.")
+            } else {
+                rep_push_toast(mut s, REP_TOAST_INFO, "Select a file to download — folder transfer isn't supported yet.")
+            }
+            return
+        }
+    }
+    let entry = src_list[entry_idx.to_u64()].clone()
+    // Optional destination folder row override.
+    let mut_folder_name = ""
+    if folder_row >= 0i64 {
+        let dest_list = rep_sftp_entries_for(
+            s.sftp,
+            if upload {
+                REP_SIDE_REMOTE
+            } else {
+                REP_SIDE_LOCAL
+            },
+        )
+        if folder_row < dest_list.len().to_i64() && dest_list[folder_row.to_u64()].kind == REP_FILE_DIR {
+            mut_folder_name = dest_list[folder_row.to_u64()].name.clone()
+        }
+    }
+    let dest_side: u8 = if upload {
+        REP_SIDE_REMOTE
+    } else {
+        REP_SIDE_LOCAL
+    }
+    let base_path = if upload {
+        rep_sftp_remote_key(s.sftp)
+    } else {
+        rep_sftp_local_key(s.sftp)
+    }
+    let base_label = if upload {
+        base_path.clone()
+    } else if s.sftp.local_path.is_empty() {
+        "C:".clone()
+    } else {
+        s.sftp.local_path[s.sftp.local_path.len() - 1u64].clone()
+    }
+    let dest_path = if mut_folder_name.is_empty() {
+        base_path.clone()
+    } else if base_path == "/" {
+        "/${mut_folder_name}"
+    } else {
+        "${base_path}/${mut_folder_name}"
+    }
+    let dest_label = if mut_folder_name.is_empty() {
+        base_label.clone()
+    } else if upload {
+        dest_path.clone()
+    } else {
+        mut_folder_name.clone()
+    }
+    if !s.demo {
+        // Live: queue a real transfer row. The pump executes it from the exact source path to
+        // the exact destination directory (`.part` + rename on both sides); the fake tick skips
+        // `live` rows.
+        let paths = rep_sftp_live_xfer_paths(
+            upload,
+            s.sftp.local_path.clone(),
+            s.sftp.remote_path.clone(),
+            entry.name.clone(),
+            mut_folder_name.clone(),
+        )
+        let id = s.sftp.next_transfer_id
+        s.sftp.next_transfer_id += 1u64
+        let name = entry.name.clone()
+        s.sftp.transfers.push(RepTransfer {
+            id,
+            name: name.clone(),
+            dir,
+            dest_side,
+            dest_path: dest_path.clone(),
+            dest_label: dest_label.clone(),
+            entry: entry.clone(),
+            total: entry.size,
+            done: 0.0,
+            speed: 0.0,
+            status: REP_XFER_ACTIVE,
+            error: "",
+            live: true,
+            src_path: paths.src_path.clone(),
+            dest_dir: paths.dest_dir.clone(),
+        })
+        if upload {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Uploading “${name}” → ${dest_label}")
+        } else {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Downloading “${name}” → ${dest_label}")
+        }
+        return
+    }
+    let id = s.sftp.next_transfer_id
+    s.sftp.next_transfer_id += 1u64
+    let total = if entry.size > 0u64 {
+        entry.size
+    } else {
+        1u64
+    }
+    let duration = 1.6 + (id % 4u64).to_f64() * 0.45
+    let speed = total.to_f64() / duration
+    let mut_dest = entry.clone()
+    mut_dest.modified = "25 Dec 2026".clone()
+    let name = entry.name.clone()
+    s.sftp.transfers.push(RepTransfer {
+        id,
+        name: name.clone(),
+        dir,
+        dest_side,
+        dest_path: dest_path.clone(),
+        dest_label: dest_label.clone(),
+        entry: mut_dest,
+        total,
+        done: 0.0,
+        speed,
+        status: REP_XFER_ACTIVE,
+        error: "",
+    })
+    if upload {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Uploading “${name}” → ${dest_label}")
+    } else {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Downloading “${name}” → ${dest_label}")
+    }
+}
+
+
+fn rep_sftp_refresh(mut s: RepState) {
+    let side = s.sftp.active_side
+    if !s.demo {
+        // Live: mark the active side for a real re-list on the next pump pass (local Fs list or
+        // remote `sftp_list`) and allow a failed/aborted connect to be retried.
+        if side == REP_SIDE_LOCAL {
+            s.live_sftp.want_local_list = true
+        } else {
+            s.live_sftp.want_remote_list = true
+        }
+        s.live_sftp.failed_valid = false
+        if side == REP_SIDE_LOCAL {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Local folder refreshed")
+        } else {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Remote folder refreshed")
+        }
+        return
+    }
+    let key = rep_sftp_key_for(s.sftp, side)
+    let existing = if side == REP_SIDE_LOCAL {
+        s.sftp.local_dirs.get_cloned_str(key.clone())
+    } else {
+        s.sftp.remote_dirs.get_cloned_str(key.clone())
+    }
+    match move existing {
+        .Some(entries) => {
+            entries.sort_by(rep_sftp_entry_cmp)
+            rep_sftp_put_entries(mut s.sftp, side, key, entries)
+        }
+        .None => ()
+    }
+    if side == REP_SIDE_LOCAL {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Local folder refreshed")
+    } else {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Remote folder refreshed")
+    }
+}
+
+fn rep_sftp_delete_selected(mut s: RepState) {
+    let side = s.sftp.active_side
+    let si = rep_sftp_selected_index(s.sftp, side)
+    if si < 0i64 {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Select a file or folder to delete")
+        return
+    }
+    let list = rep_sftp_entries_for(s.sftp, side)
+    let name = list[si.to_u64()].name.clone()
+    let key = rep_sftp_key_for(s.sftp, side)
+    if !s.demo {
+        // Live: queue the real delete (Fs remove / SFTP remove or rmdir) for the pump.
+        let is_dir = list[si.to_u64()].kind == REP_FILE_DIR
+        let dir = if side == REP_SIDE_LOCAL {
+            rep_sftp_local_abs(s.sftp.local_path.clone())
+        } else {
+            rep_sftp_remote_abs(s.sftp.remote_path.clone())
+        }
+        let op = RepLiveSftpOp {
+            kind: REP_LSFTP_OP_DELETE,
+            side,
+            dir,
+            name: name.clone(),
+            from: "",
+            is_dir,
+        }
+        if side == REP_SIDE_LOCAL {
+            s.live_sftp.local_ops.push(op)
+        } else {
+            s.live_sftp.remote_ops.push(op)
+        }
+        return
+    }
+    let keep: Vec<RepFileEntry> = []
+    let i = 0u64
+    while i < list.len() {
+        if list[i].name != name {
+            keep.push(list[i].clone())
+        }
+        i += 1u64
+    }
+    rep_sftp_put_entries(mut s.sftp, side, key, keep)
+    rep_sftp_set_sel(mut s.sftp, side, "")
+    rep_sftp_close_inline(mut s.sftp)
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Deleted “${name}”")
+}

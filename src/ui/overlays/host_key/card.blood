@@ -1,0 +1,205 @@
+/// Replica host-key dialogs - fingerprint card pieces (split from host_key.blood): shared
+/// metrics and record, mono fingerprint font, card measure, dialog header row and
+/// fingerprint card.
+namespace bloodterm
+
+const REP_HK_PAD: f32 = 24.0
+const REP_HK_GAP: f32 = 14.0
+
+@derive(Copy)
+struct RepHkFpCard {
+    card_w: f32,
+    copy_btn: f32,
+    head_h: f32,
+    fp_text_h: f32,
+    height: f32,
+}
+
+/// `fpStyle` (`hostkey.cpp:31-34`): JetBrains Mono Medium 13 / 20.
+fn rep_hk_fp_font() -> ui.Font {
+    theme.font(13.0, theme.F_MONO_MED, 20.0)
+}
+
+/// `measureFpCard` (`hostkey.cpp:40-47`).
+fn rep_hk_measure_fp_card(mut v: ui.View<RepMsg>, card_w: f32, fp: str, with_copy: bool) -> RepHkFpCard {
+    let copy_btn = if with_copy {
+        26.0
+    } else {
+        0.0
+    }
+    let head_h = std.num.max<f32>(16.0, copy_btn)
+    let fp_text_h = rep_wrap_h(mut v, fp, rep_hk_fp_font(), card_w - 24.0)
+    let height = 12.0 + head_h + 6.0 + 20.0 + 6.0 + fp_text_h + 12.0
+    RepHkFpCard {
+        card_w: card_w,
+        copy_btn: copy_btn,
+        head_h: head_h,
+        fp_text_h: fp_text_h,
+        height: height,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header row (`headerRowHeight` 70-72, `drawHeaderRow` 74-92)
+// ---------------------------------------------------------------------------
+
+fn rep_hk_header_row(
+    mut v: ui.View<RepMsg>,
+    t: theme.Palette,
+    row_w: f32,
+    row_h: f32,
+    danger: bool,
+    title: str,
+    subtitle: str,
+    badge_label: str,
+    badge_tone: RepBadgeTone,
+) {
+    let badge_w = rep_badge_w(mut v, badge_label)
+    let col_w = row_w - 40.0 - 11.0 - 11.0 - badge_w
+    let title_s = rep_elide(mut v, title, theme.h1(), col_w - 0.5)
+    let sub_s = rep_elide(mut v, subtitle.clone(), theme.small(), col_w - 0.5)
+    let tile_bg = if danger {
+        rep_flat(t.danger_soft, t.panel)
+    } else {
+        rep_flat(t.accent_soft, t.panel)
+    }
+    let tile_border = if danger {
+        rep_over(t.danger, tile_bg, 0.45)
+    } else {
+        rep_flat(t.accent_line, tile_bg)
+    }
+    v.stack("hk-head", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(row_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("tile-pos", rep_ov_at(0.0, (row_h - 40.0) * 0.5, 40.0, 40.0)) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(40.0),
+                h: .Fixed(40.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(tile_bg),
+                    radius: theme.R_MD,
+                    border_w: 1.0,
+                    border: .Some(tile_border),
+                }),
+            }) { mut v =>
+                rep_icon(
+                    mut v,
+                    "ic",
+                    if danger {
+                        .Warning
+                    } else {
+                        .Shield
+                    },
+                    20.0,
+                    if danger {
+                        t.danger_text
+                    } else {
+                        t.accent_text
+                    },
+                )
+            }
+        }
+        v.col("txt-pos", rep_ov_at(51.0, 0.0, col_w, row_h)) { mut v =>
+            rep_label_w(mut v, "title", title_s, theme.h1(), t.text, .Left, col_w)
+            rep_gap_h(mut v, "g", 2.0)
+            rep_label_w(mut v, "sub", sub_s, theme.small(), t.muted, .Left, col_w)
+        }
+        v.col("badge-pos", rep_ov_at(row_w - badge_w, (row_h - 20.0) * 0.5, badge_w, 20.0)) { mut v =>
+            rep_badge(mut v, "badge", badge_label, badge_tone, t, t.panel, badge_w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint card (`measureFpCard` / `drawFpCard` 36-68)
+// ---------------------------------------------------------------------------
+
+fn rep_hk_fp_card(
+    mut v: ui.View<RepMsg>,
+    t: theme.Palette,
+    c: RepHkFpCard,
+    label: str,
+    label_color: ui.Color,
+    key_type: str,
+    tone: RepBadgeTone,
+    fp: str,
+    fp_color: ui.Color,
+    danger: bool,
+    with_copy: bool,
+) {
+    let card_w = c.card_w
+    let iw = card_w - 24.0
+    let card_bg = if danger {
+        rep_flat(t.danger_soft, t.panel)
+    } else {
+        t.input_bg
+    }
+    let card_border = if danger {
+        rep_over(t.danger, card_bg, 0.45)
+    } else {
+        rep_flat(t.hairline, card_bg)
+    }
+    let label_w = iw - (if with_copy {
+        c.copy_btn + 8.0
+    } else {
+        0.0
+    })
+    let badge_w = rep_badge_w(mut v, key_type.clone())
+    let lines = rep_wrap_split(mut v, fp, rep_hk_fp_font(), iw)
+    v.col("hk-fp-card", ui.Box {
+        w: .Fixed(card_w),
+        h: .Fixed(c.height),
+        gap: 0.0,
+        pad: ui.Insets.all(12.0),
+        style: v.style(ui.Style {
+            bg: .Some(card_bg),
+            radius: theme.R_MD,
+            border_w: 1.0,
+            border: .Some(card_border),
+        }),
+    }) { mut v =>
+        v.stack("hk-fp-in", ui.Box {
+            w: .Fixed(iw),
+            h: .Fixed(c.height - 24.0),
+            gap: 0.0,
+        }) { mut v =>
+            if with_copy {
+                v.col("copy-pos", rep_ov_at(iw - c.copy_btn, 0.0, c.copy_btn, c.copy_btn)) { mut v =>
+                    rep_icon_btn(
+                        mut v,
+                        "hostkey:copy-fp",
+                        .Copy,
+                        c.copy_btn,
+                        c.copy_btn,
+                        .Ghost,
+                        t,
+                        15.0,
+                        card_bg,
+                        .Some(.Cmd("hostkey:copy-fp")),
+                    )
+                }
+            }
+            v.col("lbl-pos", rep_ov_at(0.0, 0.0, label_w, c.head_h)) { mut v =>
+                v.row("lbl-row", ui.Box {
+                    w: .Fixed(label_w),
+                    h: .Fixed(c.head_h),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    rep_label_w(mut v, "t", label, theme.label(), label_color, .Left, label_w)
+                }
+            }
+            v.col("badge-pos", rep_ov_at(0.0, c.head_h + 6.0, badge_w, 20.0)) { mut v =>
+                rep_badge(mut v, "badge", key_type.clone(), tone, t, card_bg, badge_w)
+            }
+            v.col("fp-pos", rep_ov_at(0.0, c.head_h + 32.0, iw, c.fp_text_h)) { mut v =>
+                rep_text_lines(mut v, "fp", lines, rep_hk_fp_font(), fp_color, .Left, iw)
+            }
+        }
+    }
+}

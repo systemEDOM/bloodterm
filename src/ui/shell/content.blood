@@ -1,0 +1,289 @@
+/// Replica main content area (split from `shell.blood`; mirrors CppTerm `src/ui/shell.cpp:746-777`):
+/// files dock / full-window SFTP swap (`rep_content`, `rep-content-sftp` fades in on mount), the
+/// terminal area (`rep_terminal_area`: launcher, single terminal surface, or two panes), split
+/// pane (`rep_split_pane`) and the 28 px pane header (`rep_pane_header` with the fading focus
+/// edge on `MOTION_TOUCH`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Content area: files dock / SFTP placeholder / terminal area (shell.cpp:746-777)
+// ---------------------------------------------------------------------------
+
+fn rep_content(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let win_w = v.width()
+    let main_w = win_w - if collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    if s.files_dock && s.view is .Terminal && win_w >= REP_FILES_DOCK_MIN_W && !s.tabs.is_empty() {
+        // `filesDockSideBySide`: terminal left, 1 px hairline, SFTP dock right.
+        let dock_w = rep_files_dock_width(win_w)
+        let term_w = main_w - dock_w - 1.0
+        v.row("rep-content", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            v.col("content-term", ui.Box {
+                w: .Fixed(term_w),
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                rep_terminal_area(s, collapsed, t, mut v)
+            }
+            v.rect("content-dock-div", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fill,
+                style: v.style(ui.Style { bg: .Some(t.hairline) }),
+            })
+            v.col("content-dock", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                style: v.style(ui.Style { bg: .Some(t.bg) }),
+            }) { mut v =>
+                rep_files_dock_view(s, t, mut v)
+            }
+        }
+    } else if (s.view is .Sftp) || s.files_dock {
+        // Full-window SFTP / Files view (`paintSftp`): fades in on mount (no vertical travel).
+        v.col("rep-content-sftp", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            style: v.style(ui.Style { bg: .Some(t.bg), ..m_fade_style() }),
+        }) { mut v =>
+            rep_sftp_view(s, t, mut v)
+        }
+    } else {
+        rep_terminal_area(s, collapsed, t, mut v)
+    }
+}
+
+/// `paintTerminalArea` (`shell.cpp:608-631`): launcher when there are no tabs, two panes when
+/// the active and split tabs both resolve and differ, else the single tab straight in `area`.
+fn rep_terminal_area(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    if s.tabs.is_empty() {
+        rep_launcher(s, collapsed, t, mut v)
+        return
+    }
+    let ai = rep_tab_index(s, s.active_tab)
+    let bi = rep_tab_index(s, s.split_tab)
+    let area_w = v.width() - if collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let area_h = v.height() - theme.STATUS_H - theme.TAB_STRIP_H - rep_upd_strip_h(s)
+    if ai >= 0i64 && bi >= 0i64 && ai != bi {
+        let left_w = ((area_w - 1.0) * 0.5).to_i64().to_f32()
+        let right_w = area_w - left_w - 1.0
+        let pane_h = area_h - 28.0
+        v.row("term-split", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            v.col("pane-left", ui.Box {
+                w: .Fixed(left_w),
+                h: .Fill,
+                gap: 0.0,
+                style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+            }) { mut v =>
+                rep_split_pane(s, ai.to_u64(), left_w, pane_h, s.focus_pane == 0u8, t, mut v)
+            }
+            v.rect("split-divider", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fill,
+                style: v.style(ui.Style { bg: .Some(t.term_line) }),
+            })
+            v.col("pane-right", ui.Box {
+                w: .Fixed(right_w),
+                h: .Fill,
+                gap: 0.0,
+                style: v.style(ui.Style { bg: .Some(t.term_bg) }),
+            }) { mut v =>
+                rep_split_pane(s, bi.to_u64(), right_w, pane_h, s.focus_pane == 1u8, t, mut v)
+            }
+        }
+    } else {
+        let ti = if ai >= 0i64 {
+            ai
+        } else {
+            bi
+        }
+        if ti < 0i64 {
+            rep_launcher(s, collapsed, t, mut v)
+            return
+        }
+        rep_terminal_surface(s, s.tabs[ti.to_u64()], area_w, area_h, true, s.settings.term_px, t, mut v)
+    }
+}
+
+// Split pane (`paintSplitPane` shell.cpp:571-606): 28 px header + terminal surface.
+fn rep_split_pane(
+    s: RepState,
+    tab_ix: u64,
+    pane_w: f32,
+    pane_h: f32,
+    focused: bool,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let tab = s.tabs[tab_ix]
+    rep_pane_header(tab, pane_w, focused, t, mut v)
+    rep_terminal_surface(s, tab, pane_w, pane_h, focused, s.settings.term_px, t, mut v)
+}
+
+// Pane header: term_bg_soft bar, optional 2 px accent top edge when focused, status dot r3 at
+// (+15, cy), title at x=25 (max 160), right-aligned status word before the close button, target
+// between them, Ghost X close 24x24 at (w-28, +2).
+fn rep_pane_header(tab: RepTab, w: f32, focused: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let word = rep_pane_word(tab.status)
+    let word_w = v.measure_text(word, theme.micro())
+    let raw_lw = v.measure_text(tab.label, theme.small_medium())
+    let label_w = if raw_lw > 160.0 {
+        160.0
+    } else {
+        raw_lw
+    }
+    let target = rep_host_target_full(tab.hostname, tab.port, tab.username)
+    let close_x = w - 28.0
+    let right_edge = close_x - 7.0 - word_w - 7.0
+    let tx = 25.0 + label_w + 7.0
+    let target_avail = right_edge - tx
+    v.stack("pane-head", ui.Box {
+        w: .Fill,
+        h: .Fixed(28.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.term_bg_soft) }),
+    }) { mut v =>
+        v.on_click(.Cmd("pane-focus:${tab.id}"))
+        if focused {
+            // Focus edge fades in on `MOTION_TOUCH` (the slot row is the outermost new node).
+            let top_st = v.style(ui.Style {
+                fade_enter: true,
+                transition: .Curve(MOTION_TOUCH.enter),
+            })
+            v.row("head-top", ui.Box {
+                w: .Fill,
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                style: top_st,
+            }) { mut v =>
+                v.rect("head-top-bar", ui.Box {
+                    w: .Fill,
+                    h: .Fixed(2.0),
+                    style: v.style(ui.Style { bg: .Some(t.accent) }),
+                })
+            }
+        }
+        v.row("head-main", ui.Box {
+            w: .Fill,
+            h: .Fixed(28.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 0.0,
+                right: 4.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("dot-slot", ui.Box {
+                w: .Fixed(25.0),
+                h: .Fixed(17.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 12.0,
+                    top: 11.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_dot(mut v, "dot", 3.0, rep_status_color(t, tab.status))
+            }
+            v.col("lbl-slot", ui.Box {
+                w: .Fixed(label_w + 2.0),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                justify: .Center,
+                // CppTerm's text baseline carries a +0.5 px optical nudge the engine omits.
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: 1.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_label_w(
+                    mut v,
+                    "lbl",
+                    tab.label,
+                    theme.small_medium(),
+                    t.term_white,
+                    .Left,
+                    label_w + 2.0,
+                )
+            }
+            if target_avail > 20.0 {
+                rep_gap_w(mut v, "tg", 5.0)
+                v.col("tgt-slot", ui.Box {
+                    w: .Fixed(target_avail),
+                    h: .Fixed(28.0),
+                    gap: 0.0,
+                    justify: .Center,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 1.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_label_w(mut v, "tgt", target, theme.mono_micro(), t.term_dim, .Left, target_avail)
+                }
+            }
+            v.space()
+            v.col("word-slot", ui.Box {
+                w: .Fixed(word_w + 2.0),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                justify: .Center,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: 1.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_label_w(mut v, "word", word, theme.micro(), t.term_dim, .Right, word_w + 2.0)
+            }
+            rep_gap_w(mut v, "cg", 7.0)
+            v.col("close-slot", ui.Box {
+                w: .Fixed(24.0),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                justify: .Center,
+            }) { mut v =>
+                rep_icon_btn(
+                    mut v,
+                    "close",
+                    .X,
+                    24.0,
+                    24.0,
+                    .Ghost,
+                    t,
+                    12.0,
+                    t.term_bg_soft,
+                    .Some(.Cmd("tab-close:${tab.id}")),
+                )
+            }
+        }
+    }
+}

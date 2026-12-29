@@ -1,0 +1,28 @@
+/// Replica host editor overlay - sheet metrics and helpers (split from host_editor.blood):
+/// sheet width/gap constants, group chip record, wrapped paragraph and `.Left` convenience.
+namespace bloodterm
+
+const REP_HE_SHEET_W: f32 = 468.0
+const REP_HE_PAD_X: f32 = 22.0
+const REP_HE_GAP: f32 = 13.0
+
+struct RepHeChip {
+    id: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    selected: bool,
+}
+
+/// Wrapped paragraph emitted line by line (`rep_wrap_split` + `rep_text_lines`) so every line
+/// advances by the theme line height.
+fn rep_he_wrap<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, color: ui.Color, align: ui.TextAlign, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, align, w)
+}
+
+/// `.Left` convenience.
+fn rep_he_para<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, color: ui.Color, w: f32) {
+    rep_he_wrap(mut v, key, text, font, color, .Left, w)
+}

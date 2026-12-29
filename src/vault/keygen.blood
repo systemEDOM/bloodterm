@@ -1,0 +1,287 @@
+/// Ed25519 OpenSSH key generation (unencrypted `openssh-key-v1` armor) and vault save.
+///
+/// Mirrors the reference `generateEd25519OpenSshKey` + `Vault::saveKey` flow:
+/// - seed from `std.crypto.ed25519_keygen` (OS entropy), public key from `std.crypto.ed25519_public`
+/// - public line `ssh-ed25519 <b64(pubBlob)> <comment>`
+/// - fingerprint `SHA256:` + unpadded standard base64 of `sha256(pubBlob)`
+/// - private armor: `openssh-key-v1\0`, cipher `none`, kdf `none`, empty kdfoptions, 1 key,
+///   public blob, private section (checkint x2, `ssh-ed25519`, pub32, seed||pub32, comment,
+///   1..N padding to a multiple of 8 bytes), base64 wrapped at 70 columns between the OpenSSH
+///   armor markers
+/// - the armor is sealed into `ssh_keys.private_key_sealed` with AAD
+///   `<vault_id>|ssh_keys|<record_id>|private_key` (`has_passphrase = 0`, `passphrase_sealed = NULL`)
+namespace bloodterm.vault
+
+const KEY_TYPE: str = "ssh-ed25519"
+const KEY_COMMENT_DOMAIN: str = "@cppterm"
+const ARMOR_BEGIN: str = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+const ARMOR_END: str = "-----END OPENSSH PRIVATE KEY-----\n"
+const ARMOR_WRAP_COLUMNS: u64 = 70u64
+const KEY_NAME_FIELD: str = "key name"
+const ERR_KEY_NAME_EXISTS: str = "A key with this name already exists."
+const ERR_KEY_FINGERPRINT_EXISTS: str = "A key with this fingerprint already exists."
+
+/// A freshly generated, unencrypted Ed25519 key: `SshKey` metadata plus the private OpenSSH armor.
+pub struct GeneratedKey {
+    pub name: str = ""
+    pub key_type: str = KEY_TYPE
+    pub fingerprint_sha256: str = ""
+    pub public_key: str = ""
+    pub has_passphrase: bool = false
+    pub private_key_openssh: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers (SSH string = u32 big-endian length || bytes)
+// ---------------------------------------------------------------------------
+fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn put_blob(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+fn validated_key_name(name: str) -> str fails { VaultError } {
+    match (try bloodterm.model.validate_name(KEY_NAME_FIELD, name)) {
+        .Ok(v) => v
+        .Err(e) => fail VaultError.InvalidInput(core_text(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation (no vault access)
+// ---------------------------------------------------------------------------
+/// Generates an unencrypted Ed25519 OpenSSH keypair.
+///
+/// `name` is stored verbatim on the returned [`GeneratedKey`] (`save_generated_key` trims and
+/// validates it). `comment` is embedded in the public line (after a single space, even when
+/// empty) and in the private key's comment field; the reference live keychain passes
+/// `<name>@cppterm`.
+///
+/// Fails with `VaultError.Crypto(CryptoError.Random)` when OS entropy is unavailable.
+pub fn generate_ed25519_key(
+    name: str,
+    comment: str,
+) -> GeneratedKey needs { std.sys.Random } fails { VaultError } {
+    let seed = match (try std.crypto.ed25519_keygen()) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+    let pub32 = std.crypto.ed25519_public(seed)
+
+    // Public blob: string("ssh-ed25519") || string(pub32).
+    let pub_blob = std.bytes.Bytes.with_capacity(51u64)
+    put_str(mut pub_blob, KEY_TYPE)
+    put_blob(mut pub_blob, pub32)
+
+    let pub_b64 = std.enc.base64_str(pub_blob.view_of(), std.enc.Base64.Standard)
+    let public_line = "${KEY_TYPE} ${pub_b64} ${comment}"
+    let digest = std.crypto.sha256(pub_blob.view_of())
+    let fp_b64 = std.enc.base64_str(digest, std.enc.Base64.StandardNoPad)
+    let fingerprint = "SHA256:${fp_b64}"
+
+    // checkint: 4 random bytes written twice (SSH u32 big-endian).
+    let check = match (try bloodterm.crypto.random_bytes(4u64)) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+
+    // Private section: checkint, checkint, keytype, pubkey, privkey(seed || pub), comment, padding.
+    let priv_sec = std.bytes.Bytes.with_capacity(128u64)
+    priv_sec.push_bytes(check.view_of())
+    priv_sec.push_bytes(check.view_of())
+    put_str(mut priv_sec, KEY_TYPE)
+    put_blob(mut priv_sec, pub32)
+    let sk = std.bytes.Bytes.with_capacity(64u64)
+    sk.push_bytes(seed)
+    sk.push_bytes(pub32)
+    put_blob(mut priv_sec, sk.view_of())
+    put_str(mut priv_sec, comment)
+    let pad: u8 = 1u8
+    while priv_sec.len() % 8u64 != 0u64 {
+        priv_sec.push_byte(pad)
+        pad += 1u8
+    }
+
+    // Outer container: magic, cipher, kdf, kdfoptions, nkeys, public blob, private section.
+    let inner = std.bytes.Bytes.with_capacity(256u64)
+    inner.push_bytes(b"openssh-key-v1\x00")
+    put_str(mut inner, "none")
+    put_str(mut inner, "none")
+    put_str(mut inner, "")
+    inner.push_u32_be(1u32)
+    put_blob(mut inner, pub_blob.view_of())
+    put_blob(mut inner, priv_sec.view_of())
+
+    // Armor: standard padded base64 wrapped at 70 columns between the marker lines.
+    let b64 = std.enc.base64_str(inner.view_of(), std.enc.Base64.Standard)
+    let armor = std.text.Builder.new()
+    armor.push_str(ARMOR_BEGIN)
+    let at: u64 = 0u64
+    while at < b64.len() {
+        let left = b64.len() - at
+        let take = if left < ARMOR_WRAP_COLUMNS {
+            left
+        } else {
+            ARMOR_WRAP_COLUMNS
+        }
+        let line = b64[at..(at + take)].clone()
+        armor.push_str(line)
+        armor.push_str("\n")
+        at += take
+    }
+    armor.push_str(ARMOR_END)
+
+    GeneratedKey {
+        name: name.clone(),
+        key_type: KEY_TYPE.clone(),
+        fingerprint_sha256: fingerprint,
+        public_key: public_line,
+        has_passphrase: false,
+        private_key_openssh: armor.finish(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault save
+// ---------------------------------------------------------------------------
+/// Saves a generated key as a new `ssh_keys` row (always unencrypted: `has_passphrase = 0`,
+/// `passphrase_sealed = NULL`) and returns the stored `SshKey` (new UUIDv7 id, trimmed name,
+/// `created_at = updated_at = now`).
+///
+/// The private armor is sealed with the session DEK and AAD
+/// `<vault_id>|ssh_keys|<id>|private_key` (blob `0x01 || nonce(24) || ct+tag`), readable through
+/// `key_private_material`.
+///
+/// Errors:
+/// - `Locked`: session is not unlocked
+/// - `InvalidInput(msg)`: key type is not `ssh-ed25519`, or `validate_name` rejects the name
+///   ("key name is required" / "key name must be at most 200 characters" /
+///   "key name cannot contain control characters")
+/// - `Conflict("A key with this name already exists.")`: another key has the same ASCII
+///   case-insensitive name
+/// - `Conflict("A key with this fingerprint already exists.")`: another key has the same
+///   `fingerprint_sha256`
+/// - `Crypto(CryptoError.Seal)`, `Io`, `Db`, `InUse`: sealing / id / SQLite failures
+pub fn save_generated_key(
+    s: VaultSession,
+    gen: GeneratedKey,
+) -> bloodterm.model.SshKey needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { VaultError } {
+    if !s.unlocked {
+        fail VaultError.Locked
+    }
+    if gen.key_type != KEY_TYPE {
+        fail VaultError.InvalidInput("only ssh-ed25519 keys are supported")
+    }
+    let nm = validated_key_name(gen.name)?
+    let key_id = match (try bloodterm.model.new_id()) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Io
+    }
+    let now = bloodterm.model.now_millis()
+    let sealed = match (try bloodterm.crypto.seal_record(
+        s.dek,
+        s.vault_id,
+        "ssh_keys",
+        key_id,
+        "private_key",
+        gen.private_key_openssh,
+    )) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+    }
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    xeq(mut db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed {
+        let _ = try {
+            db.exec("ROLLBACK")?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    } }
+    let same_name = xquery(
+        mut db,
+        "SELECT id FROM ssh_keys WHERE lower(name) = ?",
+        [bsqlite.OwnedVal.text(bloodterm.model.lower_ascii(nm))],
+    )?
+    if same_name.len() > 0u64 {
+        fail VaultError.Conflict(ERR_KEY_NAME_EXISTS)
+    }
+    let same_fp = xquery(
+        mut db,
+        "SELECT id FROM ssh_keys WHERE fingerprint_sha256 = ?",
+        [bsqlite.OwnedVal.text(gen.fingerprint_sha256)],
+    )?
+    if same_fp.len() > 0u64 {
+        fail VaultError.Conflict(ERR_KEY_FINGERPRINT_EXISTS)
+    }
+    let _ = xrun(
+        mut db,
+        "INSERT INTO ssh_keys (id, name, key_type, fingerprint_sha256, public_key, has_passphrase, private_key_sealed, passphrase_sealed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(key_id),
+            bsqlite.OwnedVal.text(nm),
+            bsqlite.OwnedVal.text(KEY_TYPE),
+            bsqlite.OwnedVal.text(gen.fingerprint_sha256),
+            bsqlite.OwnedVal.text(gen.public_key),
+            bsqlite.OwnedVal.blob(sealed),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(now),
+        ],
+    )?
+    xeq(mut db, "COMMIT")?
+    committed = true
+    bloodterm.model.SshKey {
+        id: key_id,
+        name: nm,
+        key_type: KEY_TYPE.clone(),
+        fingerprint_sha256: gen.fingerprint_sha256.clone(),
+        public_key: gen.public_key.clone(),
+        has_passphrase: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live keychain wrapper
+// ---------------------------------------------------------------------------
+/// Generates a key with an explicit comment and saves it in one call.
+///
+/// The name is trimmed and validated before generation (`InvalidInput`, see
+/// `save_generated_key`); duplicate name/fingerprint errors are `Conflict`. The public line uses
+/// `comment` verbatim and the armor embeds it.
+pub fn generate_and_save_key_with_comment(
+    s: VaultSession,
+    name: str,
+    comment: str,
+) -> bloodterm.model.SshKey needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { VaultError } {
+    let nm = validated_key_name(name)?
+    let gen = generate_ed25519_key(nm.clone(), comment)?
+    save_generated_key(s, gen)?
+}
+
+/// Generates an Ed25519 key for the live keychain and saves it: trims and validates `name`,
+/// uses `<trimmed name>@cppterm` as the comment (reference live behavior), seals the armor and
+/// inserts the `ssh_keys` row. Returns the stored `SshKey` (with its new `id`).
+///
+/// Errors: `InvalidInput` (empty/too long/control characters in name), `Conflict` (duplicate
+/// ASCII case-insensitive name: "A key with this name already exists."; duplicate fingerprint:
+/// "A key with this fingerprint already exists."), `Crypto(CryptoError.Random|Seal)`, `Io`,
+/// `Locked`, `Db`, `InUse`.
+pub fn generate_and_save_key(
+    s: VaultSession,
+    name: str,
+) -> bloodterm.model.SshKey needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { VaultError } {
+    let nm = validated_key_name(name)?
+    let comment = "${nm}${KEY_COMMENT_DOMAIN}"
+    let gen = generate_ed25519_key(nm.clone(), comment)?
+    save_generated_key(s, gen)?
+}

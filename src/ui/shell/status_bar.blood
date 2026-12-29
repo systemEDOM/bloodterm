@@ -1,0 +1,157 @@
+/// Replica status bar (split from `shell.blood`; mirrors CppTerm `src/ui/shell.cpp:633-702`):
+/// full-width 30 px `bar` strip with the 1 px top hairline, left session status (dot, target,
+/// status word, grid, RTT), the forwarding pill and the right actions (Lock vault, Settings).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Status bar (full width, h 30, bar bg, 1px top hairline; shell.cpp:633-702)
+// ---------------------------------------------------------------------------
+
+fn rep_status_bar(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let fi = rep_shell_focused_tab(s)
+    let has_tab = fi >= 0i64
+    let tab = if has_tab {
+        s.tabs[fi.to_u64()].clone()
+    } else {
+        RepTab {}
+    }
+    let fwd = rep_fwd_active_count(s)
+    let div_col = rep_flat(t.hairline_soft, t.bar)
+    v.stack("rep-status", ui.Box {
+        w: .Fill,
+        h: .Fixed(theme.STATUS_H),
+        style: v.style(ui.Style { bg: .Some(t.bar) }),
+    }) { mut v =>
+        v.row("st-row", ui.Box {
+            w: .Fill,
+            h: .Fixed(theme.STATUS_H),
+            gap: 0.0,
+            align: .Center,
+            pad: ui.Insets {
+                left: 12.0,
+                top: 0.0,
+                right: 6.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            if has_tab {
+                rep_dot(mut v, "st-dot", 3.5, rep_status_color(t, tab.status))
+                rep_gap_w(mut v, "st-g0", 9.0)
+                let target = rep_host_target_full(tab.hostname, tab.port, tab.username)
+                let raw_tw = v.measure_text(target, theme.mono_micro())
+                let tw = if raw_tw > 230.0 {
+                    230.0
+                } else {
+                    raw_tw
+                }
+                rep_label_w(mut v, "st-target", target, theme.mono_micro(), t.text_soft, .Left, tw + 2.0)
+                rep_gap_w(mut v, "st-g1", 7.0)
+                let word = rep_status_word(tab.status)
+                let ww = v.measure_text(word, theme.small())
+                let wcol = if tab.status is .Connected {
+                    t.success_text
+                } else if tab.status is .Disconnected {
+                    t.muted
+                } else if tab.status is .Failed {
+                    t.danger_text
+                } else {
+                    t.accent_text
+                }
+                rep_label_w(mut v, "st-word", word, theme.small(), wcol, .Left, ww + 2.0)
+                rep_gap_w(mut v, "st-g2", 7.0)
+                v.rect("st-div1", ui.Box {
+                    w: .Fixed(1.0),
+                    h: .Fixed(12.0),
+                    style: v.style(ui.Style { bg: .Some(div_col) }),
+                })
+                rep_gap_w(mut v, "st-g3", 9.0)
+                let grid = "${tab.cols} × ${tab.rows}"
+                let gw = v.measure_text(grid, theme.mono_micro())
+                rep_label_w(mut v, "st-grid", grid, theme.mono_micro(), t.muted, .Left, gw + 2.0)
+                if !tab.live && tab.status is .Connected {
+                    rep_gap_w(mut v, "st-g4", 7.0)
+                    v.rect("st-div2", ui.Box {
+                        w: .Fixed(1.0),
+                        h: .Fixed(12.0),
+                        style: v.style(ui.Style { bg: .Some(div_col) }),
+                    })
+                    rep_gap_w(mut v, "st-g5", 9.0)
+                    let rtt = "RTT ${rep_rtt_ms(tab.label)} ms"
+                    let rw = v.measure_text(rtt, theme.mono_micro())
+                    rep_label_w(mut v, "st-rtt", rtt, theme.mono_micro(), t.muted, .Left, rw + 2.0)
+                }
+            } else {
+                rep_label_w(mut v, "st-left", "No active session", theme.small(), t.muted, .Left, 260.0)
+            }
+            v.space()
+            if fwd > 0u64 {
+                let flabel = "${fwd} active"
+                let ftw = v.measure_text(flabel, theme.small_medium())
+                let pill_w = 13.0 + 5.0 + ftw + 14.0
+                v.row("st-fwd", ui.Box {
+                    w: .Fixed(pill_w),
+                    h: .Fixed(24.0),
+                    gap: 0.0,
+                    align: .Center,
+                    justify: .Start,
+                    pad: ui.Insets {
+                        left: 7.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                    style: v.style(ui.Style {
+                        hover_bg: .Some(rep_flat(t.hover, t.bar)),
+                        radius: theme.R_XS,
+                    }),
+                }) { mut v =>
+                    v.on_click(.Cmd("status-forwards"))
+                    rep_icon(mut v, "fwd-ic", .Forward, 13.0, t.accent_text)
+                    rep_gap_w(mut v, "fwd-g", 5.0)
+                    rep_label_w(mut v, "fwd-lbl", flabel, theme.small_medium(), t.accent_text, .Left, ftw + 2.0)
+                }
+                rep_gap_w(mut v, "st-gf", 4.0)
+            }
+            let bw = rep_btn_w(mut v, "Lock vault", true, true)
+            rep_btn(
+                mut v,
+                "lock-vault",
+                "Lock vault",
+                .Ghost,
+                t,
+                true,
+                true,
+                .Some(.Lock),
+                14.0,
+                .Center,
+                t.bar,
+                bw,
+                move .Some(.Cmd("lock-vault")),
+            )
+            rep_gap_w(mut v, "st-g6", 4.0)
+            rep_icon_btn(
+                mut v,
+                "tool-settings",
+                .Sliders,
+                28.0,
+                28.0,
+                .Ghost,
+                t,
+                15.0,
+                t.bar,
+                move .Some(.Cmd("tool-settings")),
+            )
+        }
+        v.col("st-line-box", ui.Box {
+            w: .Fill,
+            h: .Fixed(theme.STATUS_H),
+            gap: 0.0,
+        }) { mut v =>
+            v.rect("st-line", ui.Box {
+                w: .Fill,
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.bar)) }),
+            })
+        }
+    }
+}

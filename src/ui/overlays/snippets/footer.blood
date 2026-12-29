@@ -1,0 +1,151 @@
+/// Replica Snippets overlay - footer (split from snippets.blood): Delete / Paste / Run /
+/// Save snippet actions or the delete confirmation strip.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Footer (`snippets.cpp:416-447`)
+// ---------------------------------------------------------------------------
+
+fn rep_sn_footer(s: RepState, t: theme.Palette, dw: f32, footer_h: f32, mut v: ui.View<RepMsg>) {
+    let sn = s.snippet
+    let editing = !sn.editing_id.is_empty()
+    v.col("sn-footer", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(footer_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.rect("div", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(1.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+        })
+        rep_gap_h(mut v, "g0", 12.0)
+        v.row("sn-foot-row", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(28.0),
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets {
+                left: 20.0,
+                top: 0.0,
+                right: 20.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            if sn.confirm_delete && editing {
+                let del_label = "Delete snippet"
+                let del_w = rep_btn_w(mut v, del_label, true, true)
+                let cancel_label = "Cancel"
+                let can_w = rep_btn_w(mut v, cancel_label, true, false)
+                let text_w = std.num.max<f32>(0.0, dw - 40.0 - can_w - 8.0 - 8.0 - del_w)
+                let cf_short = rep_sn_elide(
+                    mut v,
+                    "Delete this snippet? This can't be undone.",
+                    theme.small_medium(),
+                    text_w,
+                )
+                rep_label_w(mut v, "cf", cf_short, theme.small_medium(), t.danger_text, .Left, text_w)
+                v.space()
+                rep_btn(
+                    mut v,
+                    "snippet:delete-cancel",
+                    cancel_label,
+                    .Ghost,
+                    t,
+                    true,
+                    true,
+                    .None,
+                    14.0,
+                    .Center,
+                    t.panel,
+                    can_w,
+                    .Some(.Cmd("snippet:delete-cancel")),
+                )
+                rep_btn(
+                    mut v,
+                    "snippet:delete-confirm",
+                    del_label,
+                    .Danger,
+                    t,
+                    true,
+                    true,
+                    .Some(.Trash),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    del_w,
+                    .Some(.Cmd("snippet:delete-confirm")),
+                )
+            } else {
+                if editing {
+                    let del_w = rep_btn_w(mut v, "Delete", true, true)
+                    rep_btn(
+                        mut v,
+                        "snippet:delete-ask",
+                        "Delete",
+                        .SoftDanger,
+                        t,
+                        true,
+                        true,
+                        .Some(.Trash),
+                        14.0,
+                        .Center,
+                        t.panel,
+                        del_w,
+                        .Some(.Cmd("snippet:delete-ask")),
+                    )
+                }
+                v.space()
+                let save_label = "Save snippet"
+                let save_w = rep_btn_w(mut v, save_label, true, true)
+                let run_w = rep_btn_w(mut v, "Run", true, true)
+                let paste_w = rep_btn_w(mut v, "Paste", true, true)
+                rep_btn(
+                    mut v,
+                    "snippet:paste",
+                    "Paste",
+                    .Subtle,
+                    t,
+                    true,
+                    true,
+                    .Some(.Copy),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    paste_w,
+                    .Some(.Cmd("snippet:paste")),
+                )
+                rep_btn(
+                    mut v,
+                    "snippet:run",
+                    "Run",
+                    .Subtle,
+                    t,
+                    true,
+                    true,
+                    .Some(.Bolt),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    run_w,
+                    .Some(.Cmd("snippet:run")),
+                )
+                rep_btn(
+                    mut v,
+                    "snippet:save",
+                    save_label,
+                    .Primary,
+                    t,
+                    true,
+                    true,
+                    .Some(.Check),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    save_w,
+                    .Some(.Cmd("snippet:save")),
+                )
+            }
+        }
+    }
+}

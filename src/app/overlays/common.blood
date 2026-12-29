@@ -1,0 +1,255 @@
+/// Replica demo overlay command handlers + field helpers, ported from CppTerm:
+/// `host_editor.cpp:791-888` (+ `addGroup`/`validateHost`/`saveHost`/`deleteHost`),
+/// `hostkey.cpp:200-292`, `keys.cpp:714-862` (+ keychain form/remove helpers),
+/// `snippets.cpp:56-173, 460-549`, `forwarding.cpp:41-157, 549-669`,
+/// `ie.cpp:953-1178, 1291-1392`, `palette.cpp:40-386, 620-671`.
+/// Dispatched from `rep_cmd` (actions/commands.blood) before the shell fallback.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Small shared helpers (strict index/int parsing, ids, string checks)
+// ---------------------------------------------------------------------------
+/// C++ `parseIndex`: 1..6 ASCII digits; -1 when invalid.
+fn rep_parse_index(text: str) -> i64 {
+    if text.is_empty() || text.len() > 6u64 {
+        return -1i64
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    v
+}
+
+/// Lenient `stoi`-style parse for command suffixes; returns `fallback` when not all digits.
+fn rep_parse_int_or(text: str, fallback: i64) -> i64 {
+    let t = text.trim()
+    if t.is_empty() || t.len() > 9u64 {
+        return fallback
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    v
+}
+
+fn rep_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Splits a vault error for overlay forms: `(true, message)` for field-level errors
+/// (`InvalidInput` / `Conflict`, message shown under the input) and `(false, mapped text)` for
+/// infrastructure failures (shown in the action error note / toast).
+fn rep_overlay_vault_error(e: bloodterm.vault.VaultError) -> (bool, str) {
+    match e {
+        .InvalidInput(m) => (true, m.clone()),
+        .Conflict(m) => (true, m.clone()),
+        _ => (false, rep_vault_error_text(e)),
+    }
+}
+
+/// C++ `parsePort` (host editor / forwarding): trim, 1..5 digits, 1..65535; -1 when invalid.
+fn rep_parse_port(raw: str) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 5u64 {
+        return -1i64
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if v < 1i64 || v > 65535i64 {
+        return -1i64
+    }
+    v
+}
+
+fn rep_now_ms() -> i64 needs { std.sys.Clock } {
+    bloodterm.model.now_millis()
+}
+
+fn rep_new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    bloodterm.model.new_id() ?? ""
+}
+
+fn rep_has_ws(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// C++ `hasControlChars`: C0 controls, DEL and U+0080..U+009F.
+fn rep_has_control_chars(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) {
+            return true
+        }
+    }
+    false
+}
+
+/// C++ `parseTags`: comma-split, trim, ASCII lowercase, drop empties, dedupe keeping first order.
+fn rep_parse_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    let i = 0u64
+    while i < parts.len() {
+        let part = rep_ascii_lower(parts[i].clone().trim().clone())
+        if !part.is_empty() {
+            let seen = false
+            for x in out {
+                if x == part {
+                    seen = true
+                }
+            }
+            if !seen {
+                out.push(part.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn rep_auth_index(auth: str) -> i64 {
+    if auth == "key" {
+        1i64
+    } else if auth == "agent" {
+        2i64
+    } else {
+        0i64
+    }
+}
+
+fn rep_auth_method_for_index(idx: i64) -> str {
+    if idx == 1i64 {
+        "key"
+    } else if idx == 2i64 {
+        "agent"
+    } else {
+        "password"
+    }
+}
+
+fn rep_key_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.keys.len() {
+        if s.keys[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_known_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.known.len() {
+        if s.known[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_snippet_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.snippets.len() {
+        if s.snippets[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_fwd_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.forwards.len() {
+        if s.forwards[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_group_name_of(s: RepState, group_id: str) -> str {
+    if group_id.is_empty() {
+        return ""
+    }
+    let i = 0u64
+    while i < s.groups.len() {
+        if s.groups[i].id == group_id {
+            return s.groups[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn rep_list_has(xs: Vec<str>, v: str) -> bool {
+    for x in xs {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every occurrence of `v` from a `Vec<str>` in place.
+fn rep_list_remove(mut xs: Vec<str>, v: str) {
+    let keep: Vec<str> = []
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] != v {
+            keep.push(xs[i].clone())
+        }
+        i += 1u64
+    }
+    xs = keep
+}

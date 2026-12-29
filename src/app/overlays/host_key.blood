@@ -1,0 +1,216 @@
+/// Replica overlay command handlers: host key dialog (hostkey.cpp:200-292).
+namespace bloodterm
+
+// ===========================================================================
+// 2. HOST KEY dialogs (hostkey.cpp:200-292)
+// ===========================================================================
+fn rep_cmd_host_key(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "hostkey:dialog" {
+        return true
+    }
+    if id == "hostkey:copy-fp" {
+        if !s.host_key.fingerprint.is_empty() {
+            let fp = s.host_key.fingerprint.clone()
+            let _ = rep_clipboard_set(fp)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Fingerprint copied")
+        }
+        return true
+    }
+    if id == "hostkey:ack" {
+        if s.host_key.mismatch {
+            s.host_key.ack = !s.host_key.ack
+        }
+        return true
+    }
+    if id == "hostkey:cancel" {
+        let mismatch = s.host_key.mismatch
+        s.host_key.active = false
+        rep_close_overlay(mut s)
+        if mismatch {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connection blocked — trusted key kept")
+        } else {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Host key was not trusted")
+        }
+        return true
+    }
+    if id == "hostkey:trust" {
+        if s.host_key.mismatch {
+            return true
+        }
+        if s.demo {
+            let hid = s.host_key.host_id.clone()
+            if hid.is_empty() {
+                return true
+            }
+            let hi = rep_host_index(s, hid.clone())
+            if hi < 0i64 {
+                return true
+            }
+            let hix = hi.to_u64()
+            let hostname = s.hosts[hix].hostname.clone()
+            let port = s.hosts[hix].port
+            let host_id = s.hosts[hix].id.clone()
+            let exists = rep_known_for_index(s, hostname.clone(), port) >= 0i64
+            if !exists {
+                let key_type = s.host_key.key_type.clone()
+                let fp = s.host_key.fingerprint.clone()
+                let kh_id = rep_new_id()
+                let pub_key = rep_synth_public_key(key_type.clone(), fp.clone(), "${hostname}:${port}")
+                let stamp = rep_now_ms()
+                s.known.push(bloodterm.model.KnownHost {
+                    id: kh_id,
+                    hostname: hostname.clone(),
+                    port,
+                    key_type,
+                    public_key: pub_key,
+                    fingerprint_sha256: fp,
+                    added_at: stamp,
+                })
+            }
+            s.host_key.active = false
+            rep_close_overlay(mut s)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted host key — connecting")
+            rep_open_host(mut s, host_id)
+            return true
+        }
+        // Live: persist the real server key through the vault, update s.known, then reconnect
+        // the host tab (or the ephemeral quick-connect tab when there is no saved host).
+        let hid = s.host_key.host_id.clone()
+        let tab_id = s.host_key.tab_id
+        let hostname = s.host_key.hostname.clone()
+        let port = s.host_key.port
+        if !hid.is_empty() {
+            let hi = rep_host_index(s, hid.clone())
+            if hi >= 0i64 {
+                hostname = s.hosts[hi.to_u64()].hostname.clone()
+                port = s.hosts[hi.to_u64()].port
+            }
+        }
+        if hostname.is_empty() {
+            let ti = rep_tab_index(s, tab_id.to_i64())
+            if ti >= 0i64 {
+                hostname = s.tabs[ti.to_u64()].hostname.clone()
+                port = s.tabs[ti.to_u64()].port
+            }
+        }
+        if hostname.is_empty() {
+            return true
+        }
+        let key_type = s.host_key.key_type.clone()
+        let fp = s.host_key.fingerprint.clone()
+        let pub_key = if s.host_key.public_key.is_empty() {
+            rep_synth_public_key(key_type.clone(), fp.clone(), "${hostname}:${port}")
+        } else {
+            s.host_key.public_key.clone()
+        }
+        if !rep_live_remember_host_key(mut s, hostname, port, key_type, pub_key, fp) {
+            return true
+        }
+        s.host_key.active = false
+        rep_close_overlay(mut s)
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted host key — connecting")
+        if !hid.is_empty() {
+            rep_open_host(mut s, hid)
+        } else {
+            rep_live_retry_tab(mut s, tab_id)
+        }
+        return true
+    }
+    if id == "hostkey:replace" {
+        if !s.host_key.mismatch || !s.host_key.ack {
+            return true
+        }
+        if s.demo {
+            let hid = s.host_key.host_id.clone()
+            if hid.is_empty() {
+                return true
+            }
+            let hi = rep_host_index(s, hid.clone())
+            if hi < 0i64 {
+                return true
+            }
+            let hix = hi.to_u64()
+            let hostname = s.hosts[hix].hostname.clone()
+            let port = s.hosts[hix].port
+            let host_label = s.hosts[hix].label.clone()
+            let host_id = s.hosts[hix].id.clone()
+            let key_type = s.host_key.key_type.clone()
+            let fp = s.host_key.fingerprint.clone()
+            let pub_key = rep_synth_public_key(key_type.clone(), fp.clone(), "${hostname}:${port}")
+            let k = 0u64
+            while k < s.known.len() {
+                if s.known[k].port == port && rep_ascii_lower(s.known[k].hostname.clone()) == rep_ascii_lower(hostname.clone()) {
+                    s.known[k].key_type = key_type.clone()
+                    s.known[k].fingerprint_sha256 = fp.clone()
+                    s.known[k].public_key = pub_key.clone()
+                    break
+                }
+                k += 1u64
+            }
+            // Reference bug fix: C++ leaves the host in `mismatch_hosts`, so its `openHost` right
+            // after replacing re-opens the mismatch prompt instead of connecting. Drop the demo
+            // mismatch override so the subsequent connect succeeds (toast says "connecting").
+            rep_list_remove(mut s.mismatch_hosts, host_label)
+            s.host_key.active = false
+            rep_close_overlay(mut s)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted key replaced — connecting")
+            rep_open_host(mut s, host_id)
+            return true
+        }
+        // Live: upsert the real presented key for the real hostname/port through the vault,
+        // update s.known, then reconnect the host tab (or the ephemeral quick-connect tab).
+        let hid = s.host_key.host_id.clone()
+        let host_label = s.host_key.host_label.clone()
+        let tab_id = s.host_key.tab_id
+        let hostname = s.host_key.hostname.clone()
+        let port = s.host_key.port
+        if !hid.is_empty() {
+            let hi = rep_host_index(s, hid.clone())
+            if hi >= 0i64 {
+                hostname = s.hosts[hi.to_u64()].hostname.clone()
+                port = s.hosts[hi.to_u64()].port
+            }
+        }
+        if hostname.is_empty() {
+            let ti = rep_tab_index(s, tab_id.to_i64())
+            if ti >= 0i64 {
+                hostname = s.tabs[ti.to_u64()].hostname.clone()
+                port = s.tabs[ti.to_u64()].port
+            }
+        }
+        if hostname.is_empty() {
+            return true
+        }
+        let key_type = s.host_key.key_type.clone()
+        let fp = s.host_key.fingerprint.clone()
+        if fp.is_empty() {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't read the server's new key. Try connecting again.")
+            return true
+        }
+        let pub_key = if s.host_key.public_key.is_empty() {
+            rep_synth_public_key(key_type.clone(), fp.clone(), "${hostname}:${port}")
+        } else {
+            s.host_key.public_key.clone()
+        }
+        if !rep_live_remember_host_key(mut s, hostname, port, key_type, pub_key, fp) {
+            return true
+        }
+        rep_list_remove(mut s.mismatch_hosts, host_label)
+        s.host_key.active = false
+        s.host_key.ack = false
+        rep_close_overlay(mut s)
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Trusted key replaced — connecting")
+        if !hid.is_empty() {
+            rep_open_host(mut s, hid)
+        } else {
+            rep_live_retry_tab(mut s, tab_id)
+        }
+        return true
+    }
+    false
+}

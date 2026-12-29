@@ -1,0 +1,316 @@
+/// Design tokens for BloodTerm: "Blood Charcoal" (dark-only; the System and Light themes were
+/// removed). Built from official Blood branding: ui.kit dark surfaces, the Blood mark red
+/// (`#DC1F3A`), and the official "Blood Dark" terminal palette.
+///
+/// Palette roles (all values are pre-composited or opaque alone; translucent tokens `ca(...)`
+/// are flattened with `rep_flat`/`rep_over` by the replica UI before they reach the engine):
+/// - `theme.dark()`   -> Blood Charcoal core (workspace, dialogs, controls, terminal canvas)
+/// - `theme.sidebar()`-> Blood Charcoal Sidebar (sidebar + status bar frame tone `#0D0D10`)
+/// - `theme.light()`  -> transitional alias of `dark()` (dark-only app; legacy callers only)
+namespace bloodterm.theme
+
+// Font face slots registered on the window (ui.FACE_USER + n).
+pub const F_REG: u8 = 16u8
+pub const F_MED: u8 = 17u8
+pub const F_SEMI: u8 = 18u8
+pub const F_BOLD: u8 = 19u8
+pub const F_MONO: u8 = 20u8
+pub const F_MONO_MED: u8 = 21u8
+pub const F_MONO_BOLD: u8 = 22u8
+
+// Spacing / size steps (theme.rs metrics).
+pub const S1: f32 = 4.0
+pub const S2: f32 = 8.0
+pub const S3: f32 = 12.0
+pub const S4: f32 = 16.0
+pub const S5: f32 = 20.0
+pub const S6: f32 = 24.0
+pub const S8: f32 = 32.0
+
+pub const R_XS: f32 = 4.0
+pub const R_SM: f32 = 6.0
+pub const R_MD: f32 = 8.0
+pub const R_LG: f32 = 10.0
+pub const R_XL: f32 = 12.0
+
+pub const SIDEBAR_W: f32 = 292.0
+pub const TAB_STRIP_H: f32 = 44.0
+pub const STATUS_H: f32 = 30.0
+pub const CONTROL_H: f32 = 32.0
+pub const INPUT_H: f32 = 34.0
+pub const ROW_H: f32 = 52.0
+
+pub fn c(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+pub fn ca(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+@derive(Copy)
+pub struct Palette {
+    /// Always `true`: BloodTerm ships a single dark theme (Blood Charcoal).
+    pub dark: bool
+    // Chrome
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub raised_2: ui.Color
+    pub bar: ui.Color
+    pub hairline: ui.Color
+    pub hairline_soft: ui.Color
+    pub overlay_border: ui.Color
+    // Text
+    pub text: ui.Color
+    pub text_soft: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub disabled: ui.Color
+    // Accent & status
+    pub accent: ui.Color
+    /// Official ui.kit accent hover (`#CD2323`) for the Primary button.
+    pub accent_hover: ui.Color
+    /// Official ui.kit accent pressed (`#BD2121`) for the Primary button.
+    pub accent_press: ui.Color
+    pub accent_ink: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_line: ui.Color
+    pub accent_text: ui.Color
+    /// Official Blood mark red (`#DC1F3A`): brand-mark loop, never used for status.
+    pub brand: ui.Color
+    pub success: ui.Color
+    pub success_soft: ui.Color
+    pub success_text: ui.Color
+    pub danger: ui.Color
+    pub danger_ink: ui.Color
+    pub danger_soft: ui.Color
+    pub danger_text: ui.Color
+    pub warning: ui.Color
+    pub warning_soft: ui.Color
+    pub warning_text: ui.Color
+    pub focus: ui.Color
+    // Interaction & elevation
+    pub hover: ui.Color
+    pub press: ui.Color
+    pub input_bg: ui.Color
+    pub kbd_bg: ui.Color
+    pub scrim: ui.Color
+    pub shadow: ui.Color
+    pub shadow_soft: ui.Color
+    // Terminal canvas (official "Blood Dark", identical in core and sidebar palettes)
+    pub term_bg: ui.Color
+    pub term_bg_soft: ui.Color
+    pub term_line: ui.Color
+    pub term_fg: ui.Color
+    /// Official Blood Dark cursor (`#F0525F`): prompt block cursor, unfocused cursor bar,
+    /// transcript cursor.
+    pub term_cursor: ui.Color
+    pub term_dim: ui.Color
+    pub term_faint: ui.Color
+    pub term_green: ui.Color
+    pub term_cyan: ui.Color
+    pub term_blue: ui.Color
+    pub term_yellow: ui.Color
+    pub term_red: ui.Color
+    pub term_magenta: ui.Color
+    pub term_white: ui.Color
+    pub term_sel_bg: ui.Color
+    pub term_sel_fg: ui.Color
+}
+
+/// Blood Charcoal core + official "Blood Dark" terminal canvas. `dark()` returns this palette and
+/// `sidebar()` spreads it, so the terminal fields are defined in exactly one place.
+pub fn Palette.term_defaults() -> bloodterm.theme.Palette {
+    bloodterm.theme.Palette {
+        dark: true,
+        bg: c(0x111113),
+        panel: c(0x18181B),
+        raised: c(0x202025),
+        raised_2: c(0x2E2E35),
+        bar: c(0x0D0D10),
+        hairline: c(0x3F3F46),
+        hairline_soft: c(0x2B2B31),
+        overlay_border: c(0x45454D),
+        text: c(0xF4F4F5),
+        text_soft: c(0xD4D4D8),
+        muted: c(0xA1A1AA),
+        faint: c(0x80808B),
+        disabled: ca(0xF4F4F5, 0.34),
+        accent: c(0xDC2626),
+        accent_hover: c(0xCD2323),
+        accent_press: c(0xBD2121),
+        accent_ink: c(0xFFFFFF),
+        accent_soft: ca(0xDC2626, 0.16),
+        accent_line: ca(0xDC2626, 0.56),
+        accent_text: c(0xF87171),
+        brand: c(0xDC1F3A),
+        success: c(0x7CCD8E),
+        success_soft: ca(0x7CCD8E, 0.14),
+        success_text: c(0x7CCD8E),
+        danger: c(0xFB9890),
+        danger_ink: c(0x2A0A0A),
+        danger_soft: ca(0xFB9890, 0.15),
+        danger_text: c(0xFB9890),
+        warning: c(0xE0AE57),
+        warning_soft: ca(0xE0AE57, 0.14),
+        warning_text: c(0xE0AE57),
+        focus: c(0x93BAED),
+        hover: ca(0xF4F4F5, 0.06),
+        press: ca(0x000000, 0.32),
+        input_bg: c(0x0B0B0E),
+        kbd_bg: c(0x2E2E35),
+        scrim: ca(0x000000, 0.68),
+        shadow: ca(0x000000, 0.62),
+        shadow_soft: ca(0x000000, 0.38),
+        // Official "Blood Dark" terminal palette.
+        term_bg: c(0x0F1116),
+        term_bg_soft: c(0x171A21),
+        term_line: c(0x242833),
+        term_fg: c(0xE0E4EB),
+        term_cursor: c(0xF0525F),
+        term_dim: c(0x8F94A0),
+        term_faint: c(0x767C8B),
+        term_green: c(0x7DCFA1),
+        term_cyan: c(0x85CFDA),
+        term_blue: c(0x84B0F0),
+        term_yellow: c(0xEDC478),
+        term_red: c(0xF46E73),
+        term_magenta: c(0xD394D6),
+        term_white: c(0xC6C7CB),
+        term_sel_bg: c(0x333846),
+        term_sel_fg: c(0xF4F4F5),
+    }
+}
+
+/// Blood Charcoal: the one and only theme.
+pub fn dark() -> bloodterm.theme.Palette {
+    bloodterm.theme.Palette.term_defaults()
+}
+
+/// Transitional alias of `dark()`: the app is dark-only and the light palette is gone. Kept
+/// only so legacy callers keep compiling until they are removed; never returns a light palette.
+pub fn light() -> bloodterm.theme.Palette {
+    dark()
+}
+
+/// Blood Charcoal Sidebar: the deepest frame tone (`#0D0D10`), one step below the core `#111113`
+/// workspace and separated from it by the solid `#34343C` hairline. The status bar shares this
+/// tone (`bar`). `press` is opaque because the search trigger uses it directly as a pressed fill.
+pub fn sidebar() -> bloodterm.theme.Palette {
+    bloodterm.theme.Palette {
+        dark: true,
+        bg: c(0x0D0D10),
+        panel: c(0x0D0D10),
+        raised: c(0x1C1C21),
+        raised_2: c(0x24242A),
+        bar: c(0x08080A),
+        hairline: c(0x34343C),
+        hairline_soft: c(0x222228),
+        overlay_border: c(0x3D3D46),
+        text: c(0xF4F4F5),
+        text_soft: c(0xD4D4D8),
+        muted: c(0xA1A1AA),
+        faint: c(0x80808B),
+        disabled: ca(0xF4F4F5, 0.34),
+        accent: c(0xDC2626),
+        accent_hover: c(0xCD2323),
+        accent_press: c(0xBD2121),
+        accent_ink: c(0xFFFFFF),
+        accent_soft: ca(0xDC2626, 0.18),
+        accent_line: ca(0xDC2626, 0.60),
+        accent_text: c(0xF87171),
+        brand: c(0xDC1F3A),
+        success: c(0x7CCD8E),
+        success_soft: ca(0x7CCD8E, 0.16),
+        success_text: c(0x7CCD8E),
+        danger: c(0xFB9890),
+        danger_ink: c(0x2A0A0A),
+        danger_soft: ca(0xFB9890, 0.16),
+        danger_text: c(0xFB9890),
+        warning: c(0xE0AE57),
+        warning_soft: ca(0xE0AE57, 0.16),
+        warning_text: c(0xE0AE57),
+        focus: c(0x93BAED),
+        hover: ca(0xF4F4F5, 0.08),
+        press: c(0x060608),
+        input_bg: c(0x09090C),
+        kbd_bg: c(0x2E2E35),
+        scrim: ca(0x000000, 0.68),
+        shadow: ca(0x000000, 0.62),
+        shadow_soft: ca(0x000000, 0.38),
+        ..bloodterm.theme.Palette.term_defaults(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typography (size, face, line-height). Mirrors `theme::ts` + Rune line boxes.
+// ---------------------------------------------------------------------------
+pub fn font(size: f32, face: u8, line_height: f32) -> ui.Font {
+    let base = ui.Font.sized(size, face)
+    ui.Font {
+        line_height,
+        trim_line_height: false,
+        ..base,
+    }
+}
+
+pub fn hero() -> ui.Font {
+    font(32.0, F_BOLD, 40.0)
+}
+pub fn title_lg() -> ui.Font {
+    font(26.0, F_BOLD, 33.0)
+}
+pub fn display() -> ui.Font {
+    font(28.0, F_BOLD, 35.0)
+}
+pub fn h1() -> ui.Font {
+    font(20.0, F_SEMI, 27.0)
+}
+pub fn h2() -> ui.Font {
+    font(14.0, F_SEMI, 20.0)
+}
+pub fn h3() -> ui.Font {
+    font(13.0, F_SEMI, 19.0)
+}
+pub fn body() -> ui.Font {
+    font(13.0, F_REG, 19.0)
+}
+pub fn body_medium() -> ui.Font {
+    font(13.0, F_MED, 19.0)
+}
+pub fn body_semi() -> ui.Font {
+    font(13.0, F_SEMI, 19.0)
+}
+pub fn small() -> ui.Font {
+    font(12.0, F_REG, 17.0)
+}
+pub fn small_medium() -> ui.Font {
+    font(12.0, F_MED, 17.0)
+}
+pub fn label() -> ui.Font {
+    font(12.0, F_MED, 16.0)
+}
+pub fn micro() -> ui.Font {
+    font(11.0, F_SEMI, 15.0)
+}
+pub fn brand() -> ui.Font {
+    font(17.0, F_BOLD, 22.0)
+}
+pub fn mono() -> ui.Font {
+    font(12.0, F_MONO, 18.0)
+}
+pub fn mono_bold() -> ui.Font {
+    font(12.0, F_MONO_BOLD, 18.0)
+}
+pub fn mono_medium() -> ui.Font {
+    font(12.0, F_MONO_MED, 18.0)
+}
+pub fn mono_micro() -> ui.Font {
+    font(11.0, F_MONO, 16.0)
+}
+pub fn term(px: f32) -> ui.Font {
+    font(px, F_MONO, px * 1.52)
+}
+pub fn term_bold(px: f32) -> ui.Font {
+    font(px, F_MONO_BOLD, px * 1.52)
+}

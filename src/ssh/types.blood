@@ -1,0 +1,84 @@
+/// SSH public types, connection state, constants and host-key info.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+@derive(Eq, Show) pub enum SshFailure {
+    Network(str)
+    Protocol(str)
+    HostKeyUnknown(str)
+    HostKeyMismatch(str)
+    AuthFailed(str)
+    Unsupported(str)
+    Closed
+}
+
+pub struct SshTarget {
+    pub label: str = ""
+    pub hostname: str = ""
+    pub port: u16 = 22u16
+    pub username: str = ""
+    pub password: str = ""
+    pub private_key: str = ""
+    pub passphrase: str = ""
+    pub auth: bloodterm.model.AuthMethod = .Password
+}
+
+pub struct SshConn {
+    pub fd: i32 = -1
+    pub open: bool = false
+    pub failed: bool = false
+    // Handshake watchdog (monotonic ns via std.perf.now_ns; 0 = no deadline).
+    pub handshake_deadline_ns: u64 = 0u64
+    pub timed_out: bool = false
+    // Transport crypto state.
+    pub enc_in: bool = false
+    pub enc_out: bool = false
+    pub seq_in: u32 = 0u32
+    pub seq_out: u32 = 0u32
+    pub k1_in: [u8; 32] = [0u8; 32]
+    pub k2_in: [u8; 32] = [0u8; 32]
+    pub k1_out: [u8; 32] = [0u8; 32]
+    pub k2_out: [u8; 32] = [0u8; 32]
+    // Handshake transcript.
+    pub v_c: str = ""
+    pub v_s: str = ""
+    pub i_c: Vec<u8> = []
+    pub i_s: Vec<u8> = []
+    pub session_id: Vec<u8> = []
+    pub host_key_b64: str = ""
+    // Channel state (single channel per connection).
+    pub local_ch: u32 = 0u32
+    pub remote_ch: u32 = 0u32
+    pub remote_window: u64 = 0u64
+    pub remote_maxpkt: u64 = 32768u64
+    pub local_window: u64 = 0u64
+    pub kind: u8 = 0u8 // 0 none, 1 shell, 2 sftp
+    // Runtime buffers.
+    pub in_buf: Vec<u8> = []
+    pub recv_bytes: Vec<u8> = []
+    pub exited: bool = false
+    pub exit_status: i64 = -1i64
+    pub close_reason: str = ""
+}
+
+pub const CLIENT_VERSION: str = "SSH-2.0-BloodTerm_0.2"
+pub const LOCAL_WINDOW: u32 = 2097152u32
+pub const LOCAL_MAX_PACKET: u32 = 32768u32
+
+pub fn host_key_info(
+    hostname: str,
+    port: u16,
+    key_type: str,
+    public_key: str,
+    fingerprint: str,
+) -> bloodterm.model.HostKeyInfo {
+    bloodterm.model.HostKeyInfo {
+        hostname: hostname.clone(),
+        port,
+        key_type: key_type.clone(),
+        public_key: public_key.clone(),
+        fingerprint_sha256: fingerprint.clone(),
+    }
+}

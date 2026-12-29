@@ -1,0 +1,345 @@
+/// Replica SFTP / Files lane — shared helpers (split from `sftp.blood`): copy constants, value
+/// formatters, file-kind icons, connection info (`connectionInfo`, `sftp.cpp:109-168`), text
+/// helpers with CppTerm's +0.5 px baseline nudge, pane hit-test geometry and inline-bar helpers.
+namespace bloodterm
+
+const REP_SF_SEP: str = "  ·  "
+const REP_SF_MDASH: str = "—"
+const REP_SF_ARROW: str = "→"
+const REP_SF_LQUOTE: str = "“"
+const REP_SF_RQUOTE: str = "”"
+/// `SFTP_DRAG_THRESHOLD` (`state.h:26`): pointer travel before a row press becomes a drag.
+const REP_SF_DRAG_THRESHOLD: f32 = 5.0
+
+// ---------------------------------------------------------------------------
+// Value helpers
+// ---------------------------------------------------------------------------
+
+/// One decimal like `printf("%.1f")` for non-negative values.
+fn rep_sf_fmt1(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_i64()
+    let ip = n / 10i64
+    let frac = n - ip * 10i64
+    "${ip}.${frac}"
+}
+
+/// `formatSize` (`model.cpp:195-206`): B / KB / MB / GB (1 decimal, 1024 steps).
+fn rep_sf_size(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    let k = 1024.0
+    if b >= k * k * k {
+        "${rep_sf_fmt1(b / (k * k * k))} GB"
+    } else if b >= k * k {
+        "${rep_sf_fmt1(b / (k * k))} MB"
+    } else if b >= k {
+        "${rep_sf_fmt1(b / k)} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+fn rep_sf_side_name(side: u8) -> str {
+    if side == REP_SIDE_LOCAL {
+        "local"
+    } else {
+        "remote"
+    }
+}
+
+/// `fileIcon` (`sftp.cpp:170-190`): icon + ink per file kind.
+fn rep_sf_file_icon(kind: u8, t: theme.Palette) -> (RepIcon, ui.Color) {
+    if kind == REP_FILE_DIR {
+        (.Folder, t.accent_text)
+    } else if kind == REP_FILE_CONFIG {
+        (.Sliders, t.focus)
+    } else if kind == REP_FILE_SCRIPT {
+        (.FileScript, t.success_text)
+    } else if kind == REP_FILE_MARKDOWN {
+        (.FileText, t.muted)
+    } else if kind == REP_FILE_ARCHIVE {
+        (.Archive, t.accent_text)
+    } else if kind == REP_FILE_IMAGE {
+        (.ImageFile, t.muted)
+    } else if kind == REP_FILE_BINARY {
+        (.File, t.text_soft)
+    } else {
+        (.File, t.muted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection info (`connectionInfo`, `sftp.cpp:109-168`)
+// ---------------------------------------------------------------------------
+
+struct RepSfConn {
+    target: str = "",
+    word: str = "",
+    dot: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+}
+
+fn rep_sf_conn(s: RepState, t: theme.Palette) -> RepSfConn {
+    let c = RepSfConn {
+        target: "No active session".clone(),
+        word: "",
+        dot: t.muted,
+    }
+    let fi = rep_shell_focused_tab(s)
+    if fi < 0i64 {
+        return c
+    }
+    let tab = s.tabs[fi.to_u64()]
+    c.target = rep_host_target(tab.hostname, tab.port, tab.username)
+    let st = tab.status
+    if !s.demo {
+        // Live SFTP has its own connection state, separate from the SSH session.
+        if s.sftp.connecting {
+            c.word = "Connecting".clone()
+            c.dot = t.accent
+        } else if !s.sftp.connected {
+            if s.sftp.error.is_empty() {
+                c.word = "Disconnected".clone()
+                c.dot = t.muted
+            } else {
+                c.word = "Failed".clone()
+                c.dot = t.danger
+            }
+        } else {
+            c.word = "Connected".clone()
+            c.dot = t.success
+        }
+        return c
+    }
+    if st is .Connected {
+        c.word = "Connected".clone()
+        c.dot = t.success
+    } else if st is .Connecting {
+        c.word = "Connecting".clone()
+        c.dot = t.accent
+    } else if st is .WaitingHostKey {
+        c.word = "Checking host key".clone()
+        c.dot = t.accent
+    } else if st is .Disconnected {
+        c.word = "Disconnected".clone()
+        c.dot = t.muted
+    } else if st is .Failed {
+        c.word = "Failed".clone()
+        c.dot = t.danger
+    }
+    c
+}
+
+fn rep_sf_conn_line(c: RepSfConn) -> str {
+    if c.word.is_empty() {
+        c.target.clone()
+    } else {
+        "${c.target}${REP_SF_SEP}${c.word}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers with CppTerm's +0.5 px optical baseline nudge
+// ---------------------------------------------------------------------------
+
+/// Single-line label laid out at top-left with CppTerm's `+0.5 px` baseline nudge (the engine's
+/// single-line baseline sits 0.5 px higher than Qt's). `w` is the label box width; `align`
+/// positions text inside it. The block is `w` x (font line height).
+fn rep_sf_text<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, ink: ui.Color, align: ui.TextAlign, w: f32) {
+    let lh = rep_line_pitch(font)
+    v.stack(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(lh),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("s", ui.Box {
+            w: .Fixed(w),
+            h: .Fixed(lh + 0.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 0.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "t", text, font, ink, align, w)
+        }
+    }
+}
+
+/// Wrapped lines (from `rep_wrap_split`) top-aligned with the same `+0.5 px` nudge.
+fn rep_sf_wrap<M>(mut v: ui.View<M>, key: str, lines: Vec<str>, font: ui.Font, ink: ui.Color, align: ui.TextAlign, w: f32) {
+    let total_h = lines.len().to_f32() * rep_line_pitch(font)
+    v.stack(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(total_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("s", ui.Box {
+            w: .Fixed(w),
+            h: .Fixed(total_h + 0.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 0.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_text_lines(mut v, "t", lines, font, ink, align, w)
+        }
+    }
+}
+
+/// Absolute slot inside a stack: `body` is laid out with its origin at the stack's top-left plus
+/// `(x, y)` and with the remaining stack area available (mirrors a CppTerm `Rect`).
+fn rep_sf_at<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, body: |mut ui.View<M>| -> ()) {
+    v.row("at-${key}", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets {
+            left: x,
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        body(mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane geometry + drag & drop hit testing
+// ---------------------------------------------------------------------------
+
+/// Window-logical rectangle of one SFTP pane (for drop hit-testing).
+struct RepSfRect {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+fn rep_sf_in(r: RepSfRect, x: f32, y: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Hit-tests a pointer position (window logical coordinates) against the two pane areas:
+/// 0 none, 1 local, 2 remote.
+fn rep_sf_drop_target(x: f32, y: f32, local: RepSfRect, remote: RepSfRect) -> u8 {
+    if rep_sf_in(local, x, y) {
+        1u8
+    } else if rep_sf_in(remote, x, y) {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline bar geometry
+// ---------------------------------------------------------------------------
+
+fn rep_sf_inline_open(s: RepState) -> bool {
+    s.sftp.folder_open || s.sftp.rename_open
+}
+
+/// Height of the inline bar (including its 1 px bottom border), 0 when closed.
+fn rep_sf_inline_h(s: RepState, dock: bool) -> f32 {
+    if !rep_sf_inline_open(s) {
+        return 0.0
+    }
+    let err = if s.sftp.folder_open {
+        s.sftp.folder_error.clone()
+    } else {
+        s.sftp.rename_error.clone()
+    }
+    let py = if dock { 6.0 } else { 8.0 }
+    let input_h = if dock { 30.0 } else { 34.0 }
+    let err_gap = if dock { 3.0 } else { 4.0 }
+    let err_h = if err.is_empty() {
+        0.0
+    } else {
+        err_gap + 17.0
+    }
+    if dock {
+        py + 17.0 + 4.0 + input_h + err_h + py + 1.0
+    } else {
+        py + input_h + err_h + py + 1.0
+    }
+}
+
+fn rep_sf_active_has_sel(s: RepState) -> bool {
+    let side = s.sftp.active_side
+    let sel = if side == REP_SIDE_LOCAL {
+        s.sftp.local_sel.clone()
+    } else {
+        s.sftp.remote_sel.clone()
+    }
+    if sel.is_empty() {
+        return false
+    }
+    let list = rep_sftp_entries_for(s.sftp, side)
+    for i in 0..list.len() {
+        if list[i].name == sel {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Live SFTP error strip (0 height / no nodes in demo or when there is no error)
+// ---------------------------------------------------------------------------
+
+/// Height of the live SFTP error strip: 24 px while `s.sftp.error` is set, else 0. Demo scenes
+/// never set an error, so their layout and pixels stay unchanged.
+fn rep_sf_error_h(s: RepState) -> f32 {
+    if s.demo || s.sftp.error.is_empty() {
+        0.0
+    } else {
+        24.0
+    }
+}
+
+/// Small non-intrusive error line shown under the SFTP toolbar when live SFTP failed to connect,
+/// execute an inline op or list a folder (Blood Charcoal tokens: panel bg, hairline bottom,
+/// danger text + Warning icon).
+fn rep_sftp_error_bar(s: RepState, t: theme.Palette, w: f32, dock: bool, mut v: ui.View<RepMsg>) {
+    if s.demo || s.sftp.error.is_empty() {
+        return
+    }
+    let pad_x = if dock {
+        10.0
+    } else {
+        16.0
+    }
+    let font = theme.small()
+    let text_w = std.num.max<f32>(0.0, w - pad_x * 2.0 - 19.0)
+    v.stack("sftp-err", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(24.0),
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.panel) }),
+    }) { mut v =>
+        rep_sf_at(mut v, "ic", pad_x, 5.5, |mut v| {
+            rep_icon(mut v, "i", .Warning, 13.0, t.danger_text)
+        })
+        rep_sf_at(mut v, "msg", pad_x + 19.0, 3.5, |mut v| {
+            rep_sf_text(mut v, "t", s.sftp.error.clone(), font, t.danger_text, .Left, text_w)
+        })
+        rep_sf_at(mut v, "line", 0.0, 23.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+            })
+        })
+    }
+}

@@ -1,0 +1,192 @@
+/// Text helpers ported from CppTerm `updater.cpp` (`truncateUtf8`, `cleanText`, `notesPreview`),
+/// plus compact JSON string quoting for the updater's own state/meta files.
+namespace bloodterm.updater
+
+priv fn is_control_cp(cp: u32) -> bool {
+    cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+/// Approximation of Unicode `White_Space` (same table as CppTerm `isUnicodeSpace`).
+priv fn is_unicode_space(cp: u32) -> bool {
+    cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x85u32 || cp == 0xA0u32
+        || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32
+        || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn utf8_encoded_len(cp: u32) -> u64 {
+    if cp <= 0x7Fu32 {
+        1u64
+    } else if cp <= 0x7FFu32 {
+        2u64
+    } else if cp <= 0xFFFFu32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+/// `truncateUtf8`: longest prefix of `input` that is at most `max_bytes` bytes and ends on a UTF-8
+/// scalar boundary.
+pub fn truncate_utf8(input: str, max_bytes: u64) -> str {
+    if input.len() <= max_bytes {
+        return input.clone()
+    }
+    let used = 0u64
+    let i = 0u64
+    while i < input.len() {
+        let c = input.byte(i)
+        let len = if (c & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (c & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (c & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64
+        }
+        let step = if i + len > input.len() {
+            1u64
+        } else {
+            len
+        }
+        if used + step > max_bytes {
+            break
+        }
+        used += step
+        i += step
+    }
+    input[0u64..used].clone()
+}
+
+/// `cleanText`: drops `\r` and control characters; with `keep_whitespace` keeps `\n`/`\t`, otherwise
+/// collapses every Unicode/ASCII whitespace run to a single space between words; output is capped
+/// at `max_bytes` bytes without splitting a UTF-8 scalar (stops at the first scalar that would not
+/// fit, like CppTerm).
+pub fn clean_text(input: str, max_bytes: u64, keep_whitespace: bool) -> str {
+    let out = std.text.Builder.new()
+    let used = 0u64
+    let pending_space = false
+    for cp in input.chars() {
+        if cp == 13u32 {
+            continue
+        }
+        if is_control_cp(cp) {
+            if keep_whitespace {
+                if cp == 10u32 || cp == 9u32 {
+                    if used + 1u64 > max_bytes {
+                        break
+                    }
+                    out.push_byte(cp.to_u8())
+                    used += 1u64
+                }
+            } else if is_unicode_space(cp) {
+                pending_space = true
+            }
+            continue
+        }
+        if !keep_whitespace && is_unicode_space(cp) {
+            pending_space = true
+            continue
+        }
+        if pending_space {
+            pending_space = false
+            if used + 1u64 > max_bytes {
+                break
+            }
+            if used > 0u64 {
+                out.push_byte(32u8)
+                used += 1u64
+            }
+        }
+        let need = utf8_encoded_len(cp)
+        if used + need > max_bytes {
+            break
+        }
+        used += out.push_scalar(cp)
+    }
+    out.finish()
+}
+
+/// Byte length of the first `max_chars` scalars of `s`, plus whether more scalars follow.
+priv fn char_prefix_len(s: str, max_chars: u64) -> (u64, bool) {
+    let chars = 0u64
+    let bytes = 0u64
+    while bytes < s.len() {
+        if chars == max_chars {
+            return (bytes, true)
+        }
+        let c = s.byte(bytes)
+        let w = if (c & 0x80u8) == 0u8 {
+            1u64
+        } else if (c & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (c & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else {
+            4u64
+        }
+        bytes += w
+        chars += 1u64
+    }
+    (bytes, false)
+}
+
+/// `notesPreview`: trimmed notes, first 8 lines, at most 600 scalars, with a trailing `…` (U+2026)
+/// when anything was cut. Empty input gives `""`. (CppTerm counts UTF-16 units; scalars here.)
+pub fn notes_preview(notes: str) -> str {
+    let trimmed = notes.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = trimmed.split("\n")
+    let b = std.text.Builder.new()
+    let cut = false
+    for i in 0..lines.len() {
+        if i >= 8u64 {
+            cut = true
+            break
+        }
+        if i > 0u64 {
+            b.push_str("\n")
+        }
+        b.push_str(lines[i].clone())
+    }
+    let joined = b.finish()
+    let (limit_bytes, too_long) = char_prefix_len(joined.clone(), 600u64)
+    if !cut && !too_long {
+        return joined
+    }
+    let res = std.text.Builder.new()
+    res.push_str(joined[0u64..limit_bytes].clone())
+    res.push_scalar(0x2026u32)
+    res.finish()
+}
+
+/// JSON string literal for `text`: quotes, `"`/`\`/control escapes, non-ASCII kept as raw UTF-8
+/// (matches `QJsonDocument` compact output and the settings row encoder).
+pub fn json_quote(text: str) -> str {
+    let b = std.text.Builder.new()
+    let hex = "0123456789abcdef"
+    b.push_str("\"")
+    for c in text.chars() {
+        if c == 34u32 {
+            b.push_str("\\\"")
+        } else if c == 92u32 {
+            b.push_str("\\\\")
+        } else if c == 10u32 {
+            b.push_str("\\n")
+        } else if c == 13u32 {
+            b.push_str("\\r")
+        } else if c == 9u32 {
+            b.push_str("\\t")
+        } else if c < 32u32 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte(((c >> 4u32) & 15u32).to_u64()))
+            b.push_byte(hex.byte((c & 15u32).to_u64()))
+        } else {
+            b.push_scalar(c)
+        }
+    }
+    b.push_str("\"")
+    b.finish()
+}

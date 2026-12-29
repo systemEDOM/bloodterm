@@ -1,0 +1,1116 @@
+/// Replica host editor overlay: right-hand sheet (468 px wide, 20 px inset) mirroring CppTerm
+/// `src/ui/host_editor.cpp` (`paintHostEditor` 387-789): header, scrollable body (Connection /
+/// Label / Hostname + Port / Username / Authentication segmented + Password | SSH key | Agent /
+/// Organization / Group chips + new group / Tags / Notes / Favorite) and footer (form error,
+/// action-error note, Delete / Cancel / Save / Save & connect or the delete confirm strip).
+/// All visible product strings say BloodTerm; fixtures, field ids and command ids stay verbatim.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry: scrim + right-hand sheet (`paintHostEditor` 387-400)
+// ---------------------------------------------------------------------------
+
+pub fn rep_host_editor_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let sheet_w = REP_HE_SHEET_W
+    let sheet_x = vw - 20.0 - sheet_w
+    let sheet_y = 20.0
+    let sheet_h = std.num.max<f32>(0.0, vh - 40.0)
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + sheet) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-he-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-he-scrim", t, .Some(.Cmd("overlay:scrim")))
+        v.col("rep-he-anchor", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: sheet_x,
+                top: sheet_y,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_he_sheet(s, t, sheet_w, sheet_h, mut v)
+        }
+    }
+    // Esc: while the delete confirmation strip is up it cancels that strip first; otherwise it
+    // closes the host editor (modal overlay binding).
+    if s.host_form.confirm_delete {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("host-editor:delete-cancel"))
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sheet: header + body viewport + footer
+// ---------------------------------------------------------------------------
+
+fn rep_he_sheet(s: RepState, t: theme.Palette, sheet_w: f32, sheet_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.host_form
+    let editing = !f.editing_id.is_empty()
+    let pad_x = REP_HE_PAD_X
+    let body_w = sheet_w - pad_x * 2.0
+    let input_h = 34.0
+
+    // ---- header metrics (423-430) ----
+    let title = if editing {
+        "Edit host"
+    } else {
+        "New host"
+    }
+    let subtitle = if editing {
+        "Changes are saved to your local vault."
+    } else {
+        "Add an SSH endpoint to your sidebar. You can connect right after saving."
+    }
+    let close_size = 30.0
+    let header_text_w = body_w - close_size - 12.0
+    let subtitle_h = rep_wrap_h(mut v, subtitle.clone(), theme.small(), header_text_w)
+    let header_div_y = 20.0 + 27.0 + 3.0 + subtitle_h + 14.0
+    let body_top = header_div_y + 1.0
+
+    // ---- footer metrics (432-452) ----
+    let show_confirm = f.confirm_delete && editing
+    let has_err = !f.err_label.is_empty()
+        || !f.err_hostname.is_empty()
+        || !f.err_port.is_empty()
+        || !f.err_username.is_empty()
+        || !f.err_key.is_empty()
+    let form_err_text = "Some fields need attention before this host can be saved."
+    let foot_err_h = if has_err {
+        rep_wrap_h(mut v, form_err_text, theme.small(), body_w)
+    } else {
+        0.0
+    }
+    let action_err_h = if !f.action_error.is_empty() {
+        rep_note_h(mut v, "", f.action_error.clone(), body_w)
+    } else {
+        0.0
+    }
+    let del_cancel_w = rep_btn_w(mut v, "Cancel", true, false)
+    let del_confirm_w = rep_btn_w(mut v, "Delete", true, true)
+    let confirm_text = "Delete this host and close its sessions?"
+    let confirm_text_w = body_w - del_cancel_w - del_confirm_w - 16.0
+    let confirm_text_h = rep_wrap_h(mut v, confirm_text, theme.small_medium(), confirm_text_w)
+    let confirm_row_h = std.num.max<f32>(28.0, confirm_text_h)
+    let footer_h = if show_confirm {
+        1.0 + 14.0 + confirm_row_h + 14.0
+    } else {
+        let child_count = 1u64
+            + (if has_err {
+                1u64
+            } else {
+                0u64
+            })
+            + (if !f.action_error.is_empty() {
+                1u64
+            } else {
+                0u64
+            })
+        let content_h = 32.0 + foot_err_h + action_err_h + (child_count - 1u64).to_f32() * 8.0
+        1.0 + 14.0 + content_h + 14.0
+    }
+    let footer_y = sheet_h - footer_h
+
+    let sheet_style = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_XL,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.overlay_border, t.panel)),
+        shadow_blur: 6.0,
+        shadow_dy: 10.0,
+        shadow_alpha: rep_clamp01(t.shadow.a),
+    })
+
+    v.col("he-sheet", ui.Box {
+        w: .Fixed(sheet_w),
+        h: .Fixed(sheet_h),
+        gap: 0.0,
+        style: sheet_style,
+    }) { mut v =>
+        v.on_click(.Cmd("host-editor:sheet"))
+        v.stack("he-inner", ui.Box {
+            w: .Fixed(sheet_w),
+            h: .Fixed(sheet_h),
+            gap: 0.0,
+        }) { mut v =>
+            // ---- header (741-748) ----
+            v.col("he-header", ui.Box {
+                w: .Fixed(sheet_w),
+                h: .Fixed(header_div_y),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: pad_x,
+                    top: 20.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_label_w(mut v, "title", title, theme.h1(), t.text, .Left, header_text_w)
+                rep_gap_h(mut v, "sg", 3.0)
+                rep_he_para(mut v, "sub", subtitle, theme.small(), t.muted, header_text_w)
+            }
+            v.col("he-close-pos", rep_ov_at(sheet_w - pad_x - close_size, 20.0, close_size, close_size)) { mut v =>
+                rep_icon_btn(
+                    mut v,
+                    "overlay:close",
+                    .X,
+                    close_size,
+                    close_size,
+                    .Ghost,
+                    t,
+                    17.0,
+                    t.panel,
+                    .Some(.Cmd("overlay:close")),
+                )
+            }
+            v.col("he-div-pos", rep_ov_at(0.0, header_div_y, sheet_w, 1.0)) { mut v =>
+                v.rect("line", ui.Box {
+                    w: .Fixed(sheet_w),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                })
+            }
+
+            // ---- body viewport (544-550) ----
+            let body_vp_h = std.num.max<f32>(0.0, footer_y - body_top)
+            if body_vp_h > 1.0 {
+                v.col("he-body-pos", rep_ov_at(pad_x, body_top, body_w, body_vp_h)) { mut v =>
+                    v.scroll("host-editor-body", ui.Box {
+                        w: .Fixed(body_w),
+                        h: .Fixed(body_vp_h),
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_he_body(s, t, body_w, input_h, mut v)
+                    }
+                }
+            }
+
+            // ---- footer (750-788) ----
+            v.col("he-foot-pos", rep_ov_at(0.0, footer_y, sheet_w, footer_h)) { mut v =>
+                v.col("he-foot", ui.Box {
+                    w: .Fixed(sheet_w),
+                    h: .Fixed(footer_h),
+                    gap: 0.0,
+                }) { mut v =>
+                    v.rect("line", ui.Box {
+                        w: .Fixed(sheet_w),
+                        h: .Fixed(1.0),
+                        style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                    })
+                    if show_confirm {
+                        rep_he_footer_confirm(
+                            t,
+                            body_w,
+                            pad_x,
+                            confirm_row_h,
+                            confirm_text_h,
+                            confirm_text_w,
+                            del_cancel_w,
+                            del_confirm_w,
+                            mut v,
+                        )
+                    } else {
+                        rep_he_footer_normal(
+                            s,
+                            t,
+                            body_w,
+                            pad_x,
+                            has_err,
+                            foot_err_h,
+                            action_err_h,
+                            editing,
+                            mut v,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body blocks (554-735)
+// ---------------------------------------------------------------------------
+
+fn rep_he_body(s: RepState, t: theme.Palette, body_w: f32, input_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.host_form
+    let editing = !f.editing_id.is_empty()
+    let gap = REP_HE_GAP
+    let auth_idx: u64 = if f.auth == "key" {
+        1u64
+    } else if f.auth == "agent" {
+        2u64
+    } else {
+        0u64
+    }
+
+    rep_gap_h(mut v, "top", 18.0)
+
+    // 1. Connection
+    rep_form_section(mut v, "sec-conn", "Connection", body_w, t)
+    rep_gap_h(mut v, "g01", gap)
+
+    // 2. Label
+    rep_he_field_block(
+        mut v,
+        "blk-label",
+        "Label",
+        "host-editor:label",
+        f.label.clone(),
+        "prod-web-01",
+        f.err_label.clone(),
+        "Shown in the sidebar, e.g. prod-web-01.",
+        body_w,
+        false,
+        t,
+    )
+    rep_gap_h(mut v, "g02", gap)
+
+    // 3. Hostname + Port
+    let host_w = body_w - 10.0 - 92.0
+    let port_w = 92.0
+    let herr = !f.err_hostname.is_empty()
+    let perr = !f.err_port.is_empty()
+    v.col("blk-host", ui.Box {
+        w: .Fixed(body_w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        v.row("hlabs", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(16.0),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "hl",
+                "Hostname or IP",
+                theme.label(),
+                if herr {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                host_w,
+            )
+            rep_gap_w(mut v, "hg", 10.0)
+            rep_label_w(
+                mut v,
+                "pl",
+                "Port",
+                theme.label(),
+                if perr {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                port_w,
+            )
+        }
+        rep_gap_h(mut v, "g1", 5.0)
+        v.row("hinputs", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(input_h),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_field_enter(
+                mut v,
+                "host-editor:hostname",
+                "Hostname or IP",
+                f.hostname.clone(),
+                "10.24.8.11 or web.example.com",
+                RepFieldSpec {
+                    w: host_w,
+                    h: input_h,
+                    invalid: herr,
+                },
+                t,
+                { move next: str => .Edit("host-editor:hostname", next) },
+                .Cmd("submit:host-editor:hostname"),
+            )
+            rep_gap_w(mut v, "hg", 10.0)
+            rep_field_enter(
+                mut v,
+                "host-editor:port",
+                "Port",
+                f.port.clone(),
+                "22",
+                RepFieldSpec {
+                    w: port_w,
+                    h: input_h,
+                    mono: true,
+                    invalid: perr,
+                },
+                t,
+                { move next: str => .Edit("host-editor:port", next) },
+                .Cmd("submit:host-editor:port"),
+            )
+        }
+        if herr || perr {
+            rep_gap_h(mut v, "g2", 5.0)
+            v.row("herrs", ui.Box {
+                w: .Fixed(body_w),
+                h: .Hug,
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                v.col("he", ui.Box {
+                    w: .Fixed(host_w),
+                    h: .Hug,
+                    gap: 0.0,
+                }) { mut v =>
+                    if herr {
+                        rep_he_para(mut v, "t", f.err_hostname.clone(), theme.small(), t.danger_text, host_w)
+                    }
+                }
+                rep_gap_w(mut v, "hg", 10.0)
+                v.col("pe", ui.Box {
+                    w: .Fixed(port_w),
+                    h: .Hug,
+                    gap: 0.0,
+                }) { mut v =>
+                    if perr {
+                        rep_he_para(mut v, "t", f.err_port.clone(), theme.small(), t.danger_text, port_w)
+                    }
+                }
+            }
+        }
+    }
+    rep_gap_h(mut v, "g03", gap)
+
+    // 4. Username
+    rep_he_field_block(
+        mut v,
+        "blk-user",
+        "Username",
+        "host-editor:username",
+        f.username.clone(),
+        "deploy",
+        f.err_username.clone(),
+        "",
+        body_w,
+        false,
+        t,
+    )
+    rep_gap_h(mut v, "g04", gap)
+
+    // 5. Authentication
+    rep_form_section(mut v, "sec-auth", "Authentication", body_w, t)
+    rep_gap_h(mut v, "g05", gap)
+
+    // 6. Method segmented control (599-601)
+    let opts: Vec<str> = ["Password", "SSH key", "Agent"]
+    rep_segmented(mut v, "host-editor-auth", body_w, opts, auth_idx, t)
+    rep_gap_h(mut v, "g06", gap)
+
+    // 7. Method details (603-681)
+    if auth_idx == 0u64 {
+        let pw_w = body_w - 36.0
+        let pw_hint = if editing {
+            "Leave blank to keep the saved password. It is sealed in the vault and never shown in the sidebar or logs."
+        } else {
+            "Sealed in the vault; never shown in the sidebar or logs."
+        }
+        v.col("blk-pw", ui.Box {
+            w: .Fixed(body_w),
+            h: .Hug,
+            gap: 0.0,
+        }) { mut v =>
+            rep_label_w(mut v, "lab", "Password", theme.label(), t.text_soft, .Left, body_w)
+            rep_gap_h(mut v, "g1", 5.0)
+            v.row("pw-row", ui.Box {
+                w: .Fixed(body_w),
+                h: .Fixed(input_h),
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                rep_field_enter(
+                    mut v,
+                    "host-editor:password",
+                    "Password",
+                    f.password.clone(),
+                    if editing {
+                        "Leave blank to keep the saved password"
+                    } else {
+                        "Stored sealed in the vault"
+                    },
+                    RepFieldSpec {
+                        w: pw_w,
+                        h: input_h,
+                        secure: true,
+                        revealed: f.show_password,
+                    },
+                    t,
+                    { move next: str => .Edit("host-editor:password", next) },
+                    .Cmd("submit:host-editor:password"),
+                )
+                rep_gap_w(mut v, "g", 6.0)
+                v.col("eye-pos", ui.Box {
+                    w: .Fixed(30.0),
+                    h: .Fixed(input_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 2.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_icon_btn(
+                        mut v,
+                        "host-editor:show-pw",
+                        if f.show_password {
+                            .EyeOff
+                        } else {
+                            .Eye
+                        },
+                        30.0,
+                        30.0,
+                        .Subtle,
+                        t,
+                        17.0,
+                        t.panel,
+                        .Some(.Cmd("host-editor:show-pw")),
+                    )
+                }
+            }
+            rep_gap_h(mut v, "g2", 5.0)
+            rep_he_para(mut v, "hint", pw_hint, theme.small(), t.muted, body_w)
+        }
+        rep_gap_h(mut v, "g07", gap)
+    } else if auth_idx == 1u64 {
+        rep_he_key_block(s, t, body_w, input_h, mut v)
+        rep_gap_h(mut v, "g07", gap)
+    } else {
+        let agent_body = "BloodTerm asks the ssh-agent on this device to sign the challenge. No key material is copied into the vault for this host."
+        let _ = rep_note(mut v, "agent-note", .Info, .Key, "Use the SSH agent", agent_body, body_w, t, t.panel)
+        rep_gap_h(mut v, "g07", gap)
+    }
+
+    // 8. Organization
+    rep_form_section(mut v, "sec-org", "Organization", body_w, t)
+    rep_gap_h(mut v, "g08", gap)
+
+    // 9. Group (687-711)
+    rep_he_group_block(s, t, body_w, input_h, mut v)
+    rep_gap_h(mut v, "g09", gap)
+
+    // 10. Tags (713-720)
+    rep_he_field_block(
+        mut v,
+        "blk-tags",
+        "Tags",
+        "host-editor:tags",
+        f.tags.clone(),
+        "web, nginx, eu-west",
+        "",
+        "Comma separated, e.g. web, nginx, eu-west.",
+        body_w,
+        false,
+        t,
+    )
+    rep_gap_h(mut v, "g10", gap)
+
+    // 11. Notes (722-729)
+    v.col("blk-notes", ui.Box {
+        w: .Fixed(body_w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        rep_label_w(mut v, "lab", "Notes", theme.label(), t.text_soft, .Left, body_w)
+        rep_gap_h(mut v, "g1", 5.0)
+        let notes_now = f.notes.clone()
+        rep_text_area(
+            mut v,
+            "host-editor:notes",
+            "Notes",
+            f.notes.clone(),
+            "What runs on this server? Anything worth remembering before you log in.",
+            RepAreaSpec {
+                w: body_w,
+                h: 76.0,
+                mono: false,
+                invalid: false,
+                enabled: true,
+                focused: false,
+            },
+            t,
+            { move edit: RepTextEdit => rep_he_notes_msg(notes_now.clone(), move edit) },
+        )
+    }
+    rep_gap_h(mut v, "g11", gap)
+
+    // 12. Favorite (731-735)
+    let _ = rep_switch_row(
+        mut v,
+        "host-editor:favorite",
+        "Favorite",
+        "Pin to the top of the sidebar and rank first in the palette.",
+        body_w,
+        f.favorite,
+        true,
+        t,
+        t.panel,
+        .Some(.Cmd("host-editor:favorite")),
+    )
+    rep_gap_h(mut v, "bot", 18.0)
+}
+
+/// `.Edit("host-editor:notes", ...)` folding for the notes text area: Insert/Backspace splice the
+/// value, Enter dispatches `submit:host-editor:notes` (which appends "\n" in the command handler).
+fn rep_he_notes_msg(current: str, move edit: RepTextEdit) -> RepMsg {
+    match edit {
+        .Insert(text) => .Edit("host-editor:notes", rep_text_apply(current, .Insert(text))),
+        .Backspace => .Edit("host-editor:notes", rep_text_apply(current, .Backspace)),
+        .Newline => .Cmd("submit:host-editor:notes"),
+        .Focus => .Edit("host-editor:notes", current.clone()),
+        .Blur => .Edit("host-editor:notes", current.clone()),
+    }
+}
+
+/// Label + text field + below message (error in danger_text, else hint in muted). The label turns
+/// danger_text on error; the message sits 5 px below the input and wraps to `w`.
+fn rep_he_field_block(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    field_id: str,
+    value: str,
+    placeholder: str,
+    err: str,
+    hint: str,
+    w: f32,
+    mono: bool,
+    t: theme.Palette,
+) {
+    let has_err = !err.is_empty()
+    let msg = if has_err {
+        err.clone()
+    } else {
+        hint.clone()
+    }
+    let fid = field_id.clone()
+    v.col(key, ui.Box {
+        w: .Fixed(w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        rep_label_w(
+            mut v,
+            "lab",
+            label,
+            theme.label(),
+            if has_err {
+                t.danger_text
+            } else {
+                t.text_soft
+            },
+            .Left,
+            w,
+        )
+        rep_gap_h(mut v, "g1", 5.0)
+        rep_field_enter(
+            mut v,
+            "fld",
+            label,
+            value,
+            placeholder,
+            RepFieldSpec {
+                w: w,
+                h: 34.0,
+                mono: mono,
+                invalid: has_err,
+            },
+            t,
+            { move next: str => .Edit(fid.clone(), next) },
+            .Cmd("submit:${fid}"),
+        )
+        if !msg.is_empty() {
+            rep_gap_h(mut v, "g2", 5.0)
+            rep_he_para(
+                mut v,
+                "msg",
+                msg.clone(),
+                theme.small(),
+                if has_err {
+                    t.danger_text
+                } else {
+                    t.muted
+                },
+                w,
+            )
+        }
+    }
+}
+
+/// SSH key authentication block (617-677): header row with "Manage keys", the 158 px capped key
+/// list (scroll id `host-editor-key-list`) and the lock hint.
+fn rep_he_key_block(s: RepState, t: theme.Palette, body_w: f32, input_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.host_form
+    let key_err = !f.err_key.is_empty()
+    let mw = rep_btn_w(mut v, "Manage keys", true, true)
+    let key_empty_text = "No keys yet. Generate or import one in the keychain."
+    let key_empty_w = body_w - 20.0
+    let key_err_text_h = if key_err {
+        rep_wrap_h(mut v, f.err_key.clone(), theme.small(), body_w - 16.0)
+    } else {
+        0.0
+    }
+    let key_inner_h = if s.keys.is_empty() {
+        12.0 + rep_wrap_h(mut v, key_empty_text, theme.small(), key_empty_w)
+    } else {
+        let kn = s.keys.len().to_f32()
+        kn * 50.0 + (kn - 1.0) * 2.0
+    }
+    let key_content_h = 4.0 + key_inner_h
+        + (if key_err {
+            2.0 + key_err_text_h + 6.0
+        } else {
+            0.0
+        })
+        + 4.0
+    let key_list_h = std.num.min<f32>(key_content_h, 158.0)
+    let list_bg = t.input_bg
+    let list_border = if key_err {
+        t.danger
+    } else {
+        rep_flat(t.hairline, list_bg)
+    }
+    v.col("blk-key", ui.Box {
+        w: .Fixed(body_w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        v.row("khead", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(28.0),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "klab",
+                "SSH key",
+                theme.label(),
+                if key_err {
+                    t.danger_text
+                } else {
+                    t.text_soft
+                },
+                .Left,
+                body_w - mw - 8.0,
+            )
+            v.space()
+            rep_btn(
+                mut v,
+                "host-editor:manage-keys",
+                "Manage keys",
+                .Ghost,
+                t,
+                true,
+                true,
+                .Some(.Key),
+                14.0,
+                .Center,
+                t.panel,
+                mw,
+                .Some(.Cmd("host-editor:manage-keys")),
+            )
+        }
+        rep_gap_h(mut v, "g1", 6.0)
+        v.stack("klist", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(key_list_h),
+            gap: 0.0,
+        }) { mut v =>
+            v.rect("klist-bg", ui.Box {
+                w: .Fixed(body_w),
+                h: .Fixed(key_list_h),
+                style: v.style(ui.Style {
+                    bg: .Some(list_bg),
+                    radius: theme.R_MD,
+                    border_w: 1.0,
+                    border: .Some(list_border),
+                }),
+            })
+            rep_he_key_list(s, t, body_w, key_list_h, key_err, key_empty_text, key_empty_w, mut v)
+        }
+        rep_gap_h(mut v, "g2", 6.0)
+        rep_he_para(mut v, "khint", "Passphrase-protected keys show a lock.", theme.small(), t.muted, body_w)
+    }
+}
+
+/// Key list scroll content: 4 px inner pad, 50 px rows + 2 px gaps (416 wide at x + 4), optional
+/// wrapping `errors.key` after the last row, 4 px bottom pad.
+fn rep_he_key_list(
+    s: RepState,
+    t: theme.Palette,
+    body_w: f32,
+    list_h: f32,
+    key_err: bool,
+    key_empty_text: str,
+    key_empty_w: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let row_w = body_w - 8.0
+    v.scroll("host-editor-key-list", ui.Box {
+        w: .Fixed(body_w),
+        h: .Fixed(list_h),
+        gap: 0.0,
+    }) { mut v =>
+        rep_gap_h(mut v, "top", 4.0)
+        if s.keys.is_empty() {
+            v.col("kempty", ui.Box {
+                w: .Fixed(body_w),
+                h: .Hug,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 10.0,
+                    top: 6.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_he_para(mut v, "t", key_empty_text, theme.small(), t.muted, key_empty_w)
+            }
+        } else {
+            let n = s.keys.len()
+            for i in 0..n {
+                let key = s.keys[i]
+                let sel = !s.host_form.key_id.is_empty() && s.host_form.key_id == key.id
+                v.col("krw${i}", ui.Box {
+                    w: .Fixed(body_w),
+                    h: .Fixed(50.0),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 4.0,
+                        top: 0.0,
+                        right: 4.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_he_key_row(
+                        i,
+                        key.name.clone(),
+                        key.key_type.clone(),
+                        key.fingerprint_sha256.clone(),
+                        key.has_passphrase,
+                        sel,
+                        t,
+                        row_w,
+                        mut v,
+                    )
+                }
+                if i + 1u64 < n {
+                    rep_gap_h(mut v, "kg${i}", 2.0)
+                }
+            }
+        }
+        if key_err {
+            rep_gap_h(mut v, "eg", 2.0)
+            v.col("kerr", ui.Box {
+                w: .Fixed(body_w),
+                h: .Hug,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 8.0,
+                    top: 0.0,
+                    right: 8.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_he_para(mut v, "t", s.host_form.err_key.clone(), theme.small(), t.danger_text, body_w - 16.0)
+            }
+            rep_gap_h(mut v, "eg2", 6.0)
+        }
+        rep_gap_h(mut v, "bot", 4.0)
+    }
+}
+
+/// One key row (638-665): R_SM selected fill (`accent_soft`, hover `accent` @18%) else hover,
+/// radio dot at +8, name BODY_MEDIUM and `"{type}  ·  {fp}"` MONO_MICRO ellipsised, Lock 13 at the
+/// right when passphrase-protected. Hit id `host-editor:key:{i}`.
+fn rep_he_key_row(
+    ix: u64,
+    name: str,
+    key_type: str,
+    fp: str,
+    has_pass: bool,
+    sel: bool,
+    t: theme.Palette,
+    row_w: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let base = t.input_bg
+    let sel_bg = rep_flat(t.accent_soft, base)
+    let bg: Option<ui.Color> = if sel {
+        .Some(sel_bg)
+    } else {
+        .None
+    }
+    let hover = if sel {
+        rep_over(t.accent, base, 0.18)
+    } else {
+        rep_flat(t.hover, base)
+    }
+    let press = rep_flat(t.press, base)
+    let st = v.style(ui.Style {
+        bg: bg,
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(press),
+        radius: theme.R_SM,
+    })
+    let tx = 32.0
+    let right_pad = if has_pass {
+        29.0
+    } else {
+        8.0
+    }
+    let tw = row_w - right_pad - tx
+    let meta = "${key_type}  ·  ${fp}"
+    let name_s = rep_elide(mut v, name, theme.body_medium(), tw - 0.5)
+    let meta_s = rep_elide(mut v, meta.clone(), theme.mono_micro(), tw - 0.5)
+    v.row("row", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(50.0),
+        gap: 0.0,
+        align: .Start,
+        style: st,
+    }) { mut v =>
+        v.col("rd-pos", ui.Box {
+            w: .Fixed(24.0),
+            h: .Fixed(50.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Center,
+            pad: ui.Insets {
+                left: 8.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_radio_dot(mut v, "rd", sel, 16.0, t, base)
+        }
+        rep_gap_w(mut v, "g0", 8.0)
+        v.col("txt", ui.Box {
+            w: .Fixed(tw),
+            h: .Fixed(50.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 7.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "name", name_s, theme.body_medium(), t.text, .Left, tw)
+            rep_gap_h(mut v, "g1", 1.0)
+            rep_label_w(mut v, "meta", meta_s, theme.mono_micro(), t.muted, .Left, tw)
+        }
+        if has_pass {
+            rep_gap_w(mut v, "g1", 8.0)
+            v.col("lock", ui.Box {
+                w: .Fixed(13.0),
+                h: .Fixed(50.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .Center,
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Lock, 13.0, t.muted)
+            }
+            rep_gap_w(mut v, "g2", 8.0)
+        }
+    }
+    v.on_click(.Cmd("host-editor:key:${ix}"))
+}
+
+/// Group block (687-711): label, help, wrapping 26 px chips (No group + groups), new-group input
+/// with the "Add group" Subtle button, error or hint below.
+fn rep_he_group_block(s: RepState, t: theme.Palette, body_w: f32, input_h: f32, mut v: ui.View<RepMsg>) {
+    let f = s.host_form
+    let group_help = "Optional. Choose a group to organize hosts in the sidebar, or create one here."
+    let group_hint = "Name a new group for this host. Press Enter or use Add group; the new group is selected for this host."
+    let add_group_w = rep_btn_w(mut v, "Add group", true, true)
+    let ng_input_w = body_w - 6.0 - add_group_w
+
+    // Chip layout (layoutChips 169-190): width text + 18, wrap when cx + w > maxW + 0.01, row advance 32.
+    let chips: Vec<RepHeChip> = []
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let chips_h: f32 = 26.0
+    let w0 = v.measure_text("No group", theme.small_medium()) + 18.0
+    chips.push(RepHeChip {
+        id: "host-editor:group:none",
+        label: "No group",
+        x: 0.0,
+        y: 0.0,
+        w: w0,
+        selected: f.group_id.is_empty(),
+    })
+    cx = w0 + 6.0
+    for gi in 0..s.groups.len() {
+        let gname = s.groups[gi].name.clone()
+        let cw = v.measure_text(gname.clone(), theme.small_medium()) + 18.0
+        if cx + cw > body_w + 0.01 {
+            cx = 0.0
+            cy += 32.0
+        }
+        let sel = !f.group_id.is_empty() && f.group_id == s.groups[gi].id
+        chips.push(RepHeChip {
+            id: "host-editor:group:${gi}",
+            label: gname.clone(),
+            x: cx,
+            y: cy,
+            w: cw,
+            selected: sel,
+        })
+        cx += cw + 6.0
+        if cy + 26.0 > chips_h {
+            chips_h = cy + 26.0
+        }
+    }
+
+    v.col("blk-group", ui.Box {
+        w: .Fixed(body_w),
+        h: .Hug,
+        gap: 0.0,
+    }) { mut v =>
+        rep_label_w(mut v, "lab", "Group", theme.label(), t.text_soft, .Left, body_w)
+        rep_gap_h(mut v, "g1", 5.0)
+        rep_he_para(mut v, "help", group_help, theme.small(), t.muted, body_w)
+        rep_gap_h(mut v, "g2", 5.0)
+        v.stack("chips", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(chips_h),
+            gap: 0.0,
+        }) { mut v =>
+            let sel_bg = rep_flat(t.accent_soft, t.panel)
+            let hover_sel = rep_over(t.accent, t.panel, 0.18)
+            let hover_off = rep_flat(t.hover, t.panel)
+            let press = rep_flat(t.press, t.panel)
+            let border_on = rep_flat(t.accent_line, sel_bg)
+            let border_off = rep_flat(t.hairline, t.panel)
+            for ci in 0..chips.len() {
+                let c = chips[ci]
+                let cbg: Option<ui.Color> = if c.selected {
+                    .Some(sel_bg)
+                } else {
+                    .None
+                }
+                let chover = if c.selected {
+                    hover_sel
+                } else {
+                    hover_off
+                }
+                let cborder = if c.selected {
+                    border_on
+                } else {
+                    border_off
+                }
+                let cst = v.style(ui.Style {
+                    bg: cbg,
+                    hover_bg: .Some(chover),
+                    pressed_bg: .Some(press),
+                    border_w: 1.0,
+                    border: .Some(cborder),
+                    radius: 13.0,
+                })
+                v.col("chip-pos-${ci}", rep_ov_at(c.x, c.y, c.w, 26.0)) { mut v =>
+                    v.row("chip", ui.Box {
+                        w: .Fixed(c.w),
+                        h: .Fixed(26.0),
+                        gap: 0.0,
+                        align: .Center,
+                        justify: .Center,
+                        style: cst,
+                    }) { mut v =>
+                        rep_label_hug(
+                            mut v,
+                            "t",
+                            c.label.clone(),
+                            theme.small_medium(),
+                            if c.selected {
+                                t.accent_text
+                            } else {
+                                t.muted
+                            },
+                            .Center,
+                        )
+                    }
+                    v.on_click(.Cmd(c.id.clone()))
+                }
+            }
+        }
+        rep_gap_h(mut v, "g3", 5.0)
+        v.row("ng-row", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(input_h),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_field_enter(
+                mut v,
+                "host-editor:new-group",
+                "New group",
+                f.new_group.clone(),
+                "Production",
+                RepFieldSpec {
+                    w: ng_input_w,
+                    h: input_h,
+                    invalid: !f.group_error.is_empty(),
+                },
+                t,
+                { move next: str => .Edit("host-editor:new-group", next) },
+                .Cmd("submit:host-editor:new-group"),
+            )
+            rep_gap_w(mut v, "g", 6.0)
+            v.col("add-pos", ui.Box {
+                w: .Fixed(add_group_w),
+                h: .Fixed(input_h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: 3.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_btn(
+                    mut v,
+                    "host-editor:add-group",
+                    "Add group",
+                    .Subtle,
+                    t,
+                    true,
+                    true,
+                    .Some(.Plus),
+                    14.0,
+                    .Center,
+                    t.panel,
+                    add_group_w,
+                    .Some(.Cmd("host-editor:add-group")),
+                )
+            }
+        }
+        rep_gap_h(mut v, "g4", 5.0)
+        if !f.group_error.is_empty() {
+            rep_he_para(mut v, "gerr", f.group_error.clone(), theme.small(), t.danger_text, body_w)
+        } else {
+            rep_he_para(mut v, "ghint", group_hint, theme.small(), t.muted, ng_input_w)
+        }
+    }
+}

@@ -1,0 +1,289 @@
+/// Phase 2 overlay command tests (demo mode): host editor, plus shared command/toast test helpers.
+/// Domain siblings cover host key, keychain, known hosts, snippets, forwarding, import/export;
+/// palette, field edits and clipboard live in `palette_tests.blood`.
+namespace bloodterm
+
+fn rep_o_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rep_o_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+fn rep_o_key_name_index(s: RepState, name: str) -> i64 {
+    let i = 0u64
+    while i < s.keys.len() {
+        if s.keys[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+// ---------------------------------------------------------------------------
+// Host editor
+// ---------------------------------------------------------------------------
+test "rep host editor groups and manage keys" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "host-editor-new")
+        assert s.overlay is .HostEditor
+        // Sheet swallows, toggles.
+        rep_o_cmd(mut s, "host-editor:sheet")
+        assert s.overlay is .HostEditor
+        rep_o_cmd(mut s, "host-editor:show-pw")
+        assert s.host_form.show_password
+        rep_o_cmd(mut s, "host-editor:show-pw")
+        assert s.host_form.show_password == false
+        rep_o_cmd(mut s, "host-editor:favorite")
+        assert s.host_form.favorite
+        rep_o_cmd(mut s, "host-editor:favorite")
+        assert s.host_form.favorite == false
+        // Auth segmented + key rows.
+        rep_o_cmd(mut s, "host-editor-auth:2")
+        assert s.host_form.auth == "agent"
+        rep_o_cmd(mut s, "host-editor-auth:1")
+        assert s.host_form.auth == "key"
+        assert s.host_form.key_id == "k-prod"
+        rep_o_cmd(mut s, "host-editor:key:2")
+        assert s.host_form.key_id == "k-ops"
+        rep_o_cmd(mut s, "host-editor:key:99")
+        assert s.host_form.key_id == "k-ops"
+        rep_o_cmd(mut s, "host-editor:key:abc")
+        assert s.host_form.key_id == "k-ops"
+        rep_o_cmd(mut s, "host-editor-auth:0")
+        assert s.host_form.auth == "password"
+        // Group chips.
+        rep_o_cmd(mut s, "host-editor:group:1")
+        assert s.host_form.group_id == "g-stage"
+        rep_o_cmd(mut s, "host-editor:group:none")
+        assert s.host_form.group_id == ""
+        rep_o_cmd(mut s, "host-editor:group:99")
+        assert s.host_form.group_id == ""
+        // Manage keys: opens keychain and returns to editor on close.
+        rep_o_cmd(mut s, "host-editor:manage-keys")
+        assert s.overlay is .Keychain
+        assert s.overlay_return == "host-editor"
+        assert s.keychain.return_to_editor
+        assert s.keychain.selected == "k-ops"
+        rep_o_cmd(mut s, "overlay:close")
+        assert s.overlay is .HostEditor
+        assert s.keychain.return_to_editor == false
+        // Add group validation.
+        rep_o_cmd(mut s, "host-editor:add-group")
+        assert s.host_form.group_error == "Enter a group name."
+        rep_edit(mut s, "host-editor:new-group", "Production")
+        assert s.host_form.group_error == ""
+        rep_o_cmd(mut s, "host-editor:add-group")
+        assert s.host_form.group_error == "A group named \"Production\" already exists."
+        rep_edit(mut s, "host-editor:new-group", "bad\tname")
+        rep_o_cmd(mut s, "host-editor:add-group")
+        assert s.host_form.group_error == "Group names can't contain control characters."
+        let long_name = std.text.Builder.new()
+        let li = 0u64
+        while li < 201u64 {
+            long_name.push_byte(97u8)
+            li += 1u64
+        }
+        rep_edit(mut s, "host-editor:new-group", long_name.finish())
+        rep_o_cmd(mut s, "host-editor:add-group")
+        assert s.host_form.group_error == "Group names can be at most 200 characters."
+        // Success via button, then via Enter submit id.
+        rep_edit(mut s, "host-editor:new-group", "Dev Lab")
+        rep_o_cmd(mut s, "host-editor:add-group")
+        assert s.groups.len() == 6u64
+        let ng = s.groups[5u64].id.clone()
+        assert s.groups[5u64].name == "Dev Lab"
+        assert s.groups[5u64].sort_order == 5i64
+        assert s.host_form.group_id == ng
+        assert s.host_form.new_group == ""
+        assert s.host_form.group_error == ""
+        assert rep_o_last_toast(s) == "Group added and selected"
+        rep_edit(mut s, "host-editor:new-group", "Ops Two")
+        rep_o_cmd(mut s, "submit:host-editor:new-group")
+        assert s.groups.len() == 7u64
+        assert s.groups[6u64].name == "Ops Two"
+        assert s.groups[6u64].sort_order == 6i64
+        assert s.host_form.group_id == s.groups[6u64].id
+    }
+}
+
+test "rep host editor validation save edit delete" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "host-editor-new")
+        // Empty form: label/hostname/username errors (port 22 valid).
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.overlay is .HostEditor
+        assert s.host_form.err_label == "Give this host a label."
+        assert s.host_form.err_hostname == "Enter a hostname or IP address."
+        assert s.host_form.err_username == "Enter the SSH username."
+        assert s.host_form.err_port == ""
+        assert s.host_form.err_key == ""
+        assert s.hosts.len() == 9u64
+        // Editing a field clears its own error.
+        rep_edit(mut s, "host-editor:label", "new-box")
+        assert s.host_form.err_label == ""
+        rep_edit(mut s, "host-editor:hostname", "bad host")
+        assert s.host_form.err_hostname == ""
+        rep_edit(mut s, "host-editor:port", "0")
+        assert s.host_form.err_port == ""
+        rep_edit(mut s, "host-editor:username", "root")
+        assert s.host_form.err_username == ""
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.host_form.err_hostname == "Hostnames can't contain spaces."
+        assert s.host_form.err_port == "Use a port between 1 and 65535."
+        assert s.host_form.err_label == ""
+        assert s.host_form.err_username == ""
+        rep_edit(mut s, "host-editor:hostname", "10.99.0.5")
+        rep_edit(mut s, "host-editor:port", "2200")
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert s.host_form.err_hostname == ""
+        assert s.host_form.err_port == ""
+        assert s.hosts.len() == 10u64
+        let hi = rep_host_index_by_label(s, "new-box")
+        assert hi >= 0i64
+        let h = hi.to_u64()
+        assert s.hosts[h].hostname == "10.99.0.5"
+        assert s.hosts[h].port == 2200u16
+        assert s.hosts[h].username == "root"
+        assert s.hosts[h].auth_method is .Password
+        assert s.hosts[h].key_id == ""
+        assert s.hosts[h].favorite == false
+        assert s.hosts[h].id.len() == 36u64
+        assert rep_o_last_toast(s) == "Host saved"
+        // New form: tags/notes parsing + Save & connect -> unknown key opens TOFU modal.
+        apply_scene(mut s, "host-editor-new")
+        rep_edit(mut s, "host-editor:label", "web-9")
+        rep_edit(mut s, "host-editor:hostname", "10.99.0.9")
+        rep_edit(mut s, "host-editor:username", "deploy")
+        rep_edit(mut s, "host-editor:tags", " Web, #prod , web ")
+        rep_edit(mut s, "host-editor:notes", "hello")
+        rep_o_cmd(mut s, "host-editor:save-connect")
+        assert s.hosts.len() == 10u64
+        let wi = rep_host_index_by_label(s, "web-9").to_u64()
+        assert s.hosts[wi].tags.len() == 2u64
+        assert s.hosts[wi].tags[0u64] == "web"
+        assert s.hosts[wi].tags[1u64] == "#prod"
+        assert s.hosts[wi].notes == "hello"
+        assert s.hosts[wi].port == 22u16
+        assert s.overlay is .HostKey
+        assert s.host_key.host_label == "web-9"
+        assert s.host_key.fingerprint == rep_synth_fingerprint("10.99.0.9:22")
+        // Save & connect on a known host opens a connected tab (prod-web-02 is in known).
+        apply_scene(mut s, "host-editor-new")
+        let w2 = rep_host_index_by_label(s, "prod-web-02").to_u64()
+        rep_o_cmd(mut s, "host-edit:h-prod-web-02")
+        assert s.host_form.editing_id == "h-prod-web-02"
+        rep_edit(mut s, "host-editor:notes", "Updated note")
+        rep_o_cmd(mut s, "host-editor:save-connect")
+        assert s.overlay is .None
+        assert s.hosts[w2].notes == "Updated note"
+        assert s.tabs.len() == 2u64
+        assert s.tabs[1u64].label == "prod-web-02"
+        assert s.tabs[1u64].status is .Connected
+        assert s.active_tab == s.tabs[1u64].id.to_i64()
+        // Duplicate natural key check (prod-web-01: 10.24.8.11:22 deploy).
+        apply_scene(mut s, "host-editor-new")
+        rep_edit(mut s, "host-editor:label", "dup")
+        rep_edit(mut s, "host-editor:hostname", "10.24.8.11")
+        rep_edit(mut s, "host-editor:username", "deploy")
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.overlay is .HostEditor
+        assert s.host_form.action_error == "A host with 10.24.8.11:22 and user deploy already exists (prod-web-01)."
+        assert s.hosts.len() == 9u64
+        // Key auth without a key id -> err_key; auth+key handling clears it; agent drops key id.
+        rep_edit(mut s, "host-editor:hostname", "10.99.0.77")
+        rep_edit(mut s, "host-editor:label", "keyless")
+        rep_o_cmd(mut s, "host-editor-auth:1")
+        assert s.host_form.auth == "key"
+        s.host_form.key_id = ""
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.host_form.err_key == "Choose a key, or generate one in the keychain."
+        rep_o_cmd(mut s, "host-editor:key:1")
+        assert s.host_form.key_id == "k-staging"
+        assert s.host_form.err_key == ""
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert s.hosts.len() == 10u64
+        let ki = rep_host_index_by_label(s, "keyless").to_u64()
+        assert s.hosts[ki].auth_method is .Key
+        assert s.hosts[ki].key_id == "k-staging"
+        // Notes Enter appends a newline; other submits save & connect.
+        apply_scene(mut s, "host-editor-new")
+        rep_edit(mut s, "host-editor:notes", "line1")
+        rep_o_cmd(mut s, "submit:host-editor:notes")
+        assert s.host_form.notes == "line1\n"
+        rep_edit(mut s, "host-editor:label", "enter-save")
+        rep_edit(mut s, "host-editor:hostname", "10.24.8.15")
+        rep_edit(mut s, "host-editor:username", "deploy")
+        rep_o_cmd(mut s, "host-editor-auth:0")
+        rep_o_cmd(mut s, "host-editor:save-connect")
+        assert s.overlay is .HostKey
+        assert rep_host_index_by_label(s, "enter-save") >= 0i64
+        // Edit an existing host: update in place, same id; overlay close clears password.
+        apply_scene(mut s, "host-editor")
+        let id0 = s.hosts[0u64].id.clone()
+        rep_o_cmd(mut s, "host-editor:save")
+        assert s.overlay is .None
+        assert s.hosts.len() == 9u64
+        assert s.hosts[0u64].id == id0
+        assert rep_o_last_toast(s) == "Host saved"
+        // Edit prod-web-02 hostname/port/label.
+        rep_o_cmd(mut s, "host-edit:h-prod-web-02")
+        rep_edit(mut s, "host-editor:label", "prod-web-02b")
+        rep_edit(mut s, "host-editor:port", "2222")
+        rep_edit(mut s, "host-editor:password", "secret")
+        rep_o_cmd(mut s, "host-editor:save")
+        let e2 = rep_host_index_by_label(s, "prod-web-02b").to_u64()
+        assert s.hosts[e2].id == "h-prod-web-02"
+        assert s.hosts[e2].port == 2222u16
+        assert s.overlay is .None
+        assert s.host_form.password == ""
+        // Delete: removes host, its forwards, running ids and bound tabs.
+        apply_scene(mut s, "host-editor")
+        s.forwards.push(bloodterm.model.PortForward {
+            id: "f-test",
+            host_id: "h-prod-web-01",
+            name: "Test",
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port: 4000u16,
+            target_host: "localhost",
+            target_port: 4000u16,
+            auto_start: false,
+        })
+        s.fwd_running.push("f-test")
+        assert s.tabs.len() == 1u64
+        rep_o_cmd(mut s, "host-editor:delete-ask")
+        assert s.host_form.confirm_delete
+        rep_o_cmd(mut s, "host-editor:delete-cancel")
+        assert s.host_form.confirm_delete == false
+        assert s.hosts.len() == 9u64
+        rep_o_cmd(mut s, "host-editor:delete-ask")
+        rep_o_cmd(mut s, "host-editor:delete-confirm")
+        assert s.hosts.len() == 8u64
+        assert rep_host_index(s, "h-prod-web-01") == -1i64
+        assert rep_fwd_index(s, "f-test") == -1i64
+        assert !rep_list_has(s.fwd_running, "f-test")
+        assert s.fwd_running.len() == 3u64
+        assert s.tabs.len() == 0u64
+        assert s.active_tab == -1i64
+        assert s.overlay is .None
+        assert s.host_form.confirm_delete == false
+        assert rep_o_last_toast(s) == "Host deleted"
+    }
+}

@@ -1,0 +1,560 @@
+/// Global keyboard shortcut tests: app-level `shortcut:*` commands, palette focus hand-off, and
+/// real key routing through `draw_rep_main` on a headless `ui.Scene` (global chords, overlay
+/// Escape / confirm cancel, SFTP inline Enter/Escape, palette autofocus and arrow navigation).
+namespace bloodterm
+
+const REP_SC_W: f32 = 1280.0
+const REP_SC_H: f32 = 800.0
+
+fn rep_sc_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+/// `App.draw` adapter for `ui.Scene` headless tests: draws the real `draw_rep_main` tree.
+fn rep_sc_draw(s: RepState, mut v: ui.View<RepMsg>) {
+    draw_rep_main(ui.app.MAIN, s, mut v)
+}
+
+/// `App.on` adapter for `ui.Scene` headless tests: `.Cmd` → `rep_cmd`, `.Edit` → `rep_edit`.
+fn rep_sc_on(mut s: RepState, move msg: RepMsg, move cmds: ui.Cmds<RepMsg>) -> ui.Cmds<RepMsg> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    match move msg {
+        .Cmd(id) => rep_cmd(mut s, id, mut cmds),
+        .Edit(field, value) => rep_edit(mut s, field, value),
+        _ => ()
+    }
+    cmds
+}
+
+/// Draws and commits a fresh frame (invalidated first, so test-side state edits made directly
+/// on `RepState` between inputs are picked up) and settles pending focus.
+fn rep_sc_step(mut w: ui.Scene<RepMsg>, s: RepState, mut sh: ui.FakeShell, text: ui.OutlineText) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rep_sc_draw)
+    let _ = w.step_with(s, mut sh, text, rep_sc_draw)
+}
+
+/// Delivers one key chord to the headless scene and settles the resulting frame (so displayed
+/// routes and any pending `Effect.Focus` resolve before the next chord).
+fn rep_sc_key(
+    mut w: ui.Scene<RepMsg>,
+    mut s: RepState,
+    mut sh: ui.FakeShell,
+    text: ui.OutlineText,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    w.input_with(mut s, ui.Input.Key { key, mods }, rep_sc_draw, rep_sc_on)
+    let _ = w.step_with(s, mut sh, text, rep_sc_draw)
+}
+
+fn rep_sc_scene(mut s: RepState, scene: str) -> ui.Scene<RepMsg> {
+    apply_scene(mut s, scene)
+    let w = ui.Scene.open<RepMsg>(64u64, REP_SC_W, REP_SC_H)
+    w.prefer(ui.MotionPref.Instant)
+    w
+}
+
+/// Pops one effect and reports whether it is a `.Focus` on the palette query field.
+fn rep_sc_pop_is_palette_focus(mut cmds: ui.Cmds<RepMsg>) -> bool {
+    let .Some(eff) = cmds.pop() else { return false }
+    match move eff {
+        .Focus { key } => key == rep_palette_query_id(),
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App-level shortcut commands
+// ---------------------------------------------------------------------------
+
+test "rep shortcut: sidebar toggle, tab cycling wrap, files dock" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    // Ctrl+B: toggles the sidebar both ways.
+    assert s.sidebar_collapsed == false
+    rep_sc_cmd(mut s, "shortcut:sidebar")
+    assert s.sidebar_collapsed
+    rep_sc_cmd(mut s, "shortcut:sidebar")
+    assert s.sidebar_collapsed == false
+
+    // Ctrl+Tab / Ctrl+Shift+Tab: three tabs in `s.tabs` order, wrapping both ways.
+    rep_sc_cmd(mut s, "host-row:h-prod-web-02")
+    rep_sc_cmd(mut s, "host-row:h-prod-db-primary")
+    assert s.tabs.len() == 3u64
+    assert s.active_tab == 3i64 && s.focused_terminal == 3u64
+    rep_sc_cmd(mut s, "shortcut:next-tab")
+    assert s.active_tab == 1i64 && s.focused_terminal == 1u64
+    assert s.focus_pane == 0u8
+    rep_sc_cmd(mut s, "shortcut:next-tab")
+    assert s.active_tab == 2i64
+    rep_sc_cmd(mut s, "shortcut:prev-tab")
+    assert s.active_tab == 1i64
+    rep_sc_cmd(mut s, "shortcut:prev-tab")
+    assert s.active_tab == 3i64
+
+    // Unknown active tab: the scan starts at index 0 (C++ `idx = 0` default), then steps ±1.
+    s.active_tab = 999i64
+    rep_sc_cmd(mut s, "shortcut:next-tab")
+    assert s.active_tab == 2i64 && s.focused_terminal == 2u64
+    s.active_tab = -1i64
+    rep_sc_cmd(mut s, "shortcut:prev-tab")
+    assert s.active_tab == 3i64
+
+    // One tab (or none): cycling is a no-op and keeps the active tab.
+    let s1 = new_rep_state()
+    apply_scene(mut s1, "workspace")
+    assert s1.tabs.len() == 1u64 && s1.active_tab == 1i64
+    rep_sc_cmd(mut s1, "shortcut:next-tab")
+    assert s1.active_tab == 1i64
+    rep_sc_cmd(mut s1, "shortcut:prev-tab")
+    assert s1.active_tab == 1i64
+    let s0 = new_rep_state()
+    apply_scene(mut s0, "empty-session")
+    rep_sc_cmd(mut s0, "shortcut:next-tab")
+    rep_sc_cmd(mut s0, "shortcut:prev-tab")
+    assert s0.active_tab == -1i64 && s0.focused_terminal == 0u64
+
+    // Ctrl+Shift+S: with no tabs nothing happens — no toast, unlike `split:dock-files`.
+    rep_sc_cmd(mut s0, "shortcut:files-dock")
+    assert s0.files_dock == false && s0.view is .Terminal
+    assert s0.toasts.len() == 0u64
+    rep_sc_cmd(mut s0, "split:dock-files")
+    assert s0.toasts.len() == 1u64
+
+    // With a tab: dock on, off, off from full SFTP, off from a docked SFTP view.
+    let s2 = new_rep_state()
+    apply_scene(mut s2, "workspace")
+    rep_sc_cmd(mut s2, "shortcut:files-dock")
+    assert s2.files_dock && s2.view is .Terminal
+    assert s2.toasts.len() == 0u64
+    rep_sc_cmd(mut s2, "shortcut:files-dock")
+    assert s2.files_dock == false && s2.view is .Terminal
+    s2.view = .Sftp
+    rep_sc_cmd(mut s2, "shortcut:files-dock")
+    assert s2.files_dock == false && s2.view is .Terminal
+    s2.files_dock = true
+    s2.view = .Sftp
+    rep_sc_cmd(mut s2, "shortcut:files-dock")
+    assert s2.files_dock == false && s2.view is .Terminal
+}
+}
+
+test "rep shortcut: palette open focus effect and Escape targets for confirmations" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    // Opening the palette hands focus to its query field via `ui.Cmds.focus`.
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, "search-trigger", mut cmds)
+    assert s.overlay is .Palette
+    assert rep_sc_pop_is_palette_focus(mut cmds)
+    // No second effect is queued for a plain open.
+    assert cmds.pop() is .None
+    // Clicking the panel chrome or Clear puts focus back on the query field.
+    let c2 = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, "palette:panel", mut c2)
+    assert rep_sc_pop_is_palette_focus(mut c2)
+    let c3 = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, "palette:clear", mut c3)
+    assert rep_sc_pop_is_palette_focus(mut c3)
+    // Other palette commands do not re-issue focus.
+    let c4 = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, "palette:down", mut c4)
+    assert c4.pop() is .None
+
+    // The commands the overlay Escape bindings target cancel the inner confirmation without
+    // closing the overlay.
+    let he = new_rep_state()
+    apply_scene(mut he, "host-editor")
+    rep_sc_cmd(mut he, "host-editor:delete-ask")
+    assert he.host_form.confirm_delete
+    rep_sc_cmd(mut he, "host-editor:delete-cancel")
+    assert he.host_form.confirm_delete == false && he.overlay is .HostEditor
+
+    let kc = new_rep_state()
+    apply_scene(mut kc, "keychain")
+    rep_sc_cmd(mut kc, "key-select:k-legacy")
+    rep_sc_cmd(mut kc, "keychain:remove-ask")
+    assert kc.keychain.confirm_remove
+    rep_sc_cmd(mut kc, "keychain:remove-cancel")
+    assert kc.keychain.confirm_remove == false && kc.overlay is .Keychain
+
+    let kh = new_rep_state()
+    apply_scene(mut kh, "known-host-confirm")
+    assert !kh.known_del_ask.is_empty()
+    rep_sc_cmd(mut kh, "known-del-cancel")
+    assert kh.known_del_ask.is_empty() && kh.overlay is .KnownHosts
+
+    let sn = new_rep_state()
+    apply_scene(mut sn, "snippets")
+    rep_sc_cmd(mut sn, "snippet:delete-ask")
+    assert sn.snippet.confirm_delete
+    rep_sc_cmd(mut sn, "snippet:delete-cancel")
+    assert sn.snippet.confirm_delete == false && sn.overlay is .Snippets
+    rep_sc_cmd(mut sn, "snippet:run")
+    assert sn.snippet.run_confirm
+    rep_sc_cmd(mut sn, "snippet:run-cancel")
+    assert sn.snippet.run_confirm == false && sn.overlay is .Snippets
+
+    let fw = new_rep_state()
+    apply_scene(mut fw, "forwarding")
+    rep_sc_cmd(mut fw, "fwd:edit:f-grafana")
+    rep_sc_cmd(mut fw, "fwd:delete-ask")
+    assert fw.fwd.confirm_delete
+    rep_sc_cmd(mut fw, "fwd:delete-cancel")
+    assert fw.fwd.confirm_delete == false && fw.overlay is .Forwarding
+}
+}
+
+// ---------------------------------------------------------------------------
+// Focus-owned Enter-to-submit on `rep_field_enter` (overlay form fields)
+// ---------------------------------------------------------------------------
+
+enum RepScFieldMsg {
+    Sub
+    Edit(str)
+    Btn
+}
+
+struct RepScFieldApp {
+    value: str = "",
+    subs: u64 = 0u64,
+    picks: u64 = 0u64,
+}
+
+priv fn rep_sc_field_draw(s: RepScFieldApp, mut v: ui.View<RepScFieldMsg>) {
+    let t = theme.dark()
+    v.col("root", ui.Box {
+        w: .Fixed(320.0),
+        h: .Fixed(160.0),
+        gap: 8.0,
+    }) { mut v =>
+        rep_field_enter(
+            mut v,
+            "f",
+            "Name",
+            s.value.clone(),
+            "",
+            RepFieldSpec {
+                w: 200.0,
+                h: 34.0,
+            },
+            t,
+            { move next: str => .Edit(next) },
+            .Sub,
+        )
+        v.button("go", "Go", .Btn)
+    }
+}
+
+priv fn rep_sc_field_on(mut s: RepScFieldApp, move msg: RepScFieldMsg, move cmds: ui.Cmds<RepScFieldMsg>) -> ui.Cmds<RepScFieldMsg> {
+    match move msg {
+        .Sub => s.subs += 1u64,
+        .Edit(next) => s.value = next,
+        .Btn => s.picks += 1u64,
+    }
+    cmds
+}
+
+test "rep field Enter submits only while the field is focused" {
+    let app = RepScFieldApp {}
+    let w = ui.Scene.open<RepScFieldMsg>(64u64, 360.0, 200.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, rep_sc_field_draw)
+    let field_id = ui.key("root").child("rf-f").child("in")
+    let btn_id = ui.key("root").child("go")
+    // Focused field: Enter dispatches the submit message instead of typing a newline.
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, rep_sc_field_draw, rep_sc_field_on)
+    let _ = w.step_with(app, mut sh, text, rep_sc_field_draw)
+    assert w.focused() == field_id
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, rep_sc_field_draw, rep_sc_field_on)
+    assert app.subs == 1u64 && app.picks == 0u64
+    // Focused button: the same Enter still activates the button, never the field's submit.
+    w.input_with(mut app, ui.Input.Focus { id: btn_id }, rep_sc_field_draw, rep_sc_field_on)
+    let _ = w.step_with(app, mut sh, text, rep_sc_field_draw)
+    assert w.focused() == btn_id
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, rep_sc_field_draw, rep_sc_field_on)
+    assert app.subs == 1u64 && app.picks == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Key routing through the real tree (headless ui.Scene)
+// ---------------------------------------------------------------------------
+
+test "rep keys: global chords, palette autofocus/typing, overlay gating" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let s = new_rep_state()
+    let w = rep_sc_scene(mut s, "workspace")
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, rep_sc_draw)
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+
+    // Ctrl+B toggles the sidebar both ways.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'b' }, cmd)
+    assert s.sidebar_collapsed
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'b' }, cmd)
+    assert s.sidebar_collapsed == false
+
+    // Ctrl+, opens Settings; Esc closes it.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: ',' }, cmd)
+    assert s.overlay is .Settings
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Escape, ui.Mods {})
+    assert s.overlay is .None
+
+    // Ctrl+Shift+N opens the host editor; Esc closes it.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'n' }, cmd_shift)
+    assert s.overlay is .HostEditor
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Escape, ui.Mods {})
+    assert s.overlay is .None
+
+    // Ctrl+Shift+S toggles the files dock (one tab present).
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 's' }, cmd_shift)
+    assert s.files_dock && s.view is .Terminal
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 's' }, cmd_shift)
+    assert s.files_dock == false && s.view is .Terminal
+
+    // Ctrl+K opens the palette and autofocuses the query field; typing lands in the query.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'k' }, cmd)
+    assert s.overlay is .Palette
+    assert w.focused() == rep_palette_query_id()
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'w' }, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'e' }, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'b' }, ui.Mods {})
+    assert s.palette.query == "web"
+    // Down/Up navigate the results (wrap), Enter runs the selected row.
+    assert s.palette.selected == 0i64
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Down, ui.Mods {})
+    assert s.palette.selected == 1i64
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Down, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Up, ui.Mods {})
+    assert s.palette.selected == 1i64
+    // Tab is swallowed (C++ palette) and focus stays on the query field.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == rep_palette_query_id() && s.palette.query == "web"
+    // While the palette is open, app globals do not fire (Ctrl+B leaves the sidebar alone) and
+    // Ctrl+K toggles the palette closed.
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'b' }, cmd)
+    assert s.sidebar_collapsed == false && s.overlay is .Palette
+    assert s.palette.query == "web"
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'k' }, cmd)
+    assert s.overlay is .None
+    // Reopen with Ctrl+K (autofocus) and run the selected row with Enter: the top host result
+    // for "web" opens (prod-web-01 tab already open, so it just focuses/closes the palette).
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'k' }, cmd)
+    assert s.overlay is .Palette && w.focused() == rep_palette_query_id()
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'w' }, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'e' }, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'b' }, ui.Mods {})
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Enter, ui.Mods {})
+    assert s.overlay is .None
+
+    // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs with wrap-around.
+    s.tabs = []
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focus_pane = 0u8
+    s.focused_terminal = 0u64
+    s.next_tab_id = 1u64
+    rep_sc_cmd(mut s, "host-row:h-prod-web-01")
+    rep_sc_cmd(mut s, "host-row:h-prod-web-02")
+    rep_sc_cmd(mut s, "host-row:h-prod-db-primary")
+    assert s.tabs.len() == 3u64 && s.active_tab == 3i64
+    rep_sc_step(mut w, s, mut sh, text)
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Tab, cmd)
+    assert s.active_tab == 1i64
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Tab, cmd)
+    assert s.active_tab == 2i64
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Tab, cmd_shift)
+    assert s.active_tab == 1i64
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Tab, cmd_shift)
+    assert s.active_tab == 3i64
+
+    // Ctrl+Shift+L locks the vault (demo).
+    rep_sc_key(mut w, mut s, mut sh, text, ui.KeyIn.Char { ch: 'l' }, cmd_shift)
+    assert s.mode is .Locked && s.overlay is .None
+}
+}
+
+test "rep keys: Esc cancels overlay confirmations, closes overlays, and cancels SFTP inline bars" {
+provide { std.sys.Host, bloodterm.WinSys } {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let esc = ui.Mods {}
+
+    // Known hosts delete confirmation: first Esc cancels the confirmation, second closes.
+    let kh = new_rep_state()
+    let wkh = rep_sc_scene(mut kh, "known-host-confirm")
+    assert !kh.known_del_ask.is_empty()
+    rep_sc_step(mut wkh, kh, mut sh, text)
+    rep_sc_key(mut wkh, mut kh, mut sh, text, ui.KeyIn.Escape, esc)
+    assert kh.known_del_ask.is_empty() && kh.overlay is .KnownHosts
+    rep_sc_key(mut wkh, mut kh, mut sh, text, ui.KeyIn.Escape, esc)
+    assert kh.overlay is .None
+
+    // Host editor delete confirmation.
+    let he = new_rep_state()
+    let whe = rep_sc_scene(mut he, "host-editor")
+    rep_sc_cmd(mut he, "host-editor:delete-ask")
+    assert he.host_form.confirm_delete
+    rep_sc_step(mut whe, he, mut sh, text)
+    rep_sc_key(mut whe, mut he, mut sh, text, ui.KeyIn.Escape, esc)
+    assert he.host_form.confirm_delete == false && he.overlay is .HostEditor
+    rep_sc_key(mut whe, mut he, mut sh, text, ui.KeyIn.Escape, esc)
+    assert he.overlay is .None
+
+    // Keychain remove confirmation.
+    let kc = new_rep_state()
+    let wkc = rep_sc_scene(mut kc, "keychain")
+    rep_sc_cmd(mut kc, "key-select:k-legacy")
+    rep_sc_cmd(mut kc, "keychain:remove-ask")
+    assert kc.keychain.confirm_remove
+    rep_sc_step(mut wkc, kc, mut sh, text)
+    rep_sc_key(mut wkc, mut kc, mut sh, text, ui.KeyIn.Escape, esc)
+    assert kc.keychain.confirm_remove == false && kc.overlay is .Keychain
+    rep_sc_key(mut wkc, mut kc, mut sh, text, ui.KeyIn.Escape, esc)
+    assert kc.overlay is .None
+
+    // Snippets: delete confirmation then run confirmation, then close.
+    let sn = new_rep_state()
+    let wsn = rep_sc_scene(mut sn, "snippets")
+    rep_sc_cmd(mut sn, "snippet:delete-ask")
+    assert sn.snippet.confirm_delete
+    rep_sc_step(mut wsn, sn, mut sh, text)
+    rep_sc_key(mut wsn, mut sn, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sn.snippet.confirm_delete == false && sn.overlay is .Snippets
+    rep_sc_cmd(mut sn, "snippet:run")
+    assert sn.snippet.run_confirm
+    rep_sc_step(mut wsn, sn, mut sh, text)
+    rep_sc_key(mut wsn, mut sn, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sn.snippet.run_confirm == false && sn.overlay is .Snippets
+    rep_sc_key(mut wsn, mut sn, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sn.overlay is .None
+
+    // Forwarding delete confirmation.
+    let fw = new_rep_state()
+    let wfw = rep_sc_scene(mut fw, "forwarding")
+    rep_sc_cmd(mut fw, "fwd:edit:f-grafana")
+    rep_sc_cmd(mut fw, "fwd:delete-ask")
+    assert fw.fwd.confirm_delete
+    rep_sc_step(mut wfw, fw, mut sh, text)
+    rep_sc_key(mut wfw, mut fw, mut sh, text, ui.KeyIn.Escape, esc)
+    assert fw.fwd.confirm_delete == false && fw.overlay is .Forwarding
+    rep_sc_key(mut wfw, mut fw, mut sh, text, ui.KeyIn.Escape, esc)
+    assert fw.overlay is .None
+
+    // Settings, Split menu and import/export close on Esc.
+    let st = new_rep_state()
+    let wst = rep_sc_scene(mut st, "settings")
+    rep_sc_step(mut wst, st, mut sh, text)
+    rep_sc_key(mut wst, mut st, mut sh, text, ui.KeyIn.Escape, esc)
+    assert st.overlay is .None
+    let ie = new_rep_state()
+    let wie = rep_sc_scene(mut ie, "import")
+    assert ie.overlay is .ImportExport
+    rep_sc_step(mut wie, ie, mut sh, text)
+    rep_sc_key(mut wie, mut ie, mut sh, text, ui.KeyIn.Escape, esc)
+    assert ie.overlay is .None
+    let sp = new_rep_state()
+    let wsp = rep_sc_scene(mut sp, "workspace")
+    rep_sc_cmd(mut sp, "split-action")
+    assert sp.overlay is .SplitMenu
+    rep_sc_step(mut wsp, sp, mut sh, text)
+    rep_sc_key(mut wsp, mut sp, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sp.overlay is .None
+
+    // Host key dialog: Esc = Cancel (declines the key and toasts), not a silent close.
+    let hk = new_rep_state()
+    let whk = rep_sc_scene(mut hk, "host-key")
+    assert hk.overlay is .HostKey && hk.host_key.active
+    rep_sc_step(mut whk, hk, mut sh, text)
+    rep_sc_key(mut whk, mut hk, mut sh, text, ui.KeyIn.Escape, esc)
+    assert hk.overlay is .None && hk.host_key.active == false
+    assert hk.toasts.len() == 1u64 && hk.toasts[0u64].text == "Host key was not trusted"
+
+    // SFTP inline new-folder bar: Enter applies, Esc cancels without applying.
+    let sf = new_rep_state()
+    let wsf = rep_sc_scene(mut sf, "sftp")
+    sf.sftp.active_side = REP_SIDE_LOCAL
+    sf.sftp.folder_open = true
+    sf.sftp.folder_edit = "zz-created"
+    rep_sc_step(mut wsf, sf, mut sh, text)
+    rep_sc_key(mut wsf, mut sf, mut sh, text, ui.KeyIn.Enter, esc)
+    assert sf.sftp.folder_open == false
+    let local_names: Vec<str> = []
+    let local_list = rep_sftp_entries_for(sf.sftp, REP_SIDE_LOCAL)
+    for i in 0..local_list.len() {
+        local_names.push(local_list[i].name.clone())
+    }
+    assert local_names.contains("zz-created")
+    sf.sftp.folder_open = true
+    sf.sftp.folder_edit = "zz-cancelled"
+    rep_sc_step(mut wsf, sf, mut sh, text)
+    rep_sc_key(mut wsf, mut sf, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sf.sftp.folder_open == false
+    let local_list2 = rep_sftp_entries_for(sf.sftp, REP_SIDE_LOCAL)
+    let mut_hit = false
+    for i in 0..local_list2.len() {
+        if local_list2[i].name == "zz-cancelled" {
+            mut_hit = true
+        }
+    }
+    assert mut_hit == false
+
+    // Rename inline bar: Esc cancels.
+    sf.sftp.rename_open = true
+    sf.sftp.rename_side = REP_SIDE_LOCAL
+    sf.sftp.rename_from = local_list2[0u64].name.clone()
+    sf.sftp.rename_edit = "zz-renamed"
+    sf.sftp.rename_error = ""
+    rep_sc_step(mut wsf, sf, mut sh, text)
+    rep_sc_key(mut wsf, mut sf, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sf.sftp.rename_open == false
+    let local_list3 = rep_sftp_entries_for(sf.sftp, REP_SIDE_LOCAL)
+    let mut_renamed = false
+    for i in 0..local_list3.len() {
+        if local_list3[i].name == "zz-renamed" {
+            mut_renamed = true
+        }
+    }
+    assert mut_renamed == false
+
+    // Overlay over an open SFTP inline bar: Esc closes the overlay first (overlay binding wins
+    // over the base inline-bar binding and base keys stay gated); the second Esc cancels inline.
+    sf.sftp.folder_open = true
+    sf.sftp.folder_edit = "zz-still-open"
+    rep_sc_step(mut wsf, sf, mut sh, text)
+    rep_sc_cmd(mut sf, "tool-known-hosts")
+    assert sf.overlay is .KnownHosts
+    rep_sc_step(mut wsf, sf, mut sh, text)
+    rep_sc_key(mut wsf, mut sf, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sf.overlay is .None && sf.sftp.folder_open
+    rep_sc_key(mut wsf, mut sf, mut sh, text, ui.KeyIn.Escape, esc)
+    assert sf.sftp.folder_open == false
+}
+}

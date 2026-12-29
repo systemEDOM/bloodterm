@@ -1,0 +1,295 @@
+/// Workspace persistence (`workspace.json`): CppTerm `live.cpp:219-254, 516-574` and
+/// `vault.cpp:301-336`. The file is compact JSON:
+/// `{"active":<idx|null>,"secondary":<idx|null>,"split":<bool>,"tabs":[{"host_id":"<id>","kind":"terminal"}],"version":1}`
+/// where indices are positions in the filtered list of live tabs that carry a host id.
+/// Saving is skipped while demo or locked and only happens when the encoded JSON differs from
+/// `s.workspace_snapshot`; writes go through `std.sys.Fs.write_atomic` (temp file + rename, no
+/// fsync — the same guarantee as the reference's `.tmp` + rename).
+namespace bloodterm
+
+/// One persisted workspace tab entry (`{"host_id":..., "kind":"terminal"}`).
+struct RepWorkspaceTab {
+    host_id: str = "",
+    kind: str = "terminal",
+}
+
+/// Parsed `workspace.json` layout. `active`/`secondary` are `-1` for JSON null (or absent/wrong
+/// type); `split` is false unless the JSON `split` value is the boolean `true`.
+struct RepWorkspaceLayout {
+    version: u64 = 1u64,
+    tabs: Vec<RepWorkspaceTab> = [],
+    active: i64 = -1i64,
+    secondary: i64 = -1i64,
+    split: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// Encode (`workspaceToJson`)
+// ---------------------------------------------------------------------------
+/// Compact workspace JSON for `s` (`workspaceToJson`): only tabs with `live && !host_id.is_empty()`
+/// are persisted; `active`/`secondary` are the filtered-array indices of `s.active_tab` /
+/// `s.split_tab` (null when absent); `split` is true only when a split tab resolved.
+pub fn rep_workspace_encode(s: RepState) -> str {
+    let entries: Vec<RepWorkspaceTab> = []
+    let active_idx: i64 = -1i64
+    let secondary_idx: i64 = -1i64
+    for t in s.tabs {
+        if !t.live || t.host_id.is_empty() {
+            continue
+        }
+        let idx = entries.len().to_i64()
+        if s.active_tab == t.id.to_i64() {
+            active_idx = idx
+        }
+        if s.split_tab == t.id.to_i64() {
+            secondary_idx = idx
+        }
+        entries.push(RepWorkspaceTab { host_id: t.host_id.clone(), kind: "terminal" })
+    }
+    let split = s.split_tab >= 0i64 && secondary_idx >= 0i64
+    let b = std.text.Builder.new()
+    // QJsonObject serializes keys in sorted order: active, secondary, split, tabs, version.
+    b.push_str("{\"active\":")
+    if active_idx >= 0i64 {
+        b.push_i64(active_idx)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"secondary\":")
+    if split && secondary_idx >= 0i64 {
+        b.push_i64(secondary_idx)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"split\":")
+    b.push_bool(split)
+    b.push_str(",\"tabs\":[")
+    let i = 0u64
+    while i < entries.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("{\"host_id\":")
+        b.push_str(rep_json_quote(entries[i].host_id.clone()))
+        b.push_str(",\"kind\":\"terminal\"}")
+        i += 1u64
+    }
+    b.push_str("],\"version\":1}")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Parse (`loadWorkspaceLayout`)
+// ---------------------------------------------------------------------------
+fn rep_workspace_index_of(v: std.json.Value) -> i64 {
+    // JSON null / non-number / non-integral -> -1 (no index).
+    if v.as_f64() is .Some(x) {
+        if std.f64.is_finite(x) && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+            let n = x.to_i64()
+            if n.to_f64() == x {
+                return n
+            }
+        }
+    }
+    -1i64
+}
+
+/// Parses `workspace.json` text (`loadWorkspaceLayout` + the shape `restoreWorkspace` reads):
+/// empty/invalid JSON or a non-object root yields the empty layout (`version 1`, no tabs, null
+/// active/secondary, split false). Non-object tab entries and entries without a non-empty string
+/// `host_id` are skipped.
+pub fn rep_workspace_parse(text: str) -> RepWorkspaceLayout {
+    let out = RepWorkspaceLayout {}
+    let t = text.trim().clone()
+    if t.is_empty() {
+        return out
+    }
+    let root = match (try std.json.Value.parse(t)) {
+        .Ok(v) => v
+        .Err(_) => return out
+    }
+    if !root.is_object() {
+        return out
+    }
+    if rep_json_field(root, "version") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            out.version = n
+        }
+    }
+    if rep_json_field(root, "active") is .Some(v) {
+        out.active = rep_workspace_index_of(v)
+    }
+    if rep_json_field(root, "secondary") is .Some(v) {
+        out.secondary = rep_workspace_index_of(v)
+    }
+    if rep_json_field(root, "split") is .Some(v) {
+        if v.as_bool() is .Some(flag) {
+            out.split = flag
+        }
+    }
+    if rep_json_field(root, "tabs") is .Some(tv) {
+        match tv {
+            std.json.Value.List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    let item = items[i].clone()
+                    i += 1u64
+                    if !item.is_object() {
+                        continue
+                    }
+                    let hid = match rep_json_field(item.clone(), "host_id") {
+                        .Some(hv) => match hv.as_str() {
+                            .Some(s) => s
+                            .None => continue
+                        }
+                        .None => continue
+                    }
+                    if hid.is_empty() {
+                        continue
+                    }
+                    let kind = match rep_json_field(item, "kind") {
+                        .Some(kv) => match kv.as_str() {
+                            .Some(k) => if k.is_empty() {
+                                "terminal".clone()
+                            } else {
+                                k
+                            }
+                            .None => "terminal".clone()
+                        }
+                        .None => "terminal".clone()
+                    }
+                    out.tabs.push(RepWorkspaceTab { host_id: hid, kind })
+                }
+            }
+            std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. } | std.json.Value.Object { .. } => ()
+        }
+    }
+    out
+}
+
+fn rep_workspace_read(dir: str) -> RepWorkspaceLayout needs { std.sys.Fs } {
+    let path = bloodterm.vault.workspace_path(dir)
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return RepWorkspaceLayout {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+    rep_workspace_parse(text)
+}
+
+// ---------------------------------------------------------------------------
+// Restore (`restoreWorkspace`, live.cpp:516-564)
+// ---------------------------------------------------------------------------
+/// `makeLiveTab(id, host, Disconnected)` (`live.cpp:245-254`): offline live pane with the host
+/// profile fields (home "/root" for root else "/home/<user>"), empty scrollback, 120x34.
+fn rep_workspace_make_tab(id: u64, h: bloodterm.model.Host) -> RepTab {
+    let home = if h.username == "root" {
+        "/root".clone()
+    } else {
+        "/home/${h.username}"
+    }
+    RepTab {
+        id,
+        host_id: h.id.clone(),
+        label: h.label.clone(),
+        hostname: h.hostname.clone(),
+        port: h.port,
+        username: h.username.clone(),
+        home,
+        status: .Disconnected,
+        connect_at_ms: 0i64,
+        lines: [],
+        input: "",
+        live: true,
+        error: "",
+        connected_at_ms: 0i64,
+        recording: false,
+        cols: 120u16,
+        rows: 34u16,
+    }
+}
+
+/// Restores the saved workspace into `s`: clears tabs/ids first; when
+/// `s.settings.restore_workspace` is false nothing is restored; otherwise each saved entry whose
+/// `host_id` exists in `s.hosts` becomes a fresh Disconnected live tab (`next_tab_id` from 1),
+/// `active`/`secondary` indices resolve against the surviving tabs, a split equal to the active
+/// tab is dropped, `active` falls back to the first restored tab, `focus_pane = 0`,
+/// `focused_terminal = active`, and no tab ever auto-connects. Finally records
+/// `s.workspace_snapshot = rep_workspace_encode(s)`.
+pub fn rep_workspace_restore(mut s: RepState, dir: str) needs { std.sys.Fs } {
+    s.tabs = []
+    s.next_tab_id = 1u64
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focused_terminal = 0u64
+    s.focus_pane = 0u8
+    if !s.settings.restore_workspace {
+        s.workspace_snapshot = rep_workspace_encode(s)
+        return
+    }
+    let ws = rep_workspace_read(dir)
+    let added: Vec<u64> = []
+    for te in ws.tabs {
+        let hi = rep_host_index(s, te.host_id.clone())
+        if hi >= 0i64 {
+            let h = s.hosts[hi.to_u64()].clone()
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            s.tabs.push(rep_workspace_make_tab(id, h))
+            added.push(id)
+        }
+    }
+    if !added.is_empty() {
+        if ws.active >= 0i64 && ws.active.to_u64() < added.len() {
+            s.active_tab = added[ws.active.to_u64()].to_i64()
+        }
+        if ws.split && ws.secondary >= 0i64 && ws.secondary.to_u64() < added.len() {
+            s.split_tab = added[ws.secondary.to_u64()].to_i64()
+        }
+        if s.active_tab >= 0i64 && s.split_tab >= 0i64 && s.active_tab == s.split_tab {
+            s.split_tab = -1i64
+        }
+        if s.active_tab < 0i64 {
+            s.active_tab = added[0u64].to_i64()
+        }
+        s.focused_terminal = s.active_tab.to_u64()
+    }
+    s.workspace_snapshot = rep_workspace_encode(s)
+}
+
+// ---------------------------------------------------------------------------
+// Save (`persistWorkspace`, live.cpp:566-574; `saveWorkspaceLayout`, vault.cpp:318-336)
+// ---------------------------------------------------------------------------
+/// Persists `workspace.json` in `dir` when live, Unlocked and the encoded JSON differs from
+/// `s.workspace_snapshot`. Demo and locked states are skipped so locking never overwrites the
+/// stored workspace with empty tabs. Writes atomically via `std.sys.Fs.write_atomic`; on failure
+/// shows the danger toast `"Couldn't save the workspace."` and leaves the snapshot unchanged.
+pub fn rep_workspace_save(mut s: RepState, dir: str) needs { std.sys.Fs } {
+    if s.demo || !(s.mode is .Unlocked) {
+        return
+    }
+    let snap = rep_workspace_encode(s)
+    if snap == s.workspace_snapshot {
+        return
+    }
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => ()
+        .Err(_) => {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save the workspace.")
+            return
+        }
+    }
+    let path = bloodterm.vault.workspace_path(dir)
+    match (try std.sys.Fs.write_atomic(path, std.bytes.of_str(snap.clone()))) {
+        .Ok(_) => {
+            s.workspace_snapshot = snap
+        }
+        .Err(_) => {
+            rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save the workspace.")
+        }
+    }
+}

@@ -1,0 +1,143 @@
+/// Replica demo SFTP command layer: inline new-folder / rename bar (`sftp.cpp:884-958`).
+namespace bloodterm
+
+fn rep_sftp_close_inline(mut sftp: RepSftpState) {
+    sftp.folder_open = false
+    sftp.rename_open = false
+    sftp.folder_error = ""
+    sftp.rename_error = ""
+}
+
+// ---------------------------------------------------------------------------
+// Inline new-folder / rename (`sftp.cpp:884-958`)
+// ---------------------------------------------------------------------------
+fn rep_sftp_create_folder(mut s: RepState) {
+    if !s.sftp.folder_open {
+        return
+    }
+    let name = s.sftp.folder_edit.trim().clone()
+    if name.is_empty() {
+        s.sftp.folder_error = "Enter a folder name."
+        return
+    }
+    if rep_sftp_bad_name(name.clone()) {
+        s.sftp.folder_error = "Folder names can't contain slashes."
+        return
+    }
+    let side = s.sftp.active_side
+    let key = rep_sftp_key_for(s.sftp, side)
+    let list = rep_sftp_entries_for(s.sftp, side)
+    let i = 0u64
+    while i < list.len() {
+        if rep_sftp_ieq(list[i].name.clone(), name.clone()) {
+            s.sftp.folder_error = "A folder or file with this name already exists."
+            return
+        }
+        i += 1u64
+    }
+    if !s.demo {
+        // Live: validate only here; the pump runs the real Fs/SFTP mkdir and closes the bar.
+        let dir = if side == REP_SIDE_LOCAL {
+            rep_sftp_local_abs(s.sftp.local_path.clone())
+        } else {
+            rep_sftp_remote_abs(s.sftp.remote_path.clone())
+        }
+        let op = RepLiveSftpOp {
+            kind: REP_LSFTP_OP_MKDIR,
+            side,
+            dir,
+            name: name.clone(),
+            from: "",
+            is_dir: true,
+        }
+        if side == REP_SIDE_LOCAL {
+            s.live_sftp.local_ops.push(op)
+        } else {
+            s.live_sftp.remote_ops.push(op)
+        }
+        s.sftp.folder_error = ""
+        return
+    }
+    list.push(RepFileEntry {
+        name: name.clone(),
+        kind: REP_FILE_DIR,
+        size: 0u64,
+        modified: "today".clone(),
+    })
+    rep_sftp_put_entries(mut s.sftp, side, key, list)
+    s.sftp.folder_open = false
+    s.sftp.folder_error = ""
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Folder created")
+}
+
+fn rep_sftp_apply_rename(mut s: RepState) {
+    if !s.sftp.rename_open {
+        return
+    }
+    let side = s.sftp.rename_side
+    let from = s.sftp.rename_from.clone()
+    let name = s.sftp.rename_edit.trim().clone()
+    if name.is_empty() {
+        s.sftp.rename_error = "Enter a name."
+        return
+    }
+    if rep_sftp_bad_name(name.clone()) {
+        s.sftp.rename_error = "Names can't contain slashes."
+        return
+    }
+    if name == from {
+        s.sftp.rename_open = false
+        s.sftp.rename_error = ""
+        return
+    }
+    let key = rep_sftp_key_for(s.sftp, side)
+    let list = rep_sftp_entries_for(s.sftp, side)
+    let i = 0u64
+    while i < list.len() {
+        if list[i].name != from && rep_sftp_ieq(list[i].name.clone(), name.clone()) {
+            s.sftp.rename_error = "An item with this name already exists."
+            return
+        }
+        i += 1u64
+    }
+    if !s.demo {
+        // Live: validate only here; the pump runs the real Fs/SFTP rename and closes the bar.
+        let dir = if side == REP_SIDE_LOCAL {
+            rep_sftp_local_abs(s.sftp.local_path.clone())
+        } else {
+            rep_sftp_remote_abs(s.sftp.remote_path.clone())
+        }
+        let op = RepLiveSftpOp {
+            kind: REP_LSFTP_OP_RENAME,
+            side,
+            dir,
+            name: name.clone(),
+            from: from.clone(),
+            is_dir: false,
+        }
+        if side == REP_SIDE_LOCAL {
+            s.live_sftp.local_ops.push(op)
+        } else {
+            s.live_sftp.remote_ops.push(op)
+        }
+        s.sftp.rename_error = ""
+        return
+    }
+    let j = 0u64
+    while j < list.len() {
+        if list[j].name == from {
+            list[j].name = name.clone()
+            if list[j].kind != REP_FILE_DIR {
+                list[j].kind = rep_kind_for_name(name.clone())
+            }
+            break
+        }
+        j += 1u64
+    }
+    rep_sftp_put_entries(mut s.sftp, side, key, list)
+    rep_sftp_set_sel(mut s.sftp, side, name.clone())
+    s.sftp.active_side = side
+    s.sftp.rename_open = false
+    s.sftp.rename_error = ""
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Renamed to “${name}”")
+}

@@ -1,0 +1,19 @@
+/// Persisted application settings shape (app.settings.v1).
+namespace bloodterm.model
+
+// ---------------------------------------------------------------------------
+// Settings (app.settings.v1)
+// ---------------------------------------------------------------------------
+pub struct Settings {
+    pub theme: str = "system"
+    pub terminal_font_family: str = "JetBrains Mono"
+    pub terminal_font_size: f64 = 13.5
+    pub scrollback_lines: i64 = 10000
+    pub auto_lock_minutes: i64 = 15
+    pub lock_disconnects_sessions: bool = true
+    pub confirm_snippet_run: bool = true
+    pub start_sftp_at_home: bool = true
+    pub restore_workspace: bool = true
+    pub check_updates_on_startup: bool = true
+    pub auto_download_updates: bool = true
+}

@@ -1,0 +1,296 @@
+/// Replica demo SFTP command layer: `rep_cmd_sftp` command handler (`cmdSftp`, sftp.cpp:1113-1299).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Command handler (`cmdSftp`, sftp.cpp:1113-1299)
+// ---------------------------------------------------------------------------
+/// Handles every `sftp:*` and `submit:sftp:*` command id (unknown ones are harmless no-ops).
+/// `submit:sftp:folder-input` / `submit:sftp:rename-input` apply the inline bar on Enter;
+/// plain `sftp:folder-input` / `sftp:rename-input` are input focus hits (swallowed; edits arrive
+/// via `.Edit` in `rep_edit`).
+fn rep_cmd_sftp(mut s: RepState, id: str) -> bool {
+    let submit = id.starts_with("submit:sftp:")
+    if !submit && !id.starts_with("sftp:") {
+        return false
+    }
+    // Strip "submit:" (7 bytes) for input submit ids.
+    let cid = if submit {
+        id[7u64..].clone()
+    } else {
+        id.clone()
+    }
+    if cid == "sftp:back" {
+        s.view = .Terminal
+        s.files_dock = false
+        return true
+    }
+    if cid == "sftp:dock-close" {
+        s.files_dock = false
+        return true
+    }
+    if cid == "sftp:aim-local" {
+        s.sftp.active_side = REP_SIDE_LOCAL
+        return true
+    }
+    if cid == "sftp:aim-remote" {
+        s.sftp.active_side = REP_SIDE_REMOTE
+        return true
+    }
+    // Row clicks: select; a second click on an already selected folder enters it.
+    let idx_rl = rep_sftp_parse_index(cid.clone(), "sftp:row-local:")
+    let idx_rr = rep_sftp_parse_index(cid.clone(), "sftp:row-remote:")
+    if idx_rl >= 0i64 || idx_rr >= 0i64 {
+        let side: u8 = if idx_rl >= 0i64 {
+            REP_SIDE_LOCAL
+        } else {
+            REP_SIDE_REMOTE
+        }
+        let idx = if idx_rl >= 0i64 {
+            idx_rl
+        } else {
+            idx_rr
+        }
+        s.sftp.active_side = side
+        let list = rep_sftp_entries_for(s.sftp, side)
+        if idx.to_u64() >= list.len() {
+            return true
+        }
+        let entry = list[idx.to_u64()].clone()
+        let sel = rep_sftp_sel_of(s.sftp, side)
+        if entry.kind == REP_FILE_DIR && !sel.is_empty() && sel == entry.name {
+            if side == REP_SIDE_LOCAL {
+                s.sftp.local_path.push(entry.name.clone())
+            } else {
+                s.sftp.remote_path.push(entry.name.clone())
+            }
+            rep_sftp_set_sel(mut s.sftp, side, "")
+            rep_sftp_close_inline(mut s.sftp)
+        } else {
+            rep_sftp_set_sel(mut s.sftp, side, entry.name.clone())
+        }
+        return true
+    }
+    // Breadcrumbs: truncate the path to depth, clear selection, aim the pane, close inline.
+    let cidx_l = rep_sftp_parse_index(cid.clone(), "sftp:crumb-local:")
+    let cidx_r = rep_sftp_parse_index(cid.clone(), "sftp:crumb-remote:")
+    if cidx_l >= 0i64 || cidx_r >= 0i64 {
+        let side: u8 = if cidx_l >= 0i64 {
+            REP_SIDE_LOCAL
+        } else {
+            REP_SIDE_REMOTE
+        }
+        let depth = if cidx_l >= 0i64 {
+            cidx_l.to_u64()
+        } else {
+            cidx_r.to_u64()
+        }
+        if side == REP_SIDE_LOCAL {
+            if depth < s.sftp.local_path.len() {
+                s.sftp.local_path.truncate(depth)
+            }
+        } else {
+            if depth < s.sftp.remote_path.len() {
+                s.sftp.remote_path.truncate(depth)
+            }
+        }
+        rep_sftp_set_sel(mut s.sftp, side, "")
+        s.sftp.active_side = side
+        rep_sftp_close_inline(mut s.sftp)
+        return true
+    }
+    if cid == "sftp:refresh" {
+        rep_sftp_refresh(mut s)
+        return true
+    }
+    if cid == "sftp:upload" {
+        rep_sftp_enqueue(mut s, REP_XFER_UPLOAD, -1i64, -1i64)
+        return true
+    }
+    if cid == "sftp:download" {
+        rep_sftp_enqueue(mut s, REP_XFER_DOWNLOAD, -1i64, -1i64)
+        return true
+    }
+    // Reference C++ drop ids (`sftpDropCommandId`): sftp:drop-upload:<srcRow>:<dstCode> and
+    // sftp:drop-download:<srcRow>:<dstCode>; dstCode = folderRow + 1 (0 = current dir).
+    if cid.starts_with("sftp:drop-upload:") || cid.starts_with("sftp:drop-download:") {
+        let upload = cid.starts_with("sftp:drop-upload:")
+        let tail = if upload {
+            cid[17u64..].clone()
+        } else {
+            cid[19u64..].clone()
+        }
+        let parts = tail.split(":")
+        if parts.len() == 2u64 {
+            let row = rep_sftp_parse_uint(parts[0u64].clone())
+            let code = rep_sftp_parse_uint(parts[1u64].clone())
+            if row >= 0i64 && code >= 0i64 {
+                rep_sftp_enqueue(
+                    mut s,
+                    if upload {
+                        REP_XFER_UPLOAD
+                    } else {
+                        REP_XFER_DOWNLOAD
+                    },
+                    row,
+                    code - 1i64,
+                )
+            }
+        }
+        return true
+    }
+    // Drag & drop state commands (SFTP UI contract).
+    if cid == "sftp:drag-cancel" {
+        rep_sftp_drag_clear(mut s)
+        return true
+    }
+    if cid.starts_with("sftp:drag-begin:") {
+        let tail = cid[16u64..].clone()
+        let parts = tail.split(":")
+        let armed = false
+        if parts.len() == 2u64 || parts.len() == 4u64 {
+            let side_i = rep_sftp_parse_uint(parts[0u64].clone())
+            let row_i = rep_sftp_parse_uint(parts[1u64].clone())
+            if (side_i == 0i64 || side_i == 1i64) && row_i >= 0i64 {
+                let side: u8 = side_i.to_u8()
+                let list = rep_sftp_entries_for(s.sftp, side)
+                if row_i.to_u64() < list.len() {
+                    s.sftp_drag_active = true
+                    s.sftp_drag_side = side
+                    s.sftp_drag_index = row_i
+                    s.sftp_drag_target = 0u8
+                    s.sftp_drag_x = 0.0
+                    s.sftp_drag_y = 0.0
+                    // Optional pointer origin (`<x>:<y>` from the row drag handler); malformed
+                    // coordinates are ignored and leave the chip at the layer origin.
+                    if parts.len() == 4u64 {
+                        if rep_sftp_drag_coord(parts[2u64].clone()) is .Some(x) {
+                            if rep_sftp_drag_coord(parts[3u64].clone()) is .Some(y) {
+                                s.sftp_drag_x = x.to_f32()
+                                s.sftp_drag_y = y.to_f32()
+                            }
+                        }
+                    }
+                    armed = true
+                }
+            }
+        }
+        if !armed {
+            rep_sftp_drag_clear(mut s)
+        }
+        return true
+    }
+    if cid.starts_with("sftp:drag-move:") {
+        if s.sftp_drag_active {
+            let tail = cid[15u64..].clone()
+            let parts = tail.split(":")
+            if parts.len() == 1u64 || parts.len() == 3u64 {
+                let t = rep_sftp_parse_uint(parts[0u64].clone())
+                if t == 1i64 || t == 2i64 {
+                    s.sftp_drag_target = t.to_u8()
+                } else {
+                    s.sftp_drag_target = 0u8
+                }
+                // Optional pointer coords riding along with a target change (`<tgt>:<x>:<y>`).
+                if parts.len() == 3u64 {
+                    if rep_sftp_drag_coord(parts[1u64].clone()) is .Some(x) {
+                        if rep_sftp_drag_coord(parts[2u64].clone()) is .Some(y) {
+                            s.sftp_drag_x = x.to_f32()
+                            s.sftp_drag_y = y.to_f32()
+                        }
+                    }
+                }
+            } else {
+                s.sftp_drag_target = 0u8
+            }
+        }
+        return true
+    }
+    if cid.starts_with("sftp:drag-pos:") {
+        rep_sftp_drag_pos(mut s, cid.clone())
+        return true
+    }
+    if cid.starts_with("sftp:drag-end:") {
+        let t = rep_sftp_parse_uint(cid[14u64..].clone())
+        rep_sftp_drag_drop(mut s, t)
+        return true
+    }
+    if cid.starts_with("sftp:cancel:") {
+        let tid = rep_sftp_parse_index(cid.clone(), "sftp:cancel:")
+        if tid >= 0i64 {
+            let i = 0u64
+            while i < s.sftp.transfers.len() {
+                if s.sftp.transfers[i].id == tid.to_u64() && s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+                    s.sftp.transfers[i].status = REP_XFER_CANCELLED
+                    let name = s.sftp.transfers[i].name.clone()
+                    rep_push_toast(mut s, REP_TOAST_INFO, "Transfer cancelled: “${name}”")
+                    break
+                }
+                i += 1u64
+            }
+        }
+        return true
+    }
+    if cid == "sftp:clear-done" {
+        let keep: Vec<RepTransfer> = []
+        let i = 0u64
+        while i < s.sftp.transfers.len() {
+            if s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+                keep.push(s.sftp.transfers[i].clone())
+            }
+            i += 1u64
+        }
+        s.sftp.transfers = keep
+        return true
+    }
+    if cid == "sftp:new-folder" {
+        s.sftp.folder_open = true
+        s.sftp.folder_edit = ""
+        s.sftp.folder_error = ""
+        s.sftp.rename_open = false
+        s.sftp.rename_error = ""
+        return true
+    }
+    if cid == "sftp:inline-cancel" {
+        rep_sftp_close_inline(mut s.sftp)
+        return true
+    }
+    if submit && cid == "sftp:folder-input" {
+        rep_sftp_create_folder(mut s)
+        return true
+    }
+    if submit && cid == "sftp:rename-input" {
+        rep_sftp_apply_rename(mut s)
+        return true
+    }
+    if cid == "sftp:inline-apply" {
+        if s.sftp.folder_open {
+            rep_sftp_create_folder(mut s)
+        } else if s.sftp.rename_open {
+            rep_sftp_apply_rename(mut s)
+        }
+        return true
+    }
+    if cid == "sftp:rename" {
+        let side = s.sftp.active_side
+        let si = rep_sftp_selected_index(s.sftp, side)
+        if si < 0i64 {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Select a file or folder to rename")
+            return true
+        }
+        let e = rep_sftp_entries_for(s.sftp, side)[si.to_u64()].clone()
+        s.sftp.rename_open = true
+        s.sftp.folder_open = false
+        s.sftp.rename_side = side
+        s.sftp.rename_from = e.name.clone()
+        s.sftp.rename_edit = e.name.clone()
+        s.sftp.rename_error = ""
+        s.sftp.folder_error = ""
+        return true
+    }
+    if cid == "sftp:delete" {
+        rep_sftp_delete_selected(mut s)
+        return true
+    }
+    // Every other "sftp:*" / "submit:sftp:*" id belongs to this lane (focus hits etc.): swallow.
+    true
+}

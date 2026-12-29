@@ -1,0 +1,43 @@
+/// Clipboard helpers for the replica: UTF-8 <-> CF_UNICODETEXT through the pure-Blood Win32
+/// FFI wrappers (`win_clipboard_write` / `win_clipboard_read` in src/platform/win.blood).
+namespace bloodterm
+
+/// Writes `text` to the Windows clipboard (CF_UNICODETEXT). Empty text is allowed.
+/// Returns true on success; false when the clipboard is locked or conversion fails.
+fn rep_clipboard_set(text: str) -> bool needs { bloodterm.WinSys } {
+    let b = std.bytes.of_str(text)
+    win_clipboard_write(b.view_of()) == 1u64
+}
+
+fn rep_clip_from_bytes(bytes: [u8]) -> str {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        v.push(bytes[i])
+        i += 1u64
+    }
+    std.text.from_utf8(v) ?? ""
+}
+
+/// Reads the Windows clipboard as UTF-8 text. Uses a 64 KiB buffer and retries with 1 MiB for
+/// larger text (safe truncation: anything bigger or any failure returns ""). Never traps on an
+/// empty or locked clipboard.
+fn rep_clipboard_get() -> str needs { bloodterm.WinSys } {
+    provide { std.mem.Arena } {
+        let small: [u8] = std.slice.new<u8>(65536u64, 0u8)
+        let n = win_clipboard_read(mut small)
+        if n >= 0i64 {
+            rep_clip_from_bytes(small[0u64..n.to_u64()])
+        } else if n == -2i64 {
+            let big: [u8] = std.slice.new<u8>(1048576u64, 0u8)
+            let m = win_clipboard_read(mut big)
+            if m >= 0i64 {
+                rep_clip_from_bytes(big[0u64..m.to_u64()])
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    }
+}

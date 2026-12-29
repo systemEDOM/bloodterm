@@ -1,0 +1,355 @@
+/// Replica shared widgets — buttons and their paint tables (split from `widgets.blood`; mirrors
+/// CppTerm `src/ui/ui.cpp` `btn` / `iconBtn`): `RepBtnKind`, `RepIconBtnKind`, `RepPaint`,
+/// `rep_btn_w`, `rep_raise_hover/press`, `rep_btn_paint`, `rep_btn`, `rep_icon_btn_paint`,
+/// `rep_icon_btn`. Translucent tokens are pre-composited over the widget's known opaque backdrop
+/// (`back`) so the linear-blended engine reproduces CppTerm's sRGB snapshots; `back` is always
+/// the opaque surface behind the widget.
+namespace bloodterm
+
+@derive(Eq, Copy)
+pub enum RepBtnKind {
+    Primary
+    Secondary
+    Ghost
+    Subtle
+    Active
+    Danger
+    SoftDanger
+}
+
+@derive(Eq, Copy)
+pub enum RepIconBtnKind {
+    Ghost
+    Subtle
+    Active
+    Accent
+    DangerGhost
+}
+
+/// Resolved paint for one widget state set (all colours opaque and pre-composited).
+pub struct RepPaint {
+    bg: Option<ui.Color>
+    hover: Option<ui.Color>
+    press: Option<ui.Color>
+    border: Option<ui.Color>
+    fg: ui.Color
+}
+
+// ---------------------------------------------------------------------------
+// Button (ui.cpp btn): radius 4 small / 6 regular; pad 9 / 12; optional icon 14 / 15 with a
+// 6 px gap; label SMALL_MEDIUM small / LABEL regular
+// ---------------------------------------------------------------------------
+
+pub fn rep_btn_w<M>(mut v: ui.View<M>, label: str, small: bool, has_icon: bool) -> f32 {
+    let font = if small {
+        theme.small_medium()
+    } else {
+        theme.label()
+    }
+    let tw = v.measure_text(label, font)
+    let pad = if small {
+        18.0
+    } else {
+        24.0
+    }
+    let extra = if has_icon {
+        if small {
+            6.0 + 14.0
+        } else {
+            6.0 + 15.0
+        }
+    } else {
+        0.0
+    }
+    tw + pad + extra
+}
+
+fn rep_raise_hover(t: theme.Palette) -> ui.Color {
+    rep_brighten(t.raised, 1.18)
+}
+
+fn rep_raise_press(t: theme.Palette) -> ui.Color {
+    rep_brighten(t.raised, 0.86)
+}
+
+/// Paint table of `widgets::btn` (CppTerm ui.cpp:153-237), including the disabled look.
+pub fn rep_btn_paint(kind: RepBtnKind, t: theme.Palette, enabled: bool, back: ui.Color) -> RepPaint {
+    if !enabled {
+        let base: Option<ui.Color> = .None
+        if kind is .Primary || kind is .Danger || kind is .Secondary {
+            base = .Some(rep_flat(t.raised, back))
+        } else if kind is .Active {
+            base = .Some(rep_flat(t.accent_soft, back))
+        } else if kind is .SoftDanger {
+            base = .Some(rep_over(t.danger, back, 0.06))
+        }
+        let surf = match base {
+            .Some(c) => c,
+            .None => back,
+        }
+        return RepPaint {
+            bg: base,
+            hover: .None,
+            press: .None,
+            border: .Some(rep_flat(t.hairline_soft, surf)),
+            fg: rep_flat(t.disabled, surf),
+        }
+    }
+    match kind {
+        .Primary => RepPaint {
+            bg: .Some(t.accent),
+            hover: .Some(t.accent_hover),
+            press: .Some(t.accent_press),
+            border: .None,
+            fg: t.accent_ink,
+        }
+        .Secondary => {
+            let bg = t.raised
+            RepPaint {
+                bg: .Some(bg),
+                hover: .Some(rep_raise_hover(t)),
+                press: .Some(rep_raise_press(t)),
+                border: .Some(rep_flat(t.hairline, bg)),
+                fg: t.text,
+            }
+        }
+        .Ghost => RepPaint {
+            bg: .None,
+            hover: .Some(rep_flat(t.hover, back)),
+            press: .Some(rep_flat(t.press, back)),
+            border: .None,
+            fg: t.text_soft,
+        }
+        .Subtle => RepPaint {
+            bg: .None,
+            hover: .Some(rep_flat(t.hover, back)),
+            press: .Some(rep_flat(t.press, back)),
+            border: .Some(rep_flat(t.hairline, back)),
+            fg: t.text,
+        }
+        .Active => {
+            let bg = rep_flat(t.accent_soft, back)
+            RepPaint {
+                bg: .Some(bg),
+                hover: .Some(rep_over(t.accent, back, 0.20)),
+                press: .Some(rep_over(t.accent, back, 0.26)),
+                border: .Some(rep_flat(t.accent_line, bg)),
+                fg: t.accent_text,
+            }
+        }
+        .Danger => RepPaint {
+            bg: .Some(t.danger),
+            hover: .Some(rep_brighten(t.danger, 1.08)),
+            press: .Some(rep_brighten(t.danger, 0.9)),
+            border: .None,
+            fg: t.danger_ink,
+        }
+        .SoftDanger => {
+            // CppTerm strokes the border after the fill, so the translucent border sits over the
+            // danger_soft fill (not directly over the backdrop).
+            let bg = rep_flat(t.danger_soft, back)
+            RepPaint {
+                bg: .Some(bg),
+                hover: .Some(rep_over(t.danger, back, 0.20)),
+                press: .Some(rep_over(t.danger, back, 0.28)),
+                border: .Some(rep_over(t.danger, bg, 0.36)),
+                fg: t.danger_text,
+            }
+        }
+    }
+}
+
+/// Button: fixed `width` x (28 small / 32 regular). `back` is the opaque backdrop behind the
+/// button (used to pre-composite translucent fills). `msg` is attached with `v.on_click` only
+/// when `enabled`.
+pub fn rep_btn<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    kind: RepBtnKind,
+    t: theme.Palette,
+    small: bool,
+    enabled: bool,
+    icon: Option<RepIcon>,
+    icon_size: f32,
+    align: ui.TextAlign,
+    back: ui.Color,
+    width: f32,
+    move msg: Option<M>,
+) {
+    let p = rep_btn_paint(kind, t, enabled, back)
+    let font = if small {
+        theme.small_medium()
+    } else {
+        theme.label()
+    }
+    let tw = v.measure_text(label, font)
+    let has_icon = icon is .Some(_)
+    let gap = if has_icon {
+        6.0
+    } else {
+        0.0
+    }
+    let iw = if has_icon {
+        icon_size
+    } else {
+        0.0
+    }
+    let padx = if small {
+        9.0
+    } else {
+        12.0
+    }
+    let total = tw + iw + gap
+    let lead = match align {
+        .Left => padx,
+        .Center => (width - total) * 0.5,
+        .Right => width - padx - total,
+    }
+    let h = if small {
+        28.0
+    } else {
+        32.0
+    }
+    let radius = if small {
+        theme.R_XS
+    } else {
+        theme.R_SM
+    }
+    let bw = if p.border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    let st = v.style(ui.Style {
+        bg: p.bg,
+        hover_bg: p.hover,
+        pressed_bg: p.press,
+        border_w: bw,
+        border: p.border,
+        radius,
+        font,
+        color: .Some(p.fg),
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(width),
+        h: .Fixed(h),
+        gap: 0.0,
+        align: .Center,
+        style: st,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        match icon {
+            .Some(ic) => {
+                rep_icon(mut v, "ic", ic, icon_size, p.fg)
+                rep_gap_w(mut v, "gap", gap)
+            }
+            .None => ()
+        }
+        rep_label_w(mut v, "lbl", label, font, p.fg, .Left, tw + 2.0)
+    }
+    if enabled {
+        match move msg {
+            .Some(m) => v.on_click(move m),
+            .None => ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon button (ui.cpp iconBtn): radius 6 when w >= 28 else 4; icon centred; always registers a hit
+// ---------------------------------------------------------------------------
+
+pub fn rep_icon_btn_paint(kind: RepIconBtnKind, t: theme.Palette, back: ui.Color) -> RepPaint {
+    match kind {
+        .Ghost => RepPaint {
+            bg: .None,
+            hover: .Some(rep_flat(t.hover, back)),
+            press: .Some(rep_flat(t.press, back)),
+            border: .None,
+            fg: t.muted,
+        }
+        .Subtle => {
+            let bg = t.raised
+            RepPaint {
+                bg: .Some(bg),
+                hover: .Some(rep_flat(t.hover, back)),
+                press: .Some(rep_flat(t.press, back)),
+                border: .Some(rep_flat(t.hairline, bg)),
+                fg: t.text_soft,
+            }
+        }
+        .Active => {
+            let bg = rep_flat(t.accent_soft, back)
+            RepPaint {
+                bg: .Some(bg),
+                hover: .Some(rep_over(t.accent, back, 0.18)),
+                press: .Some(rep_over(t.accent, back, 0.24)),
+                border: .Some(rep_flat(t.accent_line, bg)),
+                fg: t.accent_text,
+            }
+        }
+        .Accent => RepPaint {
+            bg: .None,
+            hover: .Some(rep_flat(t.accent_soft, back)),
+            press: .Some(rep_over(t.accent, back, 0.22)),
+            border: .None,
+            fg: t.accent_text,
+        }
+        .DangerGhost => RepPaint {
+            bg: .None,
+            hover: .Some(rep_flat(t.danger_soft, back)),
+            press: .Some(rep_over(t.danger, back, 0.24)),
+            border: .None,
+            fg: t.danger_text,
+        }
+    }
+}
+
+/// Icon-only button: fixed `w` x `h`, icon centred, `msg` attached with `v.on_click`.
+pub fn rep_icon_btn<M>(
+    mut v: ui.View<M>,
+    key: str,
+    icon: RepIcon,
+    w: f32,
+    h: f32,
+    kind: RepIconBtnKind,
+    t: theme.Palette,
+    icon_size: f32,
+    back: ui.Color,
+    move msg: Option<M>,
+) {
+    let p = rep_icon_btn_paint(kind, t, back)
+    let radius = if w >= 28.0 {
+        theme.R_SM
+    } else {
+        theme.R_XS
+    }
+    let bw = if p.border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    let st = v.style(ui.Style {
+        bg: p.bg,
+        hover_bg: p.hover,
+        pressed_bg: p.press,
+        border_w: bw,
+        border: p.border,
+        radius,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(h),
+        gap: 0.0,
+        align: .Center,
+        justify: .Center,
+        style: st,
+    }) { mut v =>
+        rep_icon(mut v, "ic", icon, icon_size, p.fg)
+    }
+    match move msg {
+        .Some(m) => v.on_click(move m),
+        .None => ()
+    }
+}

@@ -1,0 +1,68 @@
+/// SFTP integration test against the synthetic dev_server.
+namespace bloodterm.ssh
+
+test "sftp password list/read/write against dev_server" {
+  provide { std.sys.Host } {
+    let info = devserver_info()
+    if info[0].len() > 0u64 {
+      let known: Vec<bloodterm.model.KnownHost> = [bloodterm.model.KnownHost {
+          hostname: "127.0.0.1",
+          port: 2222u16,
+          key_type: "ssh-ed25519",
+          public_key: info[1].clone(),
+          fingerprint_sha256: info[0].clone(),
+      }]
+      let t = target_for_test(2222u16, "devpass")
+      let cl = sftp_connect(t, known)?
+      defer sftp_close(mut cl)
+      let home = cl.home.clone()
+      let entries = sftp_list(mut cl, home)?
+      let found = false
+      for e in entries {
+          if e.name == "README.txt" {
+              found = true
+          }
+      }
+      assert found
+      let readme_path = if home == "/" {
+          "/README.txt"
+      } else {
+          "${home}/README.txt"
+      }
+      let data = sftp_read_file(mut cl, readme_path)?
+      assert data.len() > 10u64
+      let wpath = if home == "/" {
+          "/blood-test.txt.part"
+      } else {
+          "${home}/blood-test.txt.part"
+      }
+      let fpath = if home == "/" {
+          "/blood-test.txt"
+      } else {
+          "${home}/blood-test.txt"
+      }
+      sftp_write_file(mut cl, wpath, b"hello-from-blood-sftp")?
+      sftp_rename(mut cl, wpath, fpath)?
+      let back = sftp_read_file(mut cl, fpath)?
+      assert back.len() == 21u64
+      let s = std.text.from_utf8(back) ?? ""
+      assert s == "hello-from-blood-sftp"
+      sftp_remove(mut cl, fpath)?
+      let dpath = if home == "/" {
+          "/blood-dir-test"
+      } else {
+          "${home}/blood-dir-test"
+      }
+      sftp_mkdir(mut cl, dpath.clone())?
+      let entries2 = sftp_list(mut cl, home.clone())?
+      let found_dir = false
+      for e in entries2 {
+          if e.name == "blood-dir-test" {
+              found_dir = e.is_dir
+          }
+      }
+      assert found_dir
+      sftp_rmdir(mut cl, dpath)?
+    }
+  }
+}

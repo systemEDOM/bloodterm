@@ -1,0 +1,153 @@
+/// Replica Keychain overlay (CppTerm `src/ui/keys.cpp:102-534`, `layoutKeyForm`/`drawKeyForm`
+/// 104-200): scrim + 880x600 centred dialog (guard `dw < 320 || dh < 200` -> scrim-only swallow
+/// hit), shared dialog header, 266 px left column on `t.bg` (toolbar Generate / Import key + key
+/// list), right detail column (name + badges, generate/import form card, fingerprint + copy,
+/// public key card + copy, secrecy note, remove key row / confirm bar) or the centred empty
+/// detail with the form card, and the re-stroked dialog outline.
+///
+/// Inputs: `keychain:name` / `keychain:passphrase` use `rep_field` and emit
+/// `.Edit("keychain:name"|"keychain:passphrase", value)`; `key-import-type:0..1` and all button
+/// ids come from `rep_segmented` / `rep_btn` / `rep_icon_btn`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Entry: scrim + centred dialog (`paintKeychainImpl` 261-281)
+// ---------------------------------------------------------------------------
+
+pub fn rep_keychain_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(880.0, vw - 40.0)
+    let dh = std.num.min<f32>(600.0, vh - 40.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-kc-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-kc-scrim", t, .Some(.Cmd("overlay:scrim")))
+        if dw < 320.0 || dh < 200.0 {
+            // Small-window guard: scrim only; swallow clicks so the scrim does not close it.
+            v.col("keychain-dialog-guard", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                v.on_click(.Cmd("keychain:dialog"))
+            }
+        } else {
+            v.col("rep-kc-anchor", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: dx,
+                    top: dy,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_kc_panel(s, t, dw, dh, mut v)
+            }
+        }
+    }
+    // Esc cancels the remove-key confirmation bar first; otherwise it closes the keychain.
+    if s.keychain.confirm_remove {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("keychain:remove-cancel"))
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    }
+}
+
+fn rep_kc_panel(s: RepState, t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let subtitle = "SSH keys sealed in your vault. Only public halves and fingerprints are shown."
+    let header_h = rep_dialog_header_h(mut v, subtitle, dw)
+    let body_y = header_h
+    let body_h = dh - body_y
+    let left_w = REP_KC_LEFT_W
+    let right_w = dw - left_w
+    rep_dialog_box(mut v, "keychain:dialog", dw, dh, t, false) { mut v =>
+        v.on_click(.Cmd("keychain:dialog"))
+        v.stack("kc-inner", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(dh),
+            gap: 0.0,
+        }) { mut v =>
+            rep_dialog_header(
+                mut v,
+                "kc-header",
+                "Keychain",
+                subtitle,
+                dw,
+                t,
+                .Some(.Cmd("overlay:close")),
+            )
+            // Left column surface: `t.bg` with only its bottom-right corner rounded (CppTerm
+            // `fillRoundLeft`), then the 1 px hairline_soft divider at x = left_w - 1, then the
+            // column content.
+            v.col("kc-left-bg-pos", rep_ov_at(0.0, body_y, left_w, body_h)) { mut v =>
+                v.rect("kc-left-bg", ui.Box {
+                    w: .Fixed(left_w),
+                    h: .Fixed(body_h),
+                    style: v.style(ui.Style {
+                        bg: .Some(t.bg),
+                        radii: .Some(ui.CornerRadii.new(0.0, 0.0, theme.R_XL, 0.0)),
+                    }),
+                })
+            }
+            v.col("kc-left-div-pos", rep_ov_at(left_w - 1.0, body_y, 1.0, body_h)) { mut v =>
+                v.rect("kc-left-div", ui.Box {
+                    w: .Fixed(1.0),
+                    h: .Fixed(body_h),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+                })
+            }
+            v.col("kc-left-pos", rep_ov_at(0.0, body_y, left_w, body_h)) { mut v =>
+                rep_kc_left(s, t, left_w, body_h, mut v)
+            }
+            v.col("kc-right-pos", rep_ov_at(left_w, body_y, right_w, body_h)) { mut v =>
+                rep_kc_right(s, t, right_w, body_h, mut v)
+            }
+            // Re-stroke the dialog outline over the column fills (`keys.cpp:532-533`): the
+            // second stroke lands on the panel-side border (border twice over panel, `60,98,152`)
+            // and once over the t.bg left column (`34,66,109`), drawn by the canvas overlay.
+            let ring_base = rep_flat(t.overlay_border, t.panel)
+            let ring_panel = rep_flat(t.overlay_border, ring_base)
+            let ring_bg = rep_flat(t.overlay_border, t.bg)
+            v.rect("kc-outline", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(dh),
+                style: v.style(ui.Style {
+                    radius: theme.R_XL,
+                    border_w: 1.0,
+                    border: .Some(ring_panel),
+                }),
+            })
+            v.col("kc-outline-left", rep_ov_at(0.0, body_y, left_w, body_h)) { mut v =>
+                let r = theme.R_XL - 0.5
+                v.canvas_styled(
+                    "kc-outline-left-cv",
+                    ui.Size {
+                        w: left_w,
+                        h: body_h,
+                    },
+                    v.style(ui.Style { pad: ui.Insets.all(0.0) }),
+                    |mut c, _| {
+                        let st = ui.canvas.StrokeStyle {
+                            width: 1.0,
+                            ink: ring_bg,
+                            caps: ui.CAP_ROUND,
+                        }
+                        c.line(ui.canvas.Pt.new(0.5, 0.0), ui.canvas.Pt.new(0.5, body_h - 12.0), st)
+                        c.arc(ui.canvas.Pt.new(12.0, body_h - 12.0), r, 3.14159265, 1.57079633, st)
+                        c.line(ui.canvas.Pt.new(12.0, body_h - 0.5), ui.canvas.Pt.new(left_w - 12.0, body_h - 0.5), st)
+                    },
+                )
+            }
+        }
+    }
+}

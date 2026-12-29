@@ -1,0 +1,27 @@
+/// Crypto error type and protocol constants.
+namespace bloodterm.crypto
+
+@derive(Eq, Show) pub enum CryptoError {
+    Random
+    Kdf
+    Seal
+    DecryptionFailed
+    UnsupportedBlobVersion(u8)
+    BadInput(str)
+}
+
+pub const SEAL_VERSION: u8 = 1u8
+pub const NONCE_LEN: u64 = 24u64
+pub const TAG_LEN: u64 = 16u64
+pub const KEY_LEN: u64 = 32u64
+pub const SALT_LEN: u64 = 16u64
+pub const MIN_BLOB_LEN: u64 = 41u64
+pub const CIPHER_NAME: str = "xchacha20poly1305"
+pub const KDF_ALGORITHM: str = "argon2id"
+pub const MIN_PASSWORD_CHARS: u64 = 10u64
+pub const MAX_PASSWORD_BYTES: u64 = 1024u64
+
+/// Production Argon2id parameters (64 MiB, 3 iterations, 1 lane).
+pub const PROD_MEMORY_KIB: u32 = 65536u32
+pub const PROD_ITERATIONS: u32 = 3u32
+pub const PROD_PARALLELISM: u32 = 1u32

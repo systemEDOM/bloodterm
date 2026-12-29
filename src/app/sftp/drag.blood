@@ -1,0 +1,99 @@
+/// Replica demo SFTP command layer: drag & drop state and drop resolution (contract with the
+/// SFTP UI lane).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Drag & drop (`sftp:drag-begin/move/cancel/end`; contract with the SFTP UI lane)
+// ---------------------------------------------------------------------------
+fn rep_sftp_drag_clear(mut s: RepState) {
+    s.sftp_drag_active = false
+    s.sftp_drag_side = 0u8
+    s.sftp_drag_index = -1i64
+    s.sftp_drag_target = 0u8
+    s.sftp_drag_x = 0.0
+    s.sftp_drag_y = 0.0
+}
+
+/// Signed integer pointer coordinate inside a drag command id: optional leading `-`, then 1..6
+/// ASCII digits (window logical points). `.None` for anything else, so malformed ids are ignored.
+fn rep_sftp_drag_coord(text: str) -> Option<i64> {
+    let digits = text.clone()
+    let neg = false
+    if !digits.is_empty() && digits.byte(0u64) == 45u8 {
+        neg = true
+        digits = digits[1u64..].clone()
+    }
+    if digits.is_empty() || digits.len() > 6u64 {
+        return .None
+    }
+    let v = 0i64
+    let i = 0u64
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg {
+        .Some(-v)
+    } else {
+        .Some(v)
+    }
+}
+
+/// `sftp:drag-pos:<x>:<y>`: stores the integer pointer position (window logical points) that
+/// places the floating drag chip while a drag is active. Inactive drags, wrong part counts and
+/// malformed coordinates are ignored (the previous position stays).
+fn rep_sftp_drag_pos(mut s: RepState, cid: str) {
+    if !s.sftp_drag_active || !cid.starts_with("sftp:drag-pos:") {
+        return
+    }
+    let tail = cid[14u64..].clone()
+    let parts = tail.split(":")
+    if parts.len() != 2u64 {
+        return
+    }
+    let .Some(x) = rep_sftp_drag_coord(parts[0u64].clone()) else { return }
+    let .Some(y) = rep_sftp_drag_coord(parts[1u64].clone()) else { return }
+    s.sftp_drag_x = x.to_f32()
+    s.sftp_drag_y = y.to_f32()
+}
+
+/// Drop resolution shared by `sftp:drag-end:<target>`: clears the drag state, then for a valid
+/// opposite-pane target enqueues an upload (local→remote) or download (remote→local) of the
+/// dragged file into the target pane's current directory. Directories toast
+/// "Folder transfer isn't supported yet."; same-side / none / stale index are silent no-ops.
+fn rep_sftp_drag_drop(mut s: RepState, target: i64) {
+    let active = s.sftp_drag_active
+    let side = s.sftp_drag_side
+    let idx = s.sftp_drag_index
+    rep_sftp_drag_clear(mut s)
+    if !active || idx < 0i64 || (target != 1i64 && target != 2i64) {
+        return
+    }
+    let target_side: u8 = if target == 1i64 {
+        REP_SIDE_LOCAL
+    } else {
+        REP_SIDE_REMOTE
+    }
+    if target_side == side {
+        return
+    }
+    let list = rep_sftp_entries_for(s.sftp, side)
+    if idx.to_u64() >= list.len() {
+        return
+    }
+    let e = list[idx.to_u64()].clone()
+    if e.kind == REP_FILE_DIR {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Folder transfer isn't supported yet.")
+        return
+    }
+    rep_sftp_set_sel(mut s.sftp, side, e.name.clone())
+    if side == REP_SIDE_LOCAL {
+        rep_sftp_enqueue(mut s, REP_XFER_UPLOAD, idx, -1i64)
+    } else {
+        rep_sftp_enqueue(mut s, REP_XFER_DOWNLOAD, idx, -1i64)
+    }
+}

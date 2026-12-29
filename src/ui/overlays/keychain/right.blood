@@ -1,0 +1,468 @@
+/// Replica Keychain overlay - right column (split from keychain.blood): empty detail with
+/// form card, selected key detail (badges, form card, fingerprint, public key card,
+/// secrecy note, remove row / confirm bar) and the key index / used-by helpers.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Right column (`keys.cpp:359-530`)
+// ---------------------------------------------------------------------------
+
+fn rep_kc_right(s: RepState, t: theme.Palette, right_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let kc = s.keychain
+    let cw = right_w - 40.0
+    let kidx: i64 = rep_kc_key_index(s, kc.selected)
+    if kidx < 0i64 {
+        rep_kc_empty_detail(s, t, right_w, body_h, cw, mut v)
+    } else {
+        rep_kc_selected_detail(s, t, right_w, body_h, cw, kidx.to_u64(), mut v)
+    }
+}
+
+fn rep_kc_key_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.keys.len() {
+        if s.keys[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_kc_hosts_using_key(s: RepState, key_id: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < s.hosts.len() {
+        if !s.hosts[i].key_id.is_empty() && s.hosts[i].key_id == key_id {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// A. No selection (`keys.cpp:366-405`): vertically centred stack (Key 26, "No keys yet", sub),
+/// optional form card (440 wide) and action-error note inside `keychain-empty`.
+fn rep_kc_empty_detail(
+    s: RepState,
+    t: theme.Palette,
+    right_w: f32,
+    body_h: f32,
+    cw: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let kc = s.keychain
+    let has_form = kc.form != 0u8
+    let form_w = std.num.min<f32>(cw, 440.0)
+    let fm = rep_kc_form_layout(mut v, s, form_w)
+    let has_err = !kc.action_error.is_empty()
+    let action_err_h = if has_err {
+        rep_note_h(mut v, "", kc.action_error.clone(), form_w)
+    } else {
+        0.0
+    }
+    let sub = "Generate an Ed25519 key or import one to get started."
+    let sub_w = std.num.min<f32>(cw, 380.0)
+    let sub_lines = rep_wrap_split(mut v, sub, theme.small(), sub_w)
+    let sub_h = sub_lines.len().to_f32() * 17.0
+    let err_gap = if has_form {
+        10.0
+    } else {
+        14.0
+    }
+    let stack_h = 26.0 + 8.0 + 19.0 + 8.0 + sub_h
+        + (if has_form {
+            24.0 + fm.h
+        } else {
+            0.0
+        })
+        + (if has_err {
+            err_gap + action_err_h
+        } else {
+            0.0
+        })
+    let content_h = std.num.max<f32>(body_h, stack_h + 32.0)
+    let top_pad = (content_h - stack_h) * 0.5
+    let bot_pad = content_h - stack_h - top_pad
+    let center_pad = (cw - form_w) * 0.5
+    v.scroll("keychain-empty", ui.Box {
+        w: .Fixed(right_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("kc-empty-in", ui.Box {
+            w: .Fixed(right_w),
+            h: .Hug,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 20.0,
+                top: 0.0,
+                right: 20.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_gap_h(mut v, "top", top_pad)
+            v.row("kc-empty-ic", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(26.0),
+                gap: 0.0,
+                justify: .Center,
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Key, 26.0, t.muted)
+            }
+            rep_gap_h(mut v, "g1", 8.0)
+            v.row("kc-empty-title", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(19.0),
+                gap: 0.0,
+                justify: .Center,
+            }) { mut v =>
+                rep_label_hug(mut v, "t", "No keys yet", theme.body_medium(), t.text_soft, .Center)
+            }
+            rep_gap_h(mut v, "g2", 8.0)
+            v.col("kc-empty-sub", ui.Box {
+                w: .Fixed(cw),
+                h: .Hug,
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_text_lines(mut v, "lines", sub_lines, theme.small(), t.muted, .Center, sub_w)
+            }
+            if has_form {
+                rep_gap_h(mut v, "g3", 24.0)
+                v.col("kc-empty-form", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Hug,
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: center_pad,
+                        top: 0.0,
+                        right: center_pad,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_kc_form_card(mut v, s, t, form_w, fm)
+                }
+            }
+            if has_err {
+                rep_gap_h(mut v, "g4", err_gap)
+                v.col("kc-empty-err", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Hug,
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: center_pad,
+                        top: 0.0,
+                        right: center_pad,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    let _ = rep_note(
+                        mut v,
+                        "err",
+                        .Danger,
+                        .Warning,
+                        "",
+                        s.keychain.action_error.clone(),
+                        form_w,
+                        t,
+                        t.panel,
+                    )
+                }
+            }
+            rep_gap_h(mut v, "bot", bot_pad)
+        }
+    }
+}
+
+/// B. Selection present (`keys.cpp:405-530`).
+fn rep_kc_selected_detail(
+    s: RepState,
+    t: theme.Palette,
+    right_w: f32,
+    body_h: f32,
+    cw: f32,
+    kix: u64,
+    mut v: ui.View<RepMsg>,
+) {
+    let kc = s.keychain
+    let key = s.keys[kix]
+    let gap = 14.0
+    let has_form = kc.form != 0u8
+    let fm = rep_kc_form_layout(mut v, s, cw)
+    let has_err = !kc.action_error.is_empty()
+    // Fingerprint block (414-419).
+    let copy_btn = 28.0
+    let fp_text_w = cw - 8.0 - copy_btn
+    let fp_lines = rep_wrap_split(mut v, key.fingerprint_sha256.clone(), theme.mono(), fp_text_w)
+    let fp_text_h = fp_lines.len().to_f32() * 18.0
+    let fp_row_h = std.num.max<f32>(fp_text_h, copy_btn)
+    // Public key block (420-424).
+    let pub_font = rep_kc_pub_font()
+    let pub_text_w = cw - 24.0
+    let pub_lines = rep_wrap_split(mut v, key.public_key.clone(), pub_font, pub_text_w)
+    let pub_text_h = pub_lines.len().to_f32() * REP_KC_PUB_LINE_H
+    let pub_card_h = 12.0 + pub_text_h + 10.0 + 28.0 + 12.0
+    // Secrecy note (425-428).
+    let info_text = "Only the public half is shown here. Private material never leaves the vault and is never written to logs."
+    v.scroll("keychain-detail", ui.Box {
+        w: .Fixed(right_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("kc-detail-in", ui.Box {
+            w: .Fixed(right_w),
+            h: .Hug,
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 20.0,
+                top: 16.0,
+                right: 20.0,
+                bottom: 16.0,
+            },
+        }) { mut v =>
+            // ---- header: name + badges (444-452) ----
+            let name_s = rep_elide(mut v, key.name.clone(), theme.h2(), cw - 0.5)
+            rep_label_w(mut v, "name", name_s, theme.h2(), t.text, .Left, cw)
+            rep_gap_h(mut v, "g-hb", 6.0)
+            let b1_label = key.key_type.clone()
+            let b2_label = if key.has_passphrase {
+                "Passphrase protected"
+            } else {
+                "No passphrase"
+            }
+            let b1_w = rep_badge_w(mut v, b1_label.clone())
+            let b2_w = rep_badge_w(mut v, b2_label)
+            v.row("badges", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(20.0),
+                gap: 6.0,
+                align: .Start,
+            }) { mut v =>
+                rep_badge(mut v, "b1", b1_label, .Accent, t, t.panel, b1_w)
+                rep_badge(mut v, "b2", b2_label, .Neutral, t, t.panel, b2_w)
+            }
+
+            // ---- form card (454-458) ----
+            if has_form {
+                rep_gap_h(mut v, "g-form", gap)
+                rep_kc_form_card(mut v, s, t, cw, fm)
+            }
+            // ---- action error note (459-463) ----
+            if has_err {
+                rep_gap_h(mut v, "g-ae", gap)
+                let _ = rep_note(
+                    mut v,
+                    "aerr",
+                    .Danger,
+                    .Warning,
+                    "",
+                    kc.action_error.clone(),
+                    cw,
+                    t,
+                    t.panel,
+                )
+            }
+
+            // ---- SHA256 fingerprint (465-475) ----
+            rep_gap_h(mut v, "g-fp", gap)
+            rep_label_w(mut v, "fp-lbl", "SHA256 fingerprint", theme.label(), t.text_soft, .Left, cw)
+            rep_gap_h(mut v, "g-fp2", 5.0)
+            v.row("fp-row", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(fp_row_h),
+                gap: 0.0,
+                align: .Start,
+            }) { mut v =>
+                v.col("fp-txt", ui.Box {
+                    w: .Fixed(fp_text_w),
+                    h: .Hug,
+                    gap: 0.0,
+                }) { mut v =>
+                    rep_text_lines(mut v, "lines", fp_lines, theme.mono(), t.text, .Left, fp_text_w)
+                }
+                v.col("fp-btn-pos", ui.Box {
+                    w: .Fixed(cw - fp_text_w),
+                    h: .Fixed(fp_row_h),
+                    gap: 0.0,
+                    pad: ui.Insets {
+                        left: 8.0,
+                        top: (fp_row_h - copy_btn) * 0.5,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_icon_btn(
+                        mut v,
+                        "keychain:copy-fp",
+                        .Copy,
+                        copy_btn,
+                        copy_btn,
+                        .Subtle,
+                        t,
+                        14.0,
+                        t.panel,
+                        .Some(.Cmd("keychain:copy-fp")),
+                    )
+                }
+            }
+
+            // ---- public key card (477-496) ----
+            rep_gap_h(mut v, "g-pub", gap)
+            rep_label_w(mut v, "pub-lbl", "Public key", theme.label(), t.text_soft, .Left, cw)
+            rep_gap_h(mut v, "g-pub2", 6.0)
+            v.col("pub-card", ui.Box {
+                w: .Fixed(cw),
+                h: .Fixed(pub_card_h),
+                gap: 0.0,
+                pad: ui.Insets.all(12.0),
+                style: v.style(ui.Style {
+                    bg: .Some(t.input_bg),
+                    radius: theme.R_MD,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.input_bg)),
+                }),
+            }) { mut v =>
+                rep_text_lines(mut v, "pub-txt", pub_lines, pub_font, t.text_soft, .Left, pub_text_w)
+                rep_gap_h(mut v, "g-pub3", 10.0)
+                let copy_label = "Copy public key"
+                let cbw = rep_btn_w(mut v, copy_label, true, true)
+                let added = "Added ${rep_format_date(key.created_at)}"
+                let added_w = std.num.max<f32>(0.0, pub_text_w - cbw - 8.0)
+                let added_s = rep_elide(mut v, added, theme.small(), added_w - 0.5)
+                v.row("pub-actions", ui.Box {
+                    w: .Fixed(pub_text_w),
+                    h: .Fixed(28.0),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    rep_btn(
+                        mut v,
+                        "keychain:copy-pub",
+                        copy_label,
+                        .Subtle,
+                        t,
+                        true,
+                        true,
+                        .Some(.Copy),
+                        14.0,
+                        .Center,
+                        t.input_bg,
+                        cbw,
+                        .Some(.Cmd("keychain:copy-pub")),
+                    )
+                    rep_gap_w(mut v, "g", 8.0)
+                    rep_label_w(mut v, "added", added_s, theme.small(), t.muted, .Right, added_w)
+                }
+            }
+
+            // ---- secrecy note (498-501) ----
+            rep_gap_h(mut v, "g-info", gap)
+            let _ = rep_note(mut v, "info-note", .Info, .ShieldCheck, "", info_text, cw, t, t.panel)
+
+            // ---- remove row / confirm bar (503-528) ----
+            rep_gap_h(mut v, "g-rm", gap)
+            let used_by = rep_kc_hosts_using_key(s, key.id.clone())
+            if kc.confirm_remove {
+                let bar_fill = rep_flat(t.danger_soft, t.panel)
+                let bar_border = rep_over(t.danger, bar_fill, 0.36)
+                let rm_label = "Remove"
+                let rm_w = rep_btn_w(mut v, rm_label, true, true)
+                let cn_label = "Cancel"
+                let cn_w = rep_btn_w(mut v, cn_label, true, false)
+                let tx = 10.0
+                let tw = cw - 10.0 - rm_w - 8.0 - cn_w - 8.0 - tx
+                let q = "Remove this key from the vault?"
+                let q_s = rep_elide(mut v, q, theme.small_medium(), tw - 0.5)
+                v.row("rm-bar", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Fixed(48.0),
+                    gap: 0.0,
+                    align: .Center,
+                    pad: ui.Insets {
+                        left: 10.0,
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                    },
+                    // Remove confirmation bar: fades in with a 4 px rise on `MOTION_PRESENCE`
+                    // (outermost new node under the surviving key-details column).
+                    style: v.style(ui.Style {
+                        bg: .Some(bar_fill),
+                        radius: theme.R_MD,
+                        border_w: 1.0,
+                        border: .Some(bar_border),
+                        ..m_rise_style(4.0)
+                    }),
+                }) { mut v =>
+                    rep_label_w(mut v, "q", q_s, theme.small_medium(), t.danger_text, .Left, tw)
+                    v.space()
+                    rep_btn(
+                        mut v,
+                        "keychain:remove-cancel",
+                        cn_label,
+                        .Ghost,
+                        t,
+                        true,
+                        true,
+                        .None,
+                        14.0,
+                        .Center,
+                        bar_fill,
+                        cn_w,
+                        .Some(.Cmd("keychain:remove-cancel")),
+                    )
+                    rep_gap_w(mut v, "g", 8.0)
+                    rep_btn(
+                        mut v,
+                        "keychain:remove-confirm",
+                        rm_label,
+                        .Danger,
+                        t,
+                        true,
+                        true,
+                        .Some(.Trash),
+                        14.0,
+                        .Center,
+                        bar_fill,
+                        rm_w,
+                        .Some(.Cmd("keychain:remove-confirm")),
+                    )
+                }
+            } else {
+                let rm_label = "Remove key"
+                let rw = rep_btn_w(mut v, rm_label, true, true)
+                let used_label = "Used by ${used_by} host(s)"
+                let used_w = std.num.max<f32>(0.0, cw - rw - 8.0)
+                let used_s = rep_elide(mut v, used_label, theme.small(), used_w - 0.5)
+                v.row("rm-row", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Fixed(28.0),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    rep_btn(
+                        mut v,
+                        "keychain:remove-ask",
+                        rm_label,
+                        .SoftDanger,
+                        t,
+                        true,
+                        true,
+                        .Some(.Trash),
+                        14.0,
+                        .Center,
+                        t.panel,
+                        rw,
+                        .Some(.Cmd("keychain:remove-ask")),
+                    )
+                    rep_gap_w(mut v, "g", 8.0)
+                    rep_label_w(mut v, "used", used_s, theme.small(), t.muted, .Right, used_w)
+                }
+            }
+        }
+    }
+}

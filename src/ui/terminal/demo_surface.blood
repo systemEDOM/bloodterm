@@ -1,0 +1,258 @@
+/// Replica terminal — demo surface (split from `terminal.blood`): the demo transcript lines and
+/// prompt line with its block/bar cursor (`terminal_view.cpp:390-450`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Demo surface: transcript lines + prompt line (terminal_view.cpp:390-450)
+// ---------------------------------------------------------------------------
+
+/// Prompt line (the last line of the demo surface): `user@label` bold green, `:` dim, `~` cyan,
+/// `$ ` fg, typed prefix, the cursor cell/bar, then the remaining input.
+fn rep_prompt_line(
+    tab: RepTab,
+    view_w: f32,
+    lh: f32,
+    px: f32,
+    focused: bool,
+    base: ui.Font,
+    bold: ui.Font,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let user_text = "${tab.username}@${tab.label}"
+    let cell = px * REP_TERM_BOLD_EM
+    let w_user = rep_cp_count(user_text).to_f32() * cell
+    let w_colon = v.measure_text(":", base)
+    let w_tilde = v.measure_text("~", base)
+    let w_dollar = v.measure_text("$ ", base)
+    let cur = rep_cp_boundary(tab.input, tab.cursor)
+    let prefix = if cur == 0u64 {
+        ""
+    } else {
+        tab.input[0..cur]
+    }
+    let w_prefix = if prefix.is_empty() {
+        0.0
+    } else {
+        v.measure_text(prefix, base)
+    }
+    let at_end = cur >= tab.input.len
+    let glyph = rep_next_cp(tab.input, cur)
+    let is_space = glyph == " "
+    let g_end = if is_space && at_end {
+        cur
+    } else {
+        cur + glyph.len
+    }
+    let after = g_end
+    let suffix = if after < tab.input.len {
+        tab.input[after..]
+    } else {
+        ""
+    }
+    let w_suffix = if suffix.is_empty() {
+        0.0
+    } else {
+        v.measure_text(suffix, base)
+    }
+    let w_m = v.measure_text("M", base)
+    let w_raw = if is_space {
+        w_m
+    } else {
+        v.measure_text(glyph, base)
+    }
+    let w_step = if w_raw > w_m {
+        w_raw
+    } else {
+        w_m
+    }
+    let extra_w = w_step - w_raw
+    let cx = w_user + w_colon + w_tilde + w_dollar + w_prefix
+    let cell_h = px * 1.36
+    let cell_y = (lh - cell_h) * 0.5
+    v.stack("prompt", ui.Box {
+        w: .Fixed(view_w),
+        h: .Fixed(lh),
+        gap: 0.0,
+    }) { mut v =>
+        // Cursor fill (focused block) or underline bar (unfocused) behind the text layer.
+        if focused {
+            let left = if cx > 1.5 {
+                cx - 1.5
+            } else {
+                0.0
+            }
+            v.row("cur-cell-row", ui.Box {
+                w: .Fixed(view_w),
+                h: .Fixed(lh),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left,
+                    top: cell_y,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                v.rect("cur-cell", ui.Box {
+                    w: .Fixed(w_step + 3.0),
+                    h: .Fixed(cell_h),
+                    style: v.style(ui.Style { bg: .Some(t.term_cursor) }),
+                })
+            }
+        } else {
+            v.row("cur-bar-row", ui.Box {
+                w: .Fixed(view_w),
+                h: .Fixed(lh),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: cx,
+                    top: lh - 2.5,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                v.rect("cur-bar", ui.Box {
+                    w: .Fixed(w_step),
+                    h: .Fixed(1.5),
+                    style: v.style(ui.Style { bg: .Some(t.term_cursor) }),
+                })
+            }
+        }
+        v.row("prompt-row", ui.Box {
+            w: .Fixed(view_w),
+            h: .Fixed(lh),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+        }) { mut v =>
+            rep_term_bold_run("u", user_text, bold, t.term_green, px, lh, mut v)
+            rep_label_w(mut v, "c", ":", base, t.term_dim, .Left, w_colon)
+            rep_label_w(mut v, "t", "~", base, t.term_cyan, .Left, w_tilde)
+            rep_label_w(mut v, "d", "$ ", base, t.term_fg, .Left, w_dollar)
+            if !prefix.is_empty() {
+                rep_label_w(mut v, "pre", prefix, base, t.term_fg, .Left, w_prefix)
+            }
+            if is_space {
+                rep_sp(mut v, "cur-sp", w_step, 0.0)
+            } else {
+                let gcol = if focused {
+                    t.term_bg
+                } else {
+                    t.term_fg
+                }
+                rep_label_w(mut v, "g", glyph, base, gcol, .Left, w_raw)
+                if extra_w > 0.0 {
+                    rep_sp(mut v, "cur-extra", extra_w, 0.0)
+                }
+            }
+            if !suffix.is_empty() {
+                rep_label_w(mut v, "suf", suffix, base, t.term_fg, .Left, w_suffix)
+            }
+        }
+    }
+}
+
+fn rep_demo_surface(
+    tab: RepTab,
+    w: f32,
+    h: f32,
+    focused: bool,
+    px_in: f32,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let px = std.num.max<f32>(px_in, 6.0)
+    let lh = px * 1.52
+    let base = theme.term(px)
+    let bold = theme.term_bold(px)
+    let cell = px * REP_TERM_BOLD_EM
+    let view_w = w - 30.0
+    let view_h = h - 26.0
+    if view_w <= 0.0 || view_h <= 0.0 {
+        return
+    }
+    let fit = (view_h / lh).to_i64()
+    let max_lines = if fit < 1i64 {
+        1u64
+    } else {
+        fit.to_u64()
+    }
+    let total_lines = tab.lines.len() + 1u64
+    let start_line = if total_lines > max_lines {
+        total_lines - max_lines
+    } else {
+        0u64
+    }
+    v.col("term-pad", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        pad: ui.Insets {
+            left: 14.0,
+            top: 14.0,
+            right: 16.0,
+            bottom: 12.0,
+        },
+    }) { mut v =>
+        v.col("term-view", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            // CppTerm's text baseline carries a +0.5 px optical nudge the engine omits.
+            pad: ui.Insets {
+                left: 0.0,
+                top: 0.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+            style: v.style(ui.Style { clip_children: true }),
+        }) { mut v =>
+            let li = start_line
+            while li < total_lines {
+                if li < tab.lines.len() {
+                    let line = tab.lines[li]
+                    let texts: Vec<str> = []
+                    let bolds: Vec<bool> = []
+                    let inks: Vec<ui.Color> = []
+                    let ws: Vec<f32> = []
+                    let total_w = 0.0
+                    for ri in 0..line.runs.len() {
+                        let run = line.runs[ri]
+                        if !run.text.is_empty() {
+                            let rw = if run.bold {
+                                rep_cp_count(run.text).to_f32() * cell
+                            } else {
+                                v.measure_text(run.text, base)
+                            }
+                            texts.push(run.text.clone())
+                            bolds.push(run.bold)
+                            inks.push(rep_tone_color(run.tone, t))
+                            ws.push(rw)
+                            total_w += rw
+                        }
+                    }
+                    rep_term_line_row(
+                        "ln-${li}",
+                        texts,
+                        bolds,
+                        inks,
+                        ws,
+                        total_w,
+                        lh,
+                        base,
+                        bold,
+                        px,
+                        mut v,
+                    )
+                } else {
+                    rep_prompt_line(tab, view_w, lh, px, focused, base, bold, t, mut v)
+                }
+                li += 1u64
+            }
+        }
+    }
+}

@@ -1,0 +1,1884 @@
+/// Live updater integration tests (Phase updater, offline): state defaults, env/args guards,
+/// command table and phase transitions, check/download impls over an in-memory `HttpTransport`
+/// mock (production signature verification stays intact; the download happy path uses the core's
+/// explicit-key seam with a throwaway test keypair), restart rollback on a dummy temp executable,
+/// unlock confirm-healthy + auto-check scheduling through `rep_update`, Settings card copy and
+/// strip/confirm/lock helpers. No real network and the real executable is never touched.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// In-memory HttpTransport layer (routes matched by exact URL)
+// ---------------------------------------------------------------------------
+pub struct RupMockState {
+    pub routes: Vec<(str, Vec<u8>)>,
+    pub failures: Vec<(str, bloodterm.updater.ErrorKind)>,
+    pub calls: Vec<str>,
+}
+
+pub layer bloodterm.updater.HttpTransport.RupMock(move state: std.sync.Shared<std.sync.Mutex<RupMockState>>): bloodterm.updater.HttpTransport {
+    fn get(url: str, accept: str, max_bytes: u64, timeout_secs: u64) -> Vec<u8> fails { bloodterm.updater.UpdateError } {
+        let _ = (accept.clone(), max_bytes.clone(), timeout_secs.clone())
+        let res: Result<Vec<u8>, bloodterm.updater.UpdateError> = std.sync.Shared.with_mutex(state, { mut st =>
+            st.calls.push(url.clone())
+            let forced: Option<bloodterm.updater.ErrorKind> = .None
+            for f in st.failures {
+                if f.0 == url {
+                    forced = .Some(f.1.clone())
+                }
+            }
+            match forced {
+                .Some(k) => .Err(bloodterm.updater.UpdateError { kind: k, message: "mock failure".clone() })
+                .None => {
+                    let found: Option<Vec<u8>> = .None
+                    for r in st.routes {
+                        if r.0 == url {
+                            found = .Some(r.1.clone())
+                        }
+                    }
+                    match found {
+                        .Some(b) => if b.len() > max_bytes {
+                            .Err(bloodterm.updater.UpdateError { kind: .TooLarge, message: "mock too large".clone() })
+                        } else {
+                            .Ok(b)
+                        }
+                        .None => .Err(bloodterm.updater.UpdateError { kind: .Transport, message: "mock: unexpected URL ${url}" })
+                    }
+                }
+            }
+        })
+        match res {
+            .Ok(b) => b
+            .Err(e) => fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+fn rupt_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rupd-${tag}-${bloodterm.model.now_millis()}"
+}
+
+fn rupt_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+fn rupt_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+fn rupt_old_exe() -> Vec<u8> {
+    let v: Vec<u8> = b"old-exe-bytes-0.2.1"
+    v
+}
+
+fn rupt_new_exe() -> Vec<u8> {
+    let v: Vec<u8> = b"new-exe-bytes-0.2.2"
+    v
+}
+
+fn rupt_exe_path(dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir.clone(), "BloodTerm.exe")
+}
+
+fn rupt_state_path(dir: str) -> str {
+    bloodterm.updater.state_path(dir.clone())
+}
+
+/// Live unlocked state rooted in `dir` with `BloodTerm.exe` written next to it and persistence
+/// snapshots pre-seeded so `rep_update`/`rep_cmd` never try to write a (missing) vault.
+fn rupt_live_state(dir: str, exe_bytes: [u8]) -> RepState needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let s = new_rep_state()
+    s.demo = false
+    s.mode = .Unlocked
+    s.data_dir = dir.clone()
+    let exe = rupt_exe_path(dir.clone())
+    std.sys.Fs.write(exe.clone(), rupt_vec(exe_bytes))?
+    s.updater.exe_path = exe
+    let ssnap = rep_settings_encode(s.settings)
+    let wsnap = rep_workspace_encode(s)
+    s.settings_snapshot = ssnap
+    s.workspace_snapshot = wsnap
+    s
+}
+
+fn rupt_opt_str(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+fn rupt_opt_none(o: Option<str>) -> bool {
+    match o {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+/// True when `eff` is `.After { delay_ns, msg: .Cmd(want_cmd) }`.
+fn rupt_expect_after(move eff: Option<ui.Effect<RepMsg>>, want_delay_ns: u64, want_cmd: str) -> bool {
+    match move eff {
+        .None => false
+        .Some(e) => match move e {
+            .After { delay_ns, msg } => {
+                if delay_ns != want_delay_ns {
+                    return false
+                }
+                match move msg {
+                    .Cmd(c) => c == want_cmd
+                    _ => false
+                }
+            }
+            _ => false
+        }
+    }
+}
+
+fn rupt_upd_cmd(mut s: RepState, id: str) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let cmds = ui.Cmds.new<RepMsg>()
+    let _ = rep_cmd_updater(mut s, id, mut cmds)
+    cmds.len()
+}
+
+fn rupt_full_cmd(mut s: RepState, id: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs, bloodterm.WinSys } {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+    cmds.len()
+}
+
+/// Runs `rep_upd_check_impl` against the mock transport and returns the recorded call URLs.
+fn rupt_run_check(
+    mut s: RepState,
+    auto_check: bool,
+    routes: Vec<(str, Vec<u8>)>,
+    failures: Vec<(str, bloodterm.updater.ErrorKind)>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = std.sync.Shared.new_mutex(RupMockState { routes: routes.clone(), failures: failures.clone(), calls: [] })
+    let handle = state.share()
+    provide { bloodterm.updater.HttpTransport.RupMock(move handle) } {
+        rep_upd_check_impl(mut s, auto_check)
+    }
+    match std.sync.Shared.try_unwrap_mutex(move state) {
+        .Ok(st) => st.calls
+        .Err(still) => {
+            std.sync.Shared.release_mutex(move still)
+            []
+        }
+    }
+}
+
+/// Runs `rep_upd_download_impl_keyed` against the mock transport and returns the call URLs.
+fn rupt_run_download_keyed(
+    mut s: RepState,
+    auto_download: bool,
+    key_hex: str,
+    routes: Vec<(str, Vec<u8>)>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let state = std.sync.Shared.new_mutex(RupMockState { routes: routes.clone(), failures: [], calls: [] })
+    let handle = state.share()
+    provide { bloodterm.updater.HttpTransport.RupMock(move handle) } {
+        rep_upd_download_impl_keyed(mut s, auto_download, key_hex)
+    }
+    match std.sync.Shared.try_unwrap_mutex(move state) {
+        .Ok(st) => st.calls
+        .Err(still) => {
+            std.sync.Shared.release_mutex(move still)
+            []
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release JSON + candidate fixtures
+// ---------------------------------------------------------------------------
+const RUPT_BASE: str = "https://github.com/systemEDOM/bloodterm/releases/download/v0.2.2/"
+const RUPT_ASSET: str = "bloodterm-0.2.2-windows-x64-updater-payload.bin"
+
+fn rupt_asset_json(name: str, size: u64) -> str {
+    "{\"name\":\"${name}\",\"browser_download_url\":\"${RUPT_BASE}${name}\",\"size\":${size}}"
+}
+
+fn rupt_assets_202() -> str {
+    let p = rupt_asset_json(RUPT_ASSET, 3u64)
+    let c = rupt_asset_json("SHA256SUMS.txt", 100u64)
+    let g = rupt_asset_json("SHA256SUMS.txt.sig", 64u64)
+    "${p},${c},${g}"
+}
+
+fn rupt_release_json(tag: str, draft: bool, assets: str, body: str) -> str {
+    let d = if draft {
+        "true"
+    } else {
+        "false"
+    }
+    "{\"tag_name\":\"${tag}\",\"body\":\"${body}\",\"html_url\":\"https://github.com/systemEDOM/bloodterm/releases/tag/${tag}\",\"draft\":${d},\"prerelease\":false,\"assets\":[${assets}]}"
+}
+
+fn rupt_candidate() -> bloodterm.updater.Candidate {
+    bloodterm.updater.Candidate {
+        version: "0.2.2".clone(),
+        tag: "v0.2.2".clone(),
+        notes: "line1\nline2".clone(),
+        html_url: "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone(),
+        asset_name: RUPT_ASSET.clone(),
+        asset_url: "${RUPT_BASE}${RUPT_ASSET}",
+        checksums_url: "${RUPT_BASE}SHA256SUMS.txt",
+        checksums_signature_url: "${RUPT_BASE}SHA256SUMS.txt.sig",
+        size: Option.None,
+    }
+}
+
+/// Throwaway Ed25519 fixture seed (bytes 0..31; test data only, never a release key).
+fn rupt_seed() -> [u8; 32] {
+    [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    ]
+}
+
+fn rupt_pubkey_hex() -> str {
+    bloodterm.updater.bytes_to_hex(std.crypto.ed25519_public(rupt_seed()))
+}
+
+fn rupt_sign(manifest: str) -> Vec<u8> {
+    let mb = std.bytes.of_str(manifest.clone())
+    let sig = std.crypto.ed25519_sign_bytes(rupt_seed(), mb.view_of())
+    let out: Vec<u8> = []
+    for i in 0..64u64 {
+        out.push(sig[i])
+    }
+    out
+}
+
+fn rupt_manifest_for(payload: [u8]) -> str {
+    "${bloodterm.updater.sha256_hex(payload)}  ${RUPT_ASSET}\n"
+}
+
+/// Routes for a valid manifest signed with the throwaway key plus the payload bytes.
+fn rupt_signed_routes(payload: Vec<u8>) -> Vec<(str, Vec<u8>)> {
+    let manifest = rupt_manifest_for(payload.view_of())
+    let sig = rupt_sign(manifest.clone())
+    let routes: Vec<(str, Vec<u8>)> = []
+    routes.push(("${RUPT_BASE}SHA256SUMS.txt".clone(), std.bytes.of_str(manifest)))
+    routes.push(("${RUPT_BASE}SHA256SUMS.txt.sig".clone(), sig))
+    routes.push(("${RUPT_BASE}${RUPT_ASSET}".clone(), payload.clone()))
+    routes
+}
+
+fn rupt_route_api(body_json: str) -> Vec<(str, Vec<u8>)> {
+    let routes: Vec<(str, Vec<u8>)> = []
+    routes.push((bloodterm.updater.API_URL.clone(), std.bytes.of_str(body_json)))
+    routes
+}
+
+// ---------------------------------------------------------------------------
+// Headless scene helpers (real `draw_rep_main` tree)
+// ---------------------------------------------------------------------------
+fn rupt_sc_draw(s: RepState, mut v: ui.View<RepMsg>) {
+    draw_rep_main(ui.app.MAIN, s, mut v)
+}
+
+fn rupt_sc_on(mut s: RepState, move msg: RepMsg, move cmds: ui.Cmds<RepMsg>) -> ui.Cmds<RepMsg> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    match move msg {
+        .Cmd(id) => rep_cmd(mut s, id, mut cmds)
+        .Edit(field, value) => rep_edit(mut s, field, value)
+        _ => ()
+    }
+    cmds
+}
+
+fn rupt_sc_step(mut w: ui.Scene<RepMsg>, s: RepState, mut sh: ui.FakeShell, text: ui.OutlineText) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, rupt_sc_draw)
+    let _ = w.step_with(s, mut sh, text, rupt_sc_draw)
+}
+
+fn rupt_id_present(w: ui.Scene<RepMsg>, id: ui.Id) -> bool {
+    match w.rect_of(id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+fn rupt_id_strip() -> ui.Id {
+    ui.key("rep-frame").child("rep-root").child("rep-upd-strip")
+}
+
+fn rupt_id_confirm() -> ui.Id {
+    ui.key("rep-frame").child("rep-upd-confirm-host")
+}
+
+fn rupt_id_settings_card() -> ui.Id {
+    ui.key("rep-frame").child("rep-ov-host").child("rep-settings-layer").child("rep-settings-anchor")
+        .child("settings:dialog").child("settings-scroll").child("settings-body").child("settings-card-updates")
+}
+
+// ---------------------------------------------------------------------------
+// Defaults, guards, kill switch
+// ---------------------------------------------------------------------------
+test "rep updater: defaults, pure guards and env kill switch" {
+    let d = new_rep_state()
+    assert d.updater.phase == REP_UPD_IDLE
+    assert d.updater.version == ""
+    assert d.updater.message == ""
+    assert d.updater.detail == ""
+    assert d.updater.notes == ""
+    assert d.updater.html_url == ""
+    assert d.updater.strip_dismissed == false
+    assert d.updater.restart_confirm == false
+    assert d.updater.pending_sessions == 0i64
+    assert d.updater.candidate.is_none()
+    assert d.updater.pending_op == REP_UPD_OP_NONE
+    assert d.updater.op_ready == false
+    assert d.updater.running == false
+    assert d.updater.open_url_pending == false
+    assert d.updater.exe_path == ""
+    assert d.updater.unlock_pending == false
+    assert d.updater.auto_check_armed == false
+    assert d.updater.disabled == false
+
+    // Env kill-switch rule: non-empty and not "0" disables (C++ `d[0] && strcmp(d,"0") != 0`).
+    assert !rep_upd_env_kill(Option.None)
+    assert !rep_upd_env_kill(Option.Some(""))
+    assert !rep_upd_env_kill(Option.Some("0"))
+    assert rep_upd_env_kill(Option.Some("1"))
+    assert rep_upd_env_kill(Option.Some("true"))
+    assert rep_upd_env_kill(Option.Some("0abc"))
+
+    // Non-interactive args.
+    let plain: Vec<str> = ["--size".clone(), "1000x700".clone()]
+    assert !rep_upd_args_noninteractive(plain.view_of())
+    let live_flag: Vec<str> = ["--live".clone()]
+    assert !rep_upd_args_noninteractive(live_flag.view_of())
+    let snap: Vec<str> = ["--snap".clone(), "x.png".clone()]
+    assert rep_upd_args_noninteractive(snap.view_of())
+    let headless: Vec<str> = ["--headless-render".clone(), "x.png".clone()]
+    assert rep_upd_args_noninteractive(headless.view_of())
+    let frames: Vec<str> = ["--frames".clone(), "10".clone()]
+    assert rep_upd_args_noninteractive(frames.view_of())
+    let list: Vec<str> = ["--list-scenes".clone()]
+    assert rep_upd_args_noninteractive(list.view_of())
+    let scene: Vec<str> = ["--scene".clone(), "workspace".clone()]
+    assert rep_upd_args_noninteractive(scene.view_of())
+    let demo_flag: Vec<str> = ["--demo".clone()]
+    assert rep_upd_args_noninteractive(demo_flag.view_of())
+
+    // Work predicate: only live, non-snap, non-quit, no env kill, interactive args.
+    let base = new_rep_state()
+    assert rep_upd_work_allowed(base, false, false)
+    assert !rep_upd_work_allowed(base, true, false)
+    assert !rep_upd_work_allowed(base, false, true)
+    let demo_s = new_rep_state()
+    demo_s.demo = true
+    assert !rep_upd_work_allowed(demo_s, false, false)
+    let snap_s = new_rep_state()
+    snap_s.snap = true
+    assert !rep_upd_work_allowed(snap_s, false, false)
+    let quit_s = new_rep_state()
+    quit_s.quit = true
+    assert !rep_upd_work_allowed(quit_s, false, false)
+
+    // `rep_upd_configure` latches the kill switch / args into `s.updater.disabled`.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("BLOODTERM_NO_UPDATER")
+        std.sys.Env.Test.unset("CPPTERM_NO_UPDATER")
+        let ok = new_rep_state()
+        let no_args: Vec<str> = []
+        rep_upd_configure(mut ok, no_args.view_of())
+        assert !ok.updater.disabled
+
+        std.sys.Env.Test.set("BLOODTERM_NO_UPDATER", "1")
+        let killed = new_rep_state()
+        rep_upd_configure(mut killed, no_args.view_of())
+        assert killed.updater.disabled
+
+        // Primary "0" does not disable and wins over the legacy fallback var.
+        std.sys.Env.Test.set("BLOODTERM_NO_UPDATER", "0")
+        std.sys.Env.Test.set("CPPTERM_NO_UPDATER", "1")
+        let primary_wins = new_rep_state()
+        rep_upd_configure(mut primary_wins, no_args.view_of())
+        assert !primary_wins.updater.disabled
+
+        // Legacy CPPTERM_NO_UPDATER is read as a fallback when the primary is unset.
+        std.sys.Env.Test.unset("BLOODTERM_NO_UPDATER")
+        let legacy = new_rep_state()
+        rep_upd_configure(mut legacy, no_args.view_of())
+        assert legacy.updater.disabled
+
+        std.sys.Env.Test.unset("CPPTERM_NO_UPDATER")
+        let demo_cfg = new_rep_state()
+        demo_cfg.demo = true
+        rep_upd_configure(mut demo_cfg, no_args.view_of())
+        assert demo_cfg.updater.disabled
+        let snap_args: Vec<str> = ["--snap".clone(), "x.png".clone()]
+        let snap_cfg = new_rep_state()
+        rep_upd_configure(mut snap_cfg, snap_args.view_of())
+        assert snap_cfg.updater.disabled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command table and phase guards (state-only; no network)
+// ---------------------------------------------------------------------------
+test "rep updater: check command, later, guards and dispatch" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("cmd-check")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+
+        // Manual check: phase Checking, running, OP_CHECK_MANUAL, one 0 ms `updater:op` effect.
+        let cmds = ui.Cmds.new<RepMsg>()
+        let handled = rep_cmd_updater(mut s, "settings-update-now", mut cmds)
+        assert handled
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+        assert !s.updater.op_ready
+        assert cmds.len() == 1u64
+        assert rupt_expect_after(cmds.pop(), 0u64, "updater:op")
+
+        // While running, a second check is ignored.
+        let cmds2 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-now", mut cmds2)
+        assert cmds2.len() == 0u64
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+
+        // Ready blocks both checks; Available allows a re-check; Downloading/Checking block.
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.phase = REP_UPD_READY
+        assert rupt_upd_cmd(mut s, "settings-update-now") == 0u64
+        assert s.updater.phase == REP_UPD_READY
+        s.updater.phase = REP_UPD_DOWNLOADING
+        assert rupt_upd_cmd(mut s, "settings-update-now") == 0u64
+        s.updater.phase = REP_UPD_CHECKING
+        assert rupt_upd_cmd(mut s, "settings-update-now") == 0u64
+        s.updater.phase = REP_UPD_AVAILABLE
+        assert rupt_upd_cmd(mut s, "settings-update-now") == 1u64
+        assert s.updater.phase == REP_UPD_CHECKING
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+
+        // Locked upstate ignores check requests.
+        s.updater.phase = REP_UPD_IDLE
+        s.mode = .Locked
+        assert rupt_upd_cmd(mut s, "settings-update-now") == 0u64
+        assert s.updater.phase == REP_UPD_IDLE
+        s.mode = .Unlocked
+
+        // update:later hides the strip for this session only; Ready state stays staged.
+        s.updater.phase = REP_UPD_READY
+        s.updater.version = "0.2.2".clone()
+        assert rep_upd_strip_visible(s)
+        let later_cmds = ui.Cmds.new<RepMsg>()
+        assert rep_cmd_updater(mut s, "update:later", mut later_cmds)
+        assert s.updater.strip_dismissed
+        assert s.updater.phase == REP_UPD_READY
+        assert s.updater.version == "0.2.2"
+        assert !rep_upd_strip_visible(s)
+        assert later_cmds.len() == 0u64
+
+        // Full `rep_cmd` dispatch reaches the updater ids and the later command.
+        s.updater.strip_dismissed = false
+        s.updater.phase = REP_UPD_IDLE
+        assert rupt_full_cmd(mut s, "settings-update-now") == 1u64
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert rupt_full_cmd(mut s, "update:laster") == 0u64
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.phase = REP_UPD_READY
+        assert rupt_full_cmd(mut s, "update:later") == 0u64
+        assert s.updater.strip_dismissed
+
+        // Demo mode ignores every updater id.
+        let demo = new_rep_state()
+        demo.demo = true
+        demo.mode = .Unlocked
+        demo.updater.phase = REP_UPD_READY
+        let demo_cmds = ui.Cmds.new<RepMsg>()
+        assert !rep_cmd_updater(mut demo, "settings-update-now", mut demo_cmds)
+        assert !rep_cmd_updater(mut demo, "update:later", mut demo_cmds)
+        assert !rep_cmd_updater(mut demo, "updater:auto-check", mut demo_cmds)
+        assert demo.updater.phase == REP_UPD_READY
+        assert demo.updater.strip_dismissed == false
+        assert demo_cmds.len() == 0u64
+
+        // `updater:op` is claimed without side effects (the pump does the work): it only marks
+        // the queued op ready so the next pump call (after the Checking frame paints) runs it.
+        let op_cmds = ui.Cmds.new<RepMsg>()
+        assert rep_cmd_updater(mut s, "updater:op", mut op_cmds)
+        assert op_cmds.len() == 0u64
+        assert s.updater.op_ready
+    }
+}
+
+test "rep updater: pump waits for updater:op so Checking paints first" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("op-gate")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s.updater.phase = REP_UPD_IDLE
+        s.updater.running = false
+
+        // Clicking "Check for updates": phase Checking + pending op, but not ready yet.
+        let click_cmds = ui.Cmds.new<RepMsg>()
+        assert rep_cmd_updater(mut s, "settings-update-now", mut click_cmds)
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+        assert s.updater.running
+        assert !s.updater.op_ready
+
+        // Same-turn pump (end of the click's rep_update) must not run the blocking check: the
+        // Checking frame has not painted yet. Nothing is consumed and no network runs.
+        let same_turn = ui.Cmds.new<RepMsg>()
+        rep_upd_pump(mut s, mut same_turn)
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+        assert s.updater.running
+
+        // The deferred `updater:op` message marks the op ready (pump runs it on that later turn).
+        let op_cmds = ui.Cmds.new<RepMsg>()
+        assert rep_cmd_updater(mut s, "updater:op", mut op_cmds)
+        assert s.updater.op_ready
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+        assert s.updater.phase == REP_UPD_CHECKING
+
+        // Lock before the next pump cancels the queued op and clears the ready latch (no curl).
+        s.mode = .Locked
+        let locked_pump = ui.Cmds.new<RepMsg>()
+        rep_upd_pump(mut s, mut locked_pump)
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert !s.updater.op_ready
+        assert !s.updater.running
+        assert s.updater.phase == REP_UPD_IDLE
+    }
+}
+
+test "rep updater: auto-check command throttle and disabled guards" {
+    provide { std.sys.Host } {
+        let dir = rupt_dir("cmd-auto")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+
+        // Due (no state file): auto-check queues OP_CHECK_AUTO.
+        let cmds = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "updater:auto-check", mut cmds)
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_AUTO
+        assert s.updater.running
+        assert rupt_expect_after(cmds.pop(), 0u64, "updater:op")
+
+        // Throttled: a fresh state with last_checked_unix = now blocks the automatic check,
+        // while a manual check still runs.
+        s.updater.phase = REP_UPD_IDLE
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+        let st = bloodterm.updater.default_state()
+        st.last_checked_unix = Option.Some(bloodterm.updater.unix_now())
+        bloodterm.updater.save_state(rupt_state_path(dir.clone()), st)?
+        let throttled = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "updater:auto-check", mut throttled)
+        assert s.updater.phase == REP_UPD_IDLE
+        assert throttled.len() == 0u64
+        assert !s.updater.running
+        let manual = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-now", mut manual)
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_MANUAL
+        assert manual.len() == 1u64
+
+        // check_updates_on_startup off blocks the automatic check.
+        s.updater.phase = REP_UPD_IDLE
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.settings.check_updates_on_startup = false
+        bloodterm.updater.remove_quiet(rupt_state_path(dir.clone()))
+        let off_cmds = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "updater:auto-check", mut off_cmds)
+        assert s.updater.phase == REP_UPD_IDLE
+        assert off_cmds.len() == 0u64
+
+        // `disabled` (env kill switch / non-interactive) blocks every request.
+        s.updater.disabled = true
+        s.settings.check_updates_on_startup = true
+        let d1 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-now", mut d1)
+        assert s.updater.phase == REP_UPD_IDLE
+        assert d1.len() == 0u64
+        let d2 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "updater:auto-check", mut d2)
+        assert s.updater.phase == REP_UPD_IDLE
+        assert d2.len() == 0u64
+    }
+}
+
+test "rep updater: download command, release links and restart confirmation" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("cmd-download")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+
+        // Download requires phase Available + a candidate.
+        let empty_dl = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-download", mut empty_dl)
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_INFO
+        assert s.toasts[0u64].text == "Check for updates again before downloading it."
+        assert empty_dl.len() == 0u64
+        s.updater.phase = REP_UPD_AVAILABLE
+        let no_cand_dl = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-download", mut no_cand_dl)
+        assert s.toasts.len() == 2u64
+        assert s.toasts[1u64].text == "Check for updates again before downloading it."
+
+        // Available with candidate: phase Downloading + OP_DOWNLOAD.
+        s.updater.candidate = Option.Some(rupt_candidate())
+        s.updater.strip_dismissed = true
+        let dl = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-download", mut dl)
+        assert s.updater.phase == REP_UPD_DOWNLOADING
+        assert s.updater.version == "0.2.2"
+        assert s.updater.notes == "line1\nline2"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert !s.updater.strip_dismissed
+        assert s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_DOWNLOAD
+        assert rupt_expect_after(dl.pop(), 0u64, "updater:op")
+
+        // Busy: another download while running -> Info toast, no queue.
+        let busy = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-download", mut busy)
+        assert s.toasts[s.toasts.len() - 1u64].text == "Another update operation is still running. Try again in a moment."
+        assert busy.len() == 0u64
+        assert s.updater.pending_op == REP_UPD_OP_DOWNLOAD
+        s.updater.running = false
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.phase = REP_UPD_IDLE
+
+        // Release links: each id arms the deferred open; URL selection/allow-list is pure.
+        assert rep_upd_release_open_url("") == "https://github.com/systemEDOM/bloodterm/releases/latest"
+        assert rep_upd_release_open_url("https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2") == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert rep_upd_release_open_url("https://evil.example/x").is_empty()
+        assert rep_upd_release_open_url("http://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2").is_empty()
+        assert rep_upd_release_open_url("https://github.com/systemEDOM/cppterm/releases/tag/v0.2.2").is_empty()
+        for id in ["update:notes", "settings-update-notes", "settings-update-github"] {
+            s.updater.open_url_pending = false
+            let oc = ui.Cmds.new<RepMsg>()
+            let _ = rep_cmd_updater(mut s, id.clone(), mut oc)
+            assert s.updater.open_url_pending
+            assert rupt_expect_after(oc.pop(), 0u64, "updater:op")
+        }
+
+        // Restart requires phase Ready.
+        s.updater.phase = REP_UPD_AVAILABLE
+        let nr = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update:restart", mut nr)
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert nr.len() == 0u64
+
+        // Active SFTP transfer blocks restart with the C++ tooltip copy.
+        s.updater.phase = REP_UPD_READY
+        s.updater.version = "0.2.2".clone()
+        s.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
+        let nt = s.toasts.len()
+        let blocked = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update:restart", mut blocked)
+        assert s.toasts.len() == nt + 1u64
+        assert s.toasts[nt].kind == REP_TOAST_INFO
+        assert s.toasts[nt].text == "Finish or cancel transfers first"
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert blocked.len() == 0u64
+        // A finished transfer does not block.
+        s.sftp.transfers = []
+
+        // Busy updater blocks restart.
+        s.updater.running = true
+        let before_busy = s.toasts.len()
+        let blocked2 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update:restart", mut blocked2)
+        assert s.toasts.len() == before_busy
+        assert s.toasts[s.toasts.len() - 1u64].text == "Wait for the current operation to finish"
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        s.updater.running = false
+
+        // Zero live sessions: restart queues immediately.
+        let queued = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update:restart", mut queued)
+        assert s.updater.pending_op == REP_UPD_OP_RESTART
+        assert s.updater.running
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_sessions == 0i64
+        assert rupt_expect_after(queued.pop(), 0u64, "updater:op")
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.running = false
+
+        // Active sessions: confirmation dialog with the count (Connected + Connecting count,
+        // Disconnected and WaitingHostKey... WaitingHostKey counts, Disconnected does not).
+        s.tabs.push(RepTab { id: 1u64, status: .Connected })
+        s.tabs.push(RepTab { id: 2u64, status: .Connecting })
+        s.tabs.push(RepTab { id: 3u64, status: .Disconnected })
+        s.tabs.push(RepTab { id: 4u64, status: .WaitingHostKey })
+        assert rep_upd_session_count(s) == 3i64
+        let confirm = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-restart", mut confirm)
+        assert s.updater.restart_confirm
+        assert s.updater.pending_sessions == 3i64
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert confirm.len() == 0u64
+
+        // Cancel clears the confirmation.
+        let cancel = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update-confirm-cancel", mut cancel)
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_sessions == 0i64
+        assert cancel.len() == 0u64
+
+        // Confirm queues the restart and clears the dialog.
+        let _ = rep_cmd_updater(mut s, "update:restart", mut ui.Cmds.new<RepMsg>())
+        assert s.updater.restart_confirm
+        let confirm2 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update-confirm-restart", mut confirm2)
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_sessions == 0i64
+        assert s.updater.pending_op == REP_UPD_OP_RESTART
+        assert s.updater.running
+        assert rupt_expect_after(confirm2.pop(), 0u64, "updater:op")
+
+        // update-confirm-restart outside Ready only clears the dialog.
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.running = false
+        s.updater.phase = REP_UPD_AVAILABLE
+        s.updater.restart_confirm = true
+        let confirm3 = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "update-confirm-restart", mut confirm3)
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert confirm3.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Check impl over the mock transport
+// ---------------------------------------------------------------------------
+test "rep updater: check impl maps candidates, up-to-date and errors" {
+    provide { std.sys.Host } {
+        let dir = rupt_dir("check-impl")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s.settings.auto_download_updates = false
+
+        // Newer release, auto-download off -> Available with cleaned notes + saved candidate.
+        let body = rupt_release_json(
+            "v0.2.2",
+            false,
+            rupt_assets_202(),
+            "line1\\r\\nline2\\u0007\\tend",
+        )
+        s.updater.phase = REP_UPD_CHECKING
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let calls = rupt_run_check(mut s, false, rupt_route_api(body.clone()), [])
+        assert calls.len() == 1u64
+        assert calls[0u64] == bloodterm.updater.API_URL
+        assert s.updater.phase == REP_UPD_AVAILABLE
+        assert s.updater.version == "0.2.2"
+        assert s.updater.notes == "line1\nline2\tend"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert s.updater.candidate.is_some()
+        match s.updater.candidate {
+            .Some(c) => {
+                assert c.version == "0.2.2"
+                assert c.asset_name == RUPT_ASSET
+                assert c.size == Option.Some(3u64)
+            }
+            .None => assert false
+        }
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        // Completed API outcome recorded last_checked_unix.
+        let st = bloodterm.updater.load_state(rupt_state_path(dir.clone()))
+        assert st.last_checked_unix.is_some()
+        let checked_at = bloodterm.updater.unix_now()
+        let dry = bloodterm.updater.default_state()
+        assert bloodterm.updater.check_due(bloodterm.updater.load_state(rupt_state_path(dir.clone())), checked_at) == false
+        let _ = dry
+
+        // Same version -> UpToDate, version/notes/url/candidate cleared.
+        s.updater.phase = REP_UPD_CHECKING
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let same_body = rupt_release_json("v0.2.1", false, rupt_assets_202(), "notes")
+        let calls_same = rupt_run_check(mut s, false, rupt_route_api(same_body), [])
+        assert calls_same.len() == 1u64
+        assert s.updater.phase == REP_UPD_UP_TO_DATE
+        assert s.updater.version == ""
+        assert s.updater.notes == ""
+        assert s.updater.html_url == ""
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert s.updater.candidate.is_none()
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+
+        // Draft release -> UpToDate too.
+        s.updater.phase = REP_UPD_CHECKING
+        s.updater.running = true
+        let draft_body = rupt_release_json("v0.2.2", true, rupt_assets_202(), "notes")
+        let _ = rupt_run_check(mut s, false, rupt_route_api(draft_body), [])
+        assert s.updater.phase == REP_UPD_UP_TO_DATE
+        assert s.updater.candidate.is_none()
+
+        // Manual transport failure -> Error "Couldn't reach GitHub..." and no timestamp recorded.
+        let dir2 = rupt_dir("check-offline")
+        defer rupt_cleanup(dir2.clone())
+        let s2 = rupt_live_state(dir2.clone(), rupt_old_exe().view_of())?
+        s2.updater.phase = REP_UPD_CHECKING
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let none_routes: Vec<(str, Vec<u8>)> = []
+        let none_failures: Vec<(str, bloodterm.updater.ErrorKind)> = []
+        let _ = rupt_run_check(mut s2, false, none_routes, none_failures)
+        assert s2.updater.phase == REP_UPD_ERROR
+        assert s2.updater.message == "Couldn't reach GitHub. Check your connection."
+        assert s2.updater.detail == ""
+        assert s2.updater.candidate.is_none()
+        assert !s2.updater.running
+        assert s2.updater.pending_op == REP_UPD_OP_NONE
+        assert s2.toasts.len() == 0u64
+        assert bloodterm.updater.load_state(rupt_state_path(dir2.clone())).last_checked_unix.is_none()
+
+        // Automatic transport failure -> silent Idle, no timestamp.
+        s2.updater.phase = REP_UPD_CHECKING
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_CHECK_AUTO
+        let none_routes2: Vec<(str, Vec<u8>)> = []
+        let none_failures2: Vec<(str, bloodterm.updater.ErrorKind)> = []
+        let _ = rupt_run_check(mut s2, true, none_routes2, none_failures2)
+        assert s2.updater.phase == REP_UPD_IDLE
+        assert s2.updater.message == ""
+        assert s2.updater.detail == ""
+        assert s2.toasts.len() == 0u64
+        assert bloodterm.updater.load_state(rupt_state_path(dir2.clone())).last_checked_unix.is_none()
+
+        // RateLimited: manual shows the rate-limit copy; automatic stays silent; never timestamped.
+        let rl_failures: Vec<(str, bloodterm.updater.ErrorKind)> = [(bloodterm.updater.API_URL.clone(), bloodterm.updater.ErrorKind.RateLimited)]
+        let rl_routes: Vec<(str, Vec<u8>)> = []
+        s2.updater.phase = REP_UPD_CHECKING
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let _ = rupt_run_check(mut s2, false, rl_routes, rl_failures.clone())
+        assert s2.updater.phase == REP_UPD_ERROR
+        assert s2.updater.message == "GitHub's release API rate limit was reached. Try again later."
+        assert bloodterm.updater.load_state(rupt_state_path(dir2.clone())).last_checked_unix.is_none()
+        let rl_routes2: Vec<(str, Vec<u8>)> = []
+        s2.updater.phase = REP_UPD_CHECKING
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_CHECK_AUTO
+        let _ = rupt_run_check(mut s2, true, rl_routes2, rl_failures)
+        assert s2.updater.phase == REP_UPD_IDLE
+        assert s2.updater.message == ""
+        assert s2.toasts.len() == 0u64
+        assert bloodterm.updater.load_state(rupt_state_path(dir2.clone())).last_checked_unix.is_none()
+
+        // InvalidRelease is a completed API outcome: timestamp recorded, message surfaced.
+        s2.updater.phase = REP_UPD_CHECKING
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let _ = rupt_run_check(mut s2, false, rupt_route_api("not json".clone()), [])
+        assert s2.updater.phase == REP_UPD_ERROR
+        assert s2.updater.message.starts_with("invalid release metadata:")
+        assert s2.updater.candidate.is_none()
+        assert bloodterm.updater.load_state(rupt_state_path(dir2.clone())).last_checked_unix.is_some()
+
+        // Auto-download ON + fake payload: verification fails with the C++ copy + danger toast,
+        // and the payload is never fetched (API, manifest, signature = 3 calls).
+        let dir3 = rupt_dir("check-autodl")
+        defer rupt_cleanup(dir3.clone())
+        let s3 = rupt_live_state(dir3.clone(), rupt_old_exe().view_of())?
+        s3.settings.auto_download_updates = true
+        s3.updater.phase = REP_UPD_CHECKING
+        s3.updater.running = true
+        s3.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let auto_body = rupt_release_json("v0.2.2", false, rupt_assets_202(), "notes")
+        let auto_routes: Vec<(str, Vec<u8>)> = rupt_route_api(auto_body)
+        auto_routes.push(("${RUPT_BASE}SHA256SUMS.txt".clone(), std.bytes.of_str("junk\n")))
+        auto_routes.push(("${RUPT_BASE}SHA256SUMS.txt.sig".clone(), rupt_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])))
+        let auto_failures: Vec<(str, bloodterm.updater.ErrorKind)> = []
+        let auto_calls = rupt_run_check(mut s3, false, auto_routes, auto_failures)
+        assert auto_calls.len() == 3u64
+        assert auto_calls[0u64] == bloodterm.updater.API_URL
+        assert auto_calls[1u64] == "${RUPT_BASE}SHA256SUMS.txt"
+        assert auto_calls[2u64] == "${RUPT_BASE}SHA256SUMS.txt.sig"
+        assert s3.updater.phase == REP_UPD_ERROR
+        assert s3.updater.message == "The update couldn't be verified. Nothing was installed."
+        assert s3.updater.detail == ""
+        assert s3.updater.candidate.is_none()
+        assert !s3.updater.running
+        assert s3.updater.pending_op == REP_UPD_OP_NONE
+        assert s3.toasts.len() == 1u64
+        assert s3.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s3.toasts[0u64].text == "The update couldn't be verified. Nothing was installed."
+
+        // Auto-download ON + transport error during manifest fetch -> silent Idle (no toast).
+        let dir4 = rupt_dir("check-autodl-offline")
+        defer rupt_cleanup(dir4.clone())
+        let s4 = rupt_live_state(dir4.clone(), rupt_old_exe().view_of())?
+        s4.settings.auto_download_updates = true
+        s4.updater.phase = REP_UPD_CHECKING
+        s4.updater.running = true
+        s4.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let auto_body2 = rupt_release_json("v0.2.2", false, rupt_assets_202(), "notes")
+        let auto_failures2: Vec<(str, bloodterm.updater.ErrorKind)> = []
+        let auto_calls2 = rupt_run_check(mut s4, false, rupt_route_api(auto_body2), auto_failures2)
+        assert auto_calls2.len() == 2u64
+        assert auto_calls2[1u64] == "${RUPT_BASE}SHA256SUMS.txt"
+        assert s4.updater.phase == REP_UPD_IDLE
+        assert s4.updater.message == ""
+        assert s4.updater.detail == ""
+        assert s4.updater.candidate.is_none()
+        assert s4.toasts.len() == 0u64
+        assert !s4.updater.running
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Download impl: happy path via the keyed seam, error mapping
+// ---------------------------------------------------------------------------
+test "rep updater: keyed download stages a verified payload into Ready" {
+    provide { std.sys.Host } {
+        let dir = rupt_dir("dl-ok")
+        defer rupt_cleanup(dir.clone())
+        let old_bytes = rupt_old_exe()
+        let new_bytes = rupt_new_exe()
+        let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        let exe = rupt_exe_path(dir.clone())
+        s.updater.phase = REP_UPD_AVAILABLE
+        s.updater.candidate = Option.Some(rupt_candidate())
+        s.updater.strip_dismissed = true
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_DOWNLOAD
+
+        let routes = rupt_signed_routes(new_bytes.clone())
+        let calls = rupt_run_download_keyed(mut s, false, rupt_pubkey_hex(), routes)
+        assert calls.len() == 3u64
+        assert calls[0u64] == "${RUPT_BASE}SHA256SUMS.txt"
+        assert calls[1u64] == "${RUPT_BASE}SHA256SUMS.txt.sig"
+        assert calls[2u64] == "${RUPT_BASE}${RUPT_ASSET}"
+
+        assert s.updater.phase == REP_UPD_READY
+        assert s.updater.version == "0.2.2"
+        assert s.updater.notes == "line1\nline2"
+        assert s.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert !s.updater.strip_dismissed
+        assert s.updater.candidate.is_none()
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert s.toasts.len() == 0u64
+
+        // Staged next to the (temp) executable; the executable itself was not replaced yet.
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.meta_path(exe.clone()))
+        let staged_bytes = std.sys.Fs.read(bloodterm.updater.staging_path(exe.clone()))?
+        assert staged_bytes == new_bytes
+        let exe_bytes = std.sys.Fs.read(exe.clone())?
+        assert exe_bytes == old_bytes
+        assert rupt_opt_str(bloodterm.updater.staged_version_on_disk(exe.clone()), "0.2.2")
+
+        // State file records the staged version.
+        let st = bloodterm.updater.load_state(rupt_state_path(dir.clone()))
+        assert rupt_opt_str(st.staged_version.clone(), "0.2.2")
+        assert rupt_opt_none(st.failed_version.clone())
+    }
+}
+
+test "rep updater: download errors map per C++ (verify, transport, rate limit, not writable)" {
+    provide { std.sys.Host } {
+        let dir = rupt_dir("dl-err")
+        defer rupt_cleanup(dir.clone())
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        let exe = rupt_exe_path(dir.clone())
+
+        // Signature failure through the production embedded key: no .new/.meta staged.
+        s.updater.phase = REP_UPD_DOWNLOADING
+        s.updater.candidate = Option.Some(rupt_candidate())
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_DOWNLOAD
+        let routes: Vec<(str, Vec<u8>)> = []
+        let manifest = rupt_manifest_for(rupt_new_exe().view_of())
+        routes.push(("${RUPT_BASE}SHA256SUMS.txt".clone(), std.bytes.of_str(manifest)))
+        routes.push(("${RUPT_BASE}SHA256SUMS.txt.sig".clone(), rupt_vec([1u8, 2u8, 3u8])))
+        let calls = rupt_run_download_keyed(mut s, false, bloodterm.updater.RELEASE_SIGNING_PUBKEY_HEX.clone(), routes)
+        assert calls.len() == 2u64
+        assert s.updater.phase == REP_UPD_ERROR
+        assert s.updater.message == "The update couldn't be verified. Nothing was installed."
+        assert s.updater.detail == ""
+        assert s.updater.candidate.is_none()
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.meta_path(exe.clone()))
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == "The update couldn't be verified. Nothing was installed."
+
+        // ensure_writable failure (probe parent is a regular file, not a directory) -> generic Io Error.
+        let blocker = std.path.join_in(std.path.host_flavor(), dir.clone(), "blocker-file")
+        std.sys.Fs.write(blocker.clone(), rupt_vec(b"x"))?
+        let s2 = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s2.updater.exe_path = "${blocker}\\BloodTerm.exe"
+        s2.updater.phase = REP_UPD_DOWNLOADING
+        s2.updater.candidate = Option.Some(rupt_candidate())
+        s2.updater.running = true
+        s2.updater.pending_op = REP_UPD_OP_DOWNLOAD
+        let routes2 = rupt_signed_routes(rupt_new_exe())
+        let calls2 = rupt_run_download_keyed(mut s2, false, rupt_pubkey_hex(), routes2)
+        assert calls2.len() == 0u64
+        assert s2.updater.phase == REP_UPD_ERROR
+        assert s2.updater.message.starts_with("update I/O error:")
+        assert s2.updater.candidate.is_none()
+        assert !s2.updater.running
+        assert s2.updater.pending_op == REP_UPD_OP_NONE
+
+        // Direct error-mapping checks for `rep_upd_download_error` (NotWritable / transport / rate limit).
+        let s3 = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        let cand = rupt_candidate()
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        s3.updater.pending_op = REP_UPD_OP_DOWNLOAD
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .NotWritable, message: "nope".clone() },
+            false,
+        )
+        assert s3.updater.phase == REP_UPD_MANUAL
+        assert s3.updater.version == "0.2.2"
+        assert s3.updater.notes == "line1\nline2"
+        assert s3.updater.html_url == "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2"
+        assert s3.updater.message == "BloodTerm can't write to its install folder. Download the update from GitHub instead."
+        assert s3.updater.detail == s3.updater.message
+        assert s3.updater.candidate.is_none()
+        assert !s3.updater.running
+        assert s3.updater.pending_op == REP_UPD_OP_NONE
+
+        // Manual transport error -> offline copy; automatic -> silent Idle.
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .Transport, message: "offline".clone() },
+            false,
+        )
+        assert s3.updater.phase == REP_UPD_ERROR
+        assert s3.updater.message == "Couldn't reach GitHub. Check your connection."
+        assert s3.updater.detail == ""
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .Transport, message: "offline".clone() },
+            true,
+        )
+        assert s3.updater.phase == REP_UPD_IDLE
+        assert s3.updater.message == ""
+        assert s3.updater.detail == ""
+        assert s3.updater.candidate.is_none()
+
+        // Manual RateLimited -> rate-limit copy; automatic -> silently Idle.
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .RateLimited, message: "rl".clone() },
+            false,
+        )
+        assert s3.updater.phase == REP_UPD_ERROR
+        assert s3.updater.message == "GitHub's release API rate limit was reached. Try again later."
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .RateLimited, message: "rl".clone() },
+            true,
+        )
+        assert s3.updater.phase == REP_UPD_IDLE
+        assert s3.updater.message == ""
+
+        // ChecksumMismatch is a verification error (verify copy + danger toast).
+        let nt = s3.toasts.len()
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand.clone(),
+            bloodterm.updater.UpdateError { kind: .ChecksumMismatch, message: "bad digest".clone() },
+            false,
+        )
+        assert s3.updater.phase == REP_UPD_ERROR
+        assert s3.updater.message == "The update couldn't be verified. Nothing was installed."
+        assert s3.toasts.len() == nt + 1u64
+        assert s3.toasts[nt].kind == REP_TOAST_DANGER
+
+        // Any other error surfaces its message.
+        s3.updater.phase = REP_UPD_DOWNLOADING
+        s3.updater.candidate = Option.Some(cand.clone())
+        s3.updater.running = true
+        rep_upd_download_error(
+            mut s3,
+            cand,
+            bloodterm.updater.UpdateError { kind: .TooLarge, message: "payload is huge".clone() },
+            false,
+        )
+        assert s3.updater.phase == REP_UPD_ERROR
+        assert s3.updater.message == "payload is huge"
+        assert s3.updater.detail == ""
+        assert s3.updater.candidate.is_none()
+        assert !s3.updater.running
+        assert s3.updater.pending_op == REP_UPD_OP_NONE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restart flows (dummy temp executable; spawn fails and rolls back safely)
+// ---------------------------------------------------------------------------
+test "rep updater: restart without a staged update reports the failure and stays running" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("restart-none")
+        defer rupt_cleanup(dir.clone())
+        let old_bytes = rupt_old_exe()
+        let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        s.updater.phase = REP_UPD_READY
+        s.updater.version = "0.2.2".clone()
+        // The restart auto-lock keeps the Windows device-unlock credential (no disable_keychain).
+        s.keychain_available = true
+
+        rep_upd_restart_now(mut s)
+        assert !s.quit
+        assert s.mode is .Locked
+        assert s.keychain_available
+        assert s.updater.phase == REP_UPD_ERROR
+        assert s.updater.message == "The update couldn't be installed: no staged update was found"
+        assert s.updater.detail == ""
+        assert s.updater.candidate.is_none()
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_sessions == 0i64
+        assert s.locked_err == s.updater.message
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == s.updater.message
+        let exe_bytes = std.sys.Fs.read(rupt_exe_path(dir.clone()))?
+        assert exe_bytes == old_bytes
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.old_path(rupt_exe_path(dir.clone())))
+    }
+}
+
+test "rep updater: restart of a staged update rolls back when the dummy exe cannot launch" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("restart-staged")
+        defer rupt_cleanup(dir.clone())
+        let old_bytes = rupt_old_exe()
+        let new_bytes = rupt_new_exe()
+        let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        let exe = rupt_exe_path(dir.clone())
+        let sp = rupt_state_path(dir.clone())
+
+        // Stage a verified payload via the keyed seam -> Ready.
+        s.updater.phase = REP_UPD_AVAILABLE
+        s.updater.candidate = Option.Some(rupt_candidate())
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_DOWNLOAD
+        let _ = rupt_run_download_keyed(mut s, false, rupt_pubkey_hex(), rupt_signed_routes(new_bytes.clone()))
+        assert s.updater.phase == REP_UPD_READY
+
+        // Restart command with zero sessions queues the operation.
+        let cmds = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "settings-update-restart", mut cmds)
+        assert s.updater.pending_op == REP_UPD_OP_RESTART
+        assert s.updater.running
+        assert rupt_expect_after(cmds.pop(), 0u64, "updater:op")
+
+        // Applying swaps in the new bytes, the relaunch of the invalid executable fails, and the
+        // core rolls back to the previous executable: nothing quits, the app stays locked.
+        rep_upd_restart_now(mut s)
+        assert !s.quit
+        assert s.mode is .Locked
+        assert s.updater.phase == REP_UPD_ERROR
+        assert s.updater.message.contains("couldn't restart BloodTerm")
+        assert s.updater.message.contains("rolled back")
+        assert s.updater.detail == ""
+        assert s.updater.candidate.is_none()
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert s.locked_err == s.updater.message
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == s.updater.message
+
+        // Previous executable restored; staged and .old/.broken artifacts cleaned up.
+        let exe_bytes = std.sys.Fs.read(exe.clone())?
+        assert exe_bytes == old_bytes
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.old_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.meta_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.broken_path(exe.clone()))
+
+        // State records the failed version and clears pending/applied/staged.
+        let st = bloodterm.updater.load_state(sp)
+        assert rupt_opt_str(st.failed_version.clone(), "0.2.2")
+        assert rupt_opt_none(st.pending_version.clone())
+        assert rupt_opt_none(st.applied_version.clone())
+        assert rupt_opt_none(st.staged_version.clone())
+        assert st.pending_launches == 0i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup apply (skips demo/disabled; dummy staged exe rolls back with an Error phase)
+// ---------------------------------------------------------------------------
+test "rep updater: startup apply skips demo/disabled and surfaces rollback failures" {
+    provide { std.sys.Host } {
+        let dir = rupt_dir("startup")
+        defer rupt_cleanup(dir.clone())
+        let old_bytes = rupt_old_exe()
+        let new_bytes = rupt_new_exe()
+        let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        let exe = rupt_exe_path(dir.clone())
+        let sp = rupt_state_path(dir.clone())
+
+        // Stage via the keyed download seam (running unlocked for setup only).
+        s.updater.phase = REP_UPD_AVAILABLE
+        s.updater.candidate = Option.Some(rupt_candidate())
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_DOWNLOAD
+        let _ = rupt_run_download_keyed(mut s, false, rupt_pubkey_hex(), rupt_signed_routes(new_bytes.clone()))
+        assert s.updater.phase == REP_UPD_READY
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+
+        // Demo run: startup step is a no-op (staged files stay, state untouched).
+        let demo = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        demo.demo = true
+        let no_args: Vec<str> = []
+        rep_upd_startup(mut demo, no_args.clone())
+        assert demo.updater.phase == REP_UPD_IDLE
+        assert !demo.quit
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+        assert rupt_opt_str(bloodterm.updater.load_state(sp.clone()).staged_version.clone(), "0.2.2")
+
+        // Disabled run (env kill switch / non-interactive args latch): same no-op.
+        let dis = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        dis.updater.disabled = true
+        rep_upd_startup(mut dis, no_args.clone())
+        assert dis.updater.phase == REP_UPD_IDLE
+        assert !dis.quit
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+
+        // Live interactive startup: apply swaps in the dummy payload, the relaunch fails, the
+        // core rolls back, and the failure is surfaced as an Error phase + danger toast.
+        s.mode = .Locked
+        rep_upd_startup(mut s, no_args)
+        assert !s.quit
+        assert s.updater.phase == REP_UPD_ERROR
+        assert s.updater.message == "The update was installed, but BloodTerm couldn't restart itself. Close and reopen BloodTerm to try again."
+        assert s.updater.detail == ""
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == s.updater.message
+        let exe_bytes = std.sys.Fs.read(exe.clone())?
+        assert exe_bytes == old_bytes
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.old_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.staging_path(exe.clone()))
+        let st = bloodterm.updater.load_state(sp)
+        assert rupt_opt_str(st.failed_version.clone(), "0.2.2")
+        assert rupt_opt_none(st.pending_version.clone())
+        assert rupt_opt_none(st.staged_version.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unlock hook (confirm healthy + throttled auto-check arming) through rep_update
+// ---------------------------------------------------------------------------
+test "rep updater: unlock hook confirms healthy and arms the auto check through rep_update" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("unlock")
+        defer rupt_cleanup(dir.clone())
+        let old_bytes = rupt_old_exe()
+        let s = rupt_live_state(dir.clone(), old_bytes.view_of())?
+        let exe = rupt_exe_path(dir.clone())
+        let sp = rupt_state_path(dir.clone())
+
+        // State: this running version ("0.2.1") is pending confirmation, `.old` + stale `.broken` exist.
+        let st = bloodterm.updater.default_state()
+        st.pending_version = Option.Some("0.2.1".clone())
+        st.pending_launches = 1i64
+        st.failed_version = Option.Some("0.2.0".clone())
+        st.staged_version = Option.Some("0.2.2".clone())
+        st.last_checked_unix = Option.Some(1234i64)
+        bloodterm.updater.save_state(sp.clone(), st)?
+        std.sys.Fs.write(bloodterm.updater.old_path(exe.clone()), rupt_vec(b"old-exe"))?
+        std.sys.Fs.write(bloodterm.updater.broken_path(exe.clone()), rupt_vec(b"stale"))?
+
+        s.updater.unlock_pending = true
+        let cmds = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("noop"), mut cmds)
+        // Auto check armed once, 1500 ms timer -> updater:auto-check; the first live unlocked
+        // update also arms the 500 ms housekeeping timer (pushed first, so `pop` sees auto-check).
+        assert cmds.len() == 2u64
+        assert rupt_expect_after(cmds.pop(), 1_500_000_000u64, "updater:auto-check")
+        let hk_ok = false
+        match move cmds.pop() {
+            .Some(.After { delay_ns, msg }) => {
+                if delay_ns == 500_000_000u64 {
+                    match move msg {
+                        .Housekeep => {
+                            hk_ok = true
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        assert hk_ok && s.hk_armed
+        assert !s.updater.unlock_pending
+        assert s.updater.auto_check_armed
+        // confirm_healthy matched the running version: .old removed, pending/failed cleared,
+        // stale .broken cleaned, staged_version and last_checked untouched.
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.old_path(exe.clone()))
+        assert !bloodterm.updater.is_regular_file(bloodterm.updater.broken_path(exe.clone()))
+        let st2 = bloodterm.updater.load_state(sp.clone())
+        assert rupt_opt_none(st2.pending_version.clone())
+        assert rupt_opt_none(st2.failed_version.clone())
+        assert st2.pending_launches == 0i64
+        assert rupt_opt_str(st2.staged_version.clone(), "0.2.2")
+        assert st2.last_checked_unix == Option.Some(1234i64)
+        assert s.toasts.len() == 0u64
+
+        // The armed timer's command starts the automatic check (OP_CHECK_AUTO).
+        let auto_cmds = ui.Cmds.new<RepMsg>()
+        let _ = rep_cmd_updater(mut s, "updater:auto-check", mut auto_cmds)
+        assert s.updater.phase == REP_UPD_CHECKING
+        assert s.updater.pending_op == REP_UPD_OP_CHECK_AUTO
+        assert s.updater.running
+        assert rupt_expect_after(auto_cmds.pop(), 0u64, "updater:op")
+
+        // Kill switch at the pump: a queued op is dropped without running (phase back to Idle).
+        s.updater.disabled = true
+        let pump_cmds = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("updater:op"), mut pump_cmds)
+        assert s.updater.phase == REP_UPD_IDLE
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert pump_cmds.len() == 0u64
+
+        // Throttle: a fresh state checked just now does not arm the automatic check; the only
+        // effect is the first 500 ms live housekeeping timer (live unlocked).
+        let dir2 = rupt_dir("unlock-throttle")
+        defer rupt_cleanup(dir2.clone())
+        let t2 = rupt_live_state(dir2.clone(), old_bytes.view_of())?
+        let recent = bloodterm.updater.default_state()
+        recent.last_checked_unix = Option.Some(bloodterm.updater.unix_now())
+        bloodterm.updater.save_state(rupt_state_path(dir2.clone()), recent)?
+        t2.updater.unlock_pending = true
+        let c2 = ui.Cmds.new<RepMsg>()
+        rep_update(mut t2, .Cmd("noop"), mut c2)
+        assert c2.len() == 1u64
+        assert t2.hk_armed
+        assert !t2.updater.auto_check_armed
+        assert !t2.updater.unlock_pending
+
+        // Setting off: never arms the automatic check (only the live housekeeping timer).
+        let dir3 = rupt_dir("unlock-off")
+        defer rupt_cleanup(dir3.clone())
+        let t3 = rupt_live_state(dir3.clone(), old_bytes.view_of())?
+        t3.settings.check_updates_on_startup = false
+        t3.updater.unlock_pending = true
+        let c3 = ui.Cmds.new<RepMsg>()
+        rep_update(mut t3, .Cmd("noop"), mut c3)
+        assert c3.len() == 1u64
+        assert t3.hk_armed
+        assert !t3.updater.auto_check_armed
+
+        // Ready and Available phases: no automatic check (only the live housekeeping timer).
+        for ph in [REP_UPD_READY, REP_UPD_AVAILABLE] {
+            let dirp = rupt_dir("unlock-phase")
+            defer rupt_cleanup(dirp.clone())
+            let tp = rupt_live_state(dirp.clone(), old_bytes.view_of())?
+            tp.updater.phase = ph.clone()
+            tp.updater.candidate = Option.Some(rupt_candidate())
+            tp.updater.unlock_pending = true
+            let cp = ui.Cmds.new<RepMsg>()
+            rep_update(mut tp, .Cmd("noop"), mut cp)
+            assert cp.len() == 1u64
+            assert tp.hk_armed
+            assert !tp.updater.auto_check_armed
+        }
+
+        // Disabled latch: the unlock hook is skipped (confirm + arm both), flag consumed (the
+        // live housekeeping timer is still armed).
+        let dir4 = rupt_dir("unlock-disabled")
+        defer rupt_cleanup(dir4.clone())
+        let t4 = rupt_live_state(dir4.clone(), old_bytes.view_of())?
+        let exe4 = rupt_exe_path(dir4.clone())
+        std.sys.Fs.write(bloodterm.updater.old_path(exe4.clone()), rupt_vec(b"old-exe"))?
+        t4.updater.disabled = true
+        t4.updater.unlock_pending = true
+        let c4 = ui.Cmds.new<RepMsg>()
+        rep_update(mut t4, .Cmd("noop"), mut c4)
+        assert c4.len() == 1u64
+        assert t4.hk_armed
+        assert !t4.updater.unlock_pending
+        assert !t4.updater.auto_check_armed
+        assert bloodterm.updater.is_regular_file(bloodterm.updater.old_path(exe4.clone()))
+
+        // Pump drops a pending op queued while the vault is not unlocked.
+        let dir5 = rupt_dir("pump-locked")
+        defer rupt_cleanup(dir5.clone())
+        let t5 = rupt_live_state(dir5.clone(), old_bytes.view_of())?
+        t5.mode = .Locked
+        t5.updater.phase = REP_UPD_CHECKING
+        t5.updater.running = true
+        t5.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        let c5 = ui.Cmds.new<RepMsg>()
+        rep_update(mut t5, .Tick, mut c5)
+        assert t5.updater.phase == REP_UPD_IDLE
+        assert !t5.updater.running
+        assert t5.updater.pending_op == REP_UPD_OP_NONE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings → Updates card model (copy per phase)
+// ---------------------------------------------------------------------------
+test "rep updater: settings card copy for every phase" {
+    let s = new_rep_state()
+    s.demo = false
+
+    // Idle / default.
+    let c = rep_upd_card(s)
+    assert c.title == "Not checked yet"
+    assert c.detail == "Check GitHub Releases for a newer signed build."
+    assert c.primary_label == "Check for updates"
+    assert c.primary_id == "settings-update-now"
+    assert c.primary_enabled
+    assert !c.primary_is_download
+    assert c.secondary_label == ""
+    assert c.preview == ""
+
+    // Checking.
+    s.updater.phase = REP_UPD_CHECKING
+    let c = rep_upd_card(s)
+    assert c.title == "Checking for updates…"
+    assert c.detail == "Looking up the latest release on GitHub."
+    assert c.primary_label == "Checking…"
+    assert c.primary_id == "settings-update-now"
+    assert !c.primary_enabled
+    assert !c.primary_is_download
+
+    // Up to date.
+    s.updater.phase = REP_UPD_UP_TO_DATE
+    let c = rep_upd_card(s)
+    assert c.title == "You're up to date"
+    assert c.detail == "BloodTerm 0.2.1 is the latest release."
+    assert c.primary_label == "Check again"
+    assert c.primary_id == "settings-update-now"
+    assert c.primary_enabled
+
+    // Available with notes + html_url.
+    s.updater.phase = REP_UPD_AVAILABLE
+    s.updater.version = "0.2.2".clone()
+    s.updater.notes = "line1\nline2".clone()
+    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Update v0.2.2 available"
+    assert c.detail == "Download and verify it in the background. Nothing restarts until you choose Restart now."
+    assert c.primary_label == "Download"
+    assert c.primary_id == "settings-update-download"
+    assert c.primary_enabled
+    assert c.primary_is_download
+    assert c.secondary_label == "Release notes"
+    assert c.secondary_id == "settings-update-notes"
+    assert c.preview == "line1\nline2"
+    // No html_url: no Release notes secondary; no notes: no preview.
+    s.updater.html_url = ""
+    s.updater.notes = ""
+    let c = rep_upd_card(s)
+    assert c.secondary_label == ""
+    assert c.preview == ""
+
+    // Downloading.
+    s.updater.phase = REP_UPD_DOWNLOADING
+    s.updater.version = "0.2.2".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Downloading v0.2.2…"
+    assert c.detail == "Verifying the release signature and checksum, then staging it next to BloodTerm."
+    assert c.primary_label == "Downloading…"
+    assert c.primary_id == "settings-update-download"
+    assert !c.primary_enabled
+    assert c.primary_is_download
+
+    // Ready (not blocked): text-only status; notes preview shown; Release notes secondary.
+    s.updater.phase = REP_UPD_READY
+    s.updater.version = "0.2.2".clone()
+    s.updater.notes = "line1\nline2".clone()
+    s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Update ready"
+    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch."
+    assert c.primary_label == "Restart now"
+    assert c.primary_id == "settings-update-restart"
+    assert c.primary_enabled
+    assert !c.primary_is_download
+    assert c.secondary_label == "Release notes"
+    assert c.preview == "line1\nline2"
+
+    // Ready (blocked by an active transfer): detail gets the blocked copy, primary disabled.
+    s.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
+    let c = rep_upd_card(s)
+    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch. Finish or cancel transfers first"
+    assert !c.primary_enabled
+    // Blocked by a running updater operation.
+    s.sftp.transfers = []
+    s.updater.running = true
+    let c = rep_upd_card(s)
+    assert c.detail == "v0.2.2 is verified and staged. It installs when you restart, or at the next launch. Wait for the current operation to finish"
+    assert !c.primary_enabled
+    s.updater.running = false
+
+    // Manual download with and without a version.
+    s.updater.phase = REP_UPD_MANUAL
+    s.updater.version = "0.2.2".clone()
+    s.updater.message = "BloodTerm can't write to its install folder. Download the update from GitHub instead.".clone()
+    s.updater.notes = "line1".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Update v0.2.2 available — download from GitHub"
+    assert c.detail == "BloodTerm can't write to its install folder. Download the update from GitHub instead."
+    assert c.primary_label == "Download from GitHub"
+    assert c.primary_id == "settings-update-github"
+    assert c.primary_is_download
+    assert c.secondary_label == ""
+    assert c.preview == ""
+    s.updater.version = ""
+    s.updater.message = ""
+    s.updater.detail = "fallback detail".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Manual update"
+    assert c.detail == "fallback detail"
+
+    // Error with message and with empty message fallback.
+    s.updater.phase = REP_UPD_ERROR
+    s.updater.message = "Couldn't reach GitHub. Check your connection.".clone()
+    let c = rep_upd_card(s)
+    assert c.title == "Update check failed"
+    assert c.detail == "Couldn't reach GitHub. Check your connection."
+    assert c.primary_label == "Check for updates"
+    assert c.primary_id == "settings-update-now"
+    assert c.primary_enabled
+    s.updater.message = ""
+    let c = rep_upd_card(s)
+    assert c.detail == "Couldn't check for updates right now."
+}
+
+// ---------------------------------------------------------------------------
+// Strip, session count, lock/boot state helpers and settings toggles
+// ---------------------------------------------------------------------------
+test "rep updater: strip visibility, restart block reasons and session count" {
+    let s = new_rep_state()
+    s.demo = false
+    s.mode = .Unlocked
+    s.updater.phase = REP_UPD_READY
+    assert rep_upd_strip_visible(s)
+    assert rep_upd_strip_h(s) == 32.0
+    s.updater.strip_dismissed = true
+    assert !rep_upd_strip_visible(s)
+    assert rep_upd_strip_h(s) == 0.0
+    s.updater.strip_dismissed = false
+    s.overlay = .Settings
+    assert !rep_upd_strip_visible(s)
+    s.overlay = .None
+    s.mode = .Locked
+    assert !rep_upd_strip_visible(s)
+    s.mode = .Unlocked
+    s.demo = true
+    assert !rep_upd_strip_visible(s)
+    s.demo = false
+    s.updater.phase = REP_UPD_AVAILABLE
+    assert !rep_upd_strip_visible(s)
+
+    // Block reasons: active transfer first, then running op; finished transfers do not block.
+    let b = new_rep_state()
+    b.updater.phase = REP_UPD_READY
+    assert rep_upd_restart_blocked(b).is_empty()
+    b.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_DONE })
+    b.sftp.transfers.push(RepTransfer { id: 2u64, status: REP_XFER_CANCELLED })
+    b.sftp.transfers.push(RepTransfer { id: 3u64, status: REP_XFER_FAILED })
+    assert rep_upd_restart_blocked(b).is_empty()
+    b.updater.running = true
+    assert rep_upd_restart_blocked(b) == "Wait for the current operation to finish"
+    b.sftp.transfers.push(RepTransfer { id: 4u64, status: REP_XFER_ACTIVE })
+    assert rep_upd_restart_blocked(b) == "Finish or cancel transfers first"
+    b.sftp.transfers = []
+    b.sftp.transfers.push(RepTransfer { id: 5u64, status: REP_XFER_ACTIVE })
+    b.updater.running = false
+    assert rep_upd_restart_blocked(b) == "Finish or cancel transfers first"
+
+    // Session count: Connected + Connecting + WaitingHostKey count; Disconnected/Failed do not.
+    let c = new_rep_state()
+    assert rep_upd_session_count(c) == 0i64
+    c.tabs.push(RepTab { id: 1u64, status: .Connected })
+    c.tabs.push(RepTab { id: 2u64, status: .Connected })
+    c.tabs.push(RepTab { id: 3u64, status: .Connecting })
+    c.tabs.push(RepTab { id: 4u64, status: .WaitingHostKey })
+    c.tabs.push(RepTab { id: 5u64, status: .Disconnected })
+    c.tabs.push(RepTab { id: 6u64, status: .Failed })
+    assert rep_upd_session_count(c) == 4i64
+}
+
+test "rep updater: boot resets, unlock flag, lock cleanup and settings toggles" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rupt_dir("lock")
+        defer rupt_cleanup(dir.clone())
+
+        // `rep_live_boot_at` resets the updater state (C++ liveBoot).
+        let boot = new_rep_state()
+        boot.updater.phase = REP_UPD_READY
+        boot.updater.version = "0.2.2".clone()
+        boot.updater.strip_dismissed = true
+        boot.updater.running = true
+        rep_live_boot_at(mut boot, dir.clone())
+        assert boot.updater.phase == REP_UPD_IDLE
+        assert boot.updater.version == ""
+        assert !boot.updater.strip_dismissed
+        assert !boot.updater.running
+
+        // `rep_live_enter_unlocked` arms the deferred unlock hook.
+        let s = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s.updater.unlock_pending = false
+        s.updater.auto_check_armed = true
+        rep_live_enter_unlocked(mut s)
+        assert s.updater.unlock_pending
+        assert !s.updater.auto_check_armed
+
+        // Lock cleanup: transient work dropped, Checking/Downloading -> Idle, candidate cleared
+        // unless Available, restart dialog cleared; Ready stays Ready.
+        s.updater.phase = REP_UPD_CHECKING
+        s.updater.message = "busy".clone()
+        s.updater.detail = "detail".clone()
+        s.updater.running = true
+        s.updater.pending_op = REP_UPD_OP_CHECK_MANUAL
+        s.updater.open_url_pending = true
+        s.updater.restart_confirm = true
+        s.updater.pending_sessions = 2i64
+        s.updater.candidate = Option.Some(rupt_candidate())
+        rep_live_lock_vault(mut s)
+        assert s.mode is .Locked
+        assert s.updater.phase == REP_UPD_IDLE
+        assert s.updater.message == ""
+        assert s.updater.detail == ""
+        assert !s.updater.running
+        assert s.updater.pending_op == REP_UPD_OP_NONE
+        assert !s.updater.open_url_pending
+        assert !s.updater.unlock_pending
+        assert !s.updater.auto_check_armed
+        assert !s.updater.restart_confirm
+        assert s.updater.pending_sessions == 0i64
+        assert s.updater.candidate.is_none()
+
+        // Available survives lock with its candidate; Ready survives lock as Ready.
+        let s2 = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s2.updater.phase = REP_UPD_AVAILABLE
+        s2.updater.candidate = Option.Some(rupt_candidate())
+        rep_live_lock_vault(mut s2)
+        assert s2.updater.phase == REP_UPD_AVAILABLE
+        assert s2.updater.candidate.is_some()
+        let s3 = rupt_live_state(dir.clone(), rupt_old_exe().view_of())?
+        s3.updater.phase = REP_UPD_READY
+        s3.updater.version = "0.2.2".clone()
+        s3.updater.candidate = Option.Some(rupt_candidate())
+        rep_live_lock_vault(mut s3)
+        assert s3.updater.phase == REP_UPD_READY
+        assert s3.updater.candidate.is_none()
+
+        // Existing updater switches: live-only in `rep_cmd_settings` (demo ignores them).
+        let live = new_rep_state()
+        live.demo = false
+        live.overlay = .Settings
+        assert rep_cmd_settings(mut live, "settings-check-updates")
+        assert !live.settings.check_updates_on_startup
+        assert rep_cmd_settings(mut live, "settings-auto-download")
+        assert !live.settings.auto_download_updates
+        assert rep_cmd_settings(mut live, "settings-check-updates")
+        assert live.settings.check_updates_on_startup
+        let demo = new_rep_state()
+        demo.demo = true
+        demo.overlay = .Settings
+        assert !rep_cmd_settings(mut demo, "settings-check-updates")
+        assert demo.settings.check_updates_on_startup
+        assert !rep_cmd_settings(mut demo, "settings-auto-download")
+        assert demo.settings.auto_download_updates
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless render sanity: update strip, restart confirm modal, Settings → Updates card
+// ---------------------------------------------------------------------------
+test "rep updater: strip, confirm and settings card render in a headless scene" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.updater.phase = REP_UPD_READY
+        s.updater.version = "0.2.2".clone()
+        s.updater.notes = "line1\nline2".clone()
+        s.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+        let w = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)
+        w.prefer(ui.MotionPref.Instant)
+
+        // Ready + not dismissed: the 32 px strip is presented with its three action buttons.
+        rupt_sc_step(mut w, s, mut sh, text)
+        let strip_h = match w.rect_of(rupt_id_strip()) {
+            .Some(r) => r.h
+            .None => -1.0
+        }
+        assert strip_h == 32.0
+        assert rupt_id_present(w, rupt_id_strip().child("upd-strip-row").child("update:restart"))
+        assert rupt_id_present(w, rupt_id_strip().child("upd-strip-row").child("update:later"))
+        assert rupt_id_present(w, rupt_id_strip().child("upd-strip-row").child("update:notes"))
+
+        // Blocked (active transfer): strip still renders; Restart now is disabled (no hit/click).
+        s.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
+        rupt_sc_step(mut w, s, mut sh, text)
+        assert rupt_id_present(w, rupt_id_strip())
+        s.sftp.transfers = []
+
+        // "Later" hides the strip for the session; phase stays Ready.
+        s.updater.strip_dismissed = true
+        rupt_sc_step(mut w, s, mut sh, text)
+        assert !rupt_id_present(w, rupt_id_strip())
+        s.updater.strip_dismissed = false
+
+        // Not Ready -> no strip.
+        s.updater.phase = REP_UPD_AVAILABLE
+        rupt_sc_step(mut w, s, mut sh, text)
+        assert !rupt_id_present(w, rupt_id_strip())
+
+        // Demo scenes never render the strip even if the state says Ready.
+        let d = new_rep_state()
+        apply_scene(mut d, "workspace")
+        d.updater.phase = REP_UPD_READY
+        d.updater.version = "0.2.2".clone()
+        rupt_sc_step(mut w, d, mut sh, text)
+        assert !rupt_id_present(w, rupt_id_strip())
+
+        // Settings → Updates card renders in live mode with its primary action.
+        let ls = new_rep_state()
+        ls.demo = false
+        ls.mode = .Unlocked
+        ls.overlay = .Settings
+        ls.updater.phase = REP_UPD_AVAILABLE
+        ls.updater.version = "0.2.2".clone()
+        ls.updater.notes = "line1\nline2".clone()
+        ls.updater.html_url = "https://github.com/systemEDOM/bloodterm/releases/tag/v0.2.2".clone()
+        ls.updater.candidate = Option.Some(rupt_candidate())
+        rupt_sc_step(mut w, ls, mut sh, text)
+        assert rupt_id_present(w, rupt_id_settings_card())
+        assert rupt_id_present(w, rupt_id_settings_card().child("upd-body").child("upd-actions").child("upd-primary"))
+        // Every phase renders without trapping (Checking / UpToDate / Downloading / Ready /
+        // ManualDownload / Error) and Ready's blocked detail still renders.
+        for ph in [REP_UPD_CHECKING, REP_UPD_UP_TO_DATE, REP_UPD_DOWNLOADING, REP_UPD_READY, REP_UPD_MANUAL, REP_UPD_ERROR] {
+            ls.updater.phase = ph.clone()
+            ls.updater.message = "example message".clone()
+            rupt_sc_step(mut w, ls, mut sh, text)
+            assert rupt_id_present(w, rupt_id_settings_card())
+        }
+        ls.updater.phase = REP_UPD_READY
+        ls.updater.message = ""
+        ls.sftp.transfers.push(RepTransfer { id: 1u64, status: REP_XFER_ACTIVE })
+        rupt_sc_step(mut w, ls, mut sh, text)
+        assert rupt_id_present(w, rupt_id_settings_card())
+
+        // Demo settings scene keeps no Updates card (snapshot layout unchanged).
+        let ds = new_rep_state()
+        apply_scene(mut ds, "settings")
+        assert ds.overlay is .Settings
+        rupt_sc_step(mut w, ds, mut sh, text)
+        assert !rupt_id_present(w, rupt_id_settings_card())
+
+        // Restart confirm modal renders above the shell and Escape cancels it (real key routing).
+        let c = rupt_live_state("C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rupd-render-${bloodterm.model.now_millis()}", rupt_old_exe().view_of())?
+        defer rupt_cleanup(c.data_dir.clone())
+        c.updater.phase = REP_UPD_READY
+        c.updater.version = "0.2.2".clone()
+        c.updater.restart_confirm = true
+        c.updater.pending_sessions = 2i64
+        let cw = ui.Scene.open<RepMsg>(64u64, 1280.0, 800.0)
+        cw.prefer(ui.MotionPref.Instant)
+        rupt_sc_step(mut cw, c, mut sh, text)
+        assert rupt_id_present(cw, rupt_id_confirm())
+        assert rupt_id_present(cw, rupt_id_confirm().child("rep-upd-confirm-layer").child("rep-upd-confirm-anchor").child("update-confirm-dialog").child("upd-confirm-surface").child("upd-confirm-content").child("upd-confirm-actions").child("upd-confirm-restart"))
+        cw.input_with(mut c, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rupt_sc_draw, rupt_sc_on)
+        assert !c.updater.restart_confirm
+        assert c.updater.pending_sessions == 0i64
+        assert !c.quit
+        assert c.mode is .Unlocked
+        rupt_sc_step(mut cw, c, mut sh, text)
+        assert !rupt_id_present(cw, rupt_id_confirm())
+
+        // Escape priority (app_qt.h): with Settings open too, the first Escape cancels the
+        // restart confirmation (topmost modal) and leaves the overlay open; the second closes it.
+        c.overlay = .Settings
+        c.updater.restart_confirm = true
+        c.updater.pending_sessions = 1i64
+        rupt_sc_step(mut cw, c, mut sh, text)
+        assert rupt_id_present(cw, rupt_id_confirm())
+        assert rupt_id_present(cw, rupt_id_settings_card())
+        cw.input_with(mut c, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rupt_sc_draw, rupt_sc_on)
+        assert !c.updater.restart_confirm
+        assert c.updater.pending_sessions == 0i64
+        assert c.overlay is .Settings
+        rupt_sc_step(mut cw, c, mut sh, text)
+        assert !rupt_id_present(cw, rupt_id_confirm())
+        assert rupt_id_present(cw, rupt_id_settings_card())
+        cw.input_with(mut c, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rupt_sc_draw, rupt_sc_on)
+        assert c.overlay is .None
+    }
+}

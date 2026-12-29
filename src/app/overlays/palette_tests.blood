@@ -1,0 +1,481 @@
+/// Phase 2 tests: palette results API + commands, `.Edit` field-id map, clipboard FFI roundtrip.
+namespace bloodterm
+
+fn rep_p_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+// ---------------------------------------------------------------------------
+// Palette result engine
+// ---------------------------------------------------------------------------
+test "rep palette results engine" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "palette")
+        // Empty query: 9 demo hosts + 9 actions, hosts first.
+        let all = rep_palette_results(s)
+        assert all.len() == 18u64
+        // Dark-only: the theme-toggle action is gone; slugs index the remaining 9 actions.
+        assert REP_PAL_ACTION_COUNT == 9u64
+        assert rep_pal_action_index("toggle-theme") == -1i64
+        assert rep_pal_action_index("lock") == 7i64
+        assert rep_pal_action_index("settings") == 8i64
+        let h0 = all[0u64].clone()
+        assert h0.kind == REP_PAL_HOST
+        assert h0.section == "Hosts"
+        assert h0.title == "prod-web-01"
+        assert h0.detail == "deploy@10.24.8.11 · Production"
+        assert h0.badge == "Host"
+        assert h0.icon == "Server"
+        assert h0.ref_id == "h-prod-web-01"
+        assert h0.action == -1i64
+        assert h0.qc_user == ""
+        assert all[1u64].detail == "deploy@10.24.8.12 · Production"
+        assert all[2u64].title == "prod-db-primary"
+        assert all[2u64].detail == "dba@10.24.9.20:2222 · Production"
+        assert all[4u64].detail == "ops@bastion.eu.cppterm.dev · Infrastructure"
+        assert all[8u64].title == "pi-lab"
+        assert all[8u64].detail == "pi@192.168.1.42 · Personal"
+        // Actions: fixed order 0..9 with titles/details/icons.
+        let a0 = all[9u64].clone()
+        assert a0.kind == REP_PAL_ACTION
+        assert a0.section == "Actions"
+        assert a0.title == "New host"
+        assert a0.detail == "Add an SSH host to the sidebar"
+        assert a0.badge == "Action"
+        assert a0.icon == "Plus"
+        assert a0.action == 0i64
+        assert a0.ref_id == ""
+        assert all[10u64].title == "Open keychain"
+        assert all[10u64].icon == "Key"
+        assert all[10u64].action == 1i64
+        assert all[11u64].title == "Known hosts"
+        assert all[11u64].icon == "ShieldCheck"
+        assert all[12u64].title == "Open snippets"
+        assert all[12u64].icon == "Snippets"
+        assert all[13u64].title == "Port forwarding"
+        assert all[13u64].icon == "Forward"
+        assert all[14u64].title == "Browse files (SFTP)"
+        assert all[14u64].icon == "Folder"
+        assert all[15u64].title == "Import or export"
+        assert all[15u64].icon == "Transfer"
+        assert all[15u64].action == 6i64
+        assert all[16u64].title == "Lock vault"
+        assert all[16u64].detail == "Close sessions and seal the vault"
+        assert all[16u64].icon == "Lock"
+        assert all[16u64].action == 7i64
+        assert all[17u64].title == "Settings"
+        assert all[17u64].detail == "Appearance, terminal and security"
+        assert all[17u64].icon == "Sliders"
+        assert all[17u64].action == 8i64
+        // No palette action toggles the theme any more.
+        let a_i = 0u64
+        while a_i < all.len() {
+            assert !all[a_i].title.contains("theme")
+            a_i += 1u64
+        }
+
+        // palette-connect: query "deploy@10.24.8.11" -> single quick-connect row.
+        apply_scene(mut s, "palette-connect")
+        let qc = rep_palette_results(s)
+        assert qc.len() == 1u64
+        assert qc[0u64].kind == REP_PAL_QUICK
+        assert qc[0u64].section == "Quick connect"
+        assert qc[0u64].title == "Connect once to deploy@10.24.8.11:22"
+        assert qc[0u64].detail == "One-off session — not saved to your hosts"
+        assert qc[0u64].badge == "Connect once"
+        assert qc[0u64].icon == "Bolt"
+        assert qc[0u64].qc_user == "deploy"
+        assert qc[0u64].qc_host == "10.24.8.11"
+        assert qc[0u64].qc_port == 22u16
+        assert qc[0u64].action == -1i64
+
+        // Host filtering: "prod" matches the three Production hosts (label/group).
+        apply_scene(mut s, "palette")
+        rep_edit(mut s, "palette-query", "prod")
+        let prod = rep_palette_results(s)
+        assert prod.len() == 3u64
+        assert prod[0u64].title == "prod-web-01"
+        assert prod[1u64].title == "prod-web-02"
+        assert prod[2u64].title == "prod-db-primary"
+        // Snippet match while searching (never on empty query).
+        rep_edit(mut s, "palette-query", "disk")
+        let disk = rep_palette_results(s)
+        assert disk.len() == 1u64
+        assert disk[0u64].kind == REP_PAL_SNIPPET
+        assert disk[0u64].section == "Snippets"
+        assert disk[0u64].title == "Disk usage by directory"
+        assert disk[0u64].detail == "du -xh --max-depth=1 / | sort -rh | head -20"
+        assert disk[0u64].badge == "Snippet"
+        assert disk[0u64].icon == "Snippets"
+        assert disk[0u64].ref_id == "sn-du"
+        // Action filtering (title/detail, case-insensitive).
+        rep_edit(mut s, "palette-query", "sftp")
+        let sf = rep_palette_results(s)
+        assert sf.len() == 1u64
+        assert sf[0u64].kind == REP_PAL_ACTION
+        assert sf[0u64].action == 5i64
+        rep_edit(mut s, "palette-query", "SSH")
+        let ssh = rep_palette_results(s)
+        assert ssh.len() == 3u64
+        assert ssh[0u64].kind == REP_PAL_SNIPPET
+        assert ssh[0u64].title == "Active SSH sessions"
+        assert ssh[1u64].kind == REP_PAL_ACTION
+        assert ssh[1u64].title == "New host"
+        assert ssh[2u64].kind == REP_PAL_ACTION
+        assert ssh[2u64].title == "Open keychain"
+        rep_edit(mut s, "palette-query", "  disk  ")
+        assert rep_palette_results(s).len() == 1u64
+        rep_edit(mut s, "palette-query", "zzzz")
+        assert rep_palette_results(s).len() == 0u64
+        rep_edit(mut s, "palette-query", "deploy@")
+        assert rep_palette_results(s).len() == 0u64
+        // Quick connect + host haystack: "u@h:2222" parses to a single quick-connect row.
+        rep_edit(mut s, "palette-query", "u@h:2222")
+        let q2 = rep_palette_results(s)
+        assert q2.len() == 1u64
+        assert q2[0u64].kind == REP_PAL_QUICK
+        assert q2[0u64].qc_user == "u"
+        assert q2[0u64].qc_host == "h"
+        assert q2[0u64].qc_port == 2222u16
+        // Empty demo data still yields the 9 actions on an empty query.
+        apply_scene(mut s, "empty-hosts")
+        let eh = rep_palette_results(s)
+        assert eh.len() == 9u64
+        assert eh[0u64].kind == REP_PAL_ACTION
+    }
+}
+
+test "rep quick connect parse" {
+    let a = rep_parse_quick_connect("")
+    assert a.ok == false
+    let b = rep_parse_quick_connect("deploy")
+    assert b.ok == false
+    let c = rep_parse_quick_connect("deploy@host")
+    assert c.ok
+    assert c.user == "deploy"
+    assert c.host == "host"
+    assert c.port == 22u16
+    let d = rep_parse_quick_connect("  ops@10.24.8.11:2200  ")
+    assert d.ok
+    assert d.user == "ops"
+    assert d.host == "10.24.8.11"
+    assert d.port == 2200u16
+    assert rep_parse_quick_connect("u@h:0").ok == false
+    assert rep_parse_quick_connect("u@h:65536").ok == false
+    assert rep_parse_quick_connect("u@h:abc").ok == false
+    assert rep_parse_quick_connect("@h").ok == false
+    assert rep_parse_quick_connect("u@").ok == false
+    // The user part is trimmed before the whitespace check (C++ trimWs first), rest is not.
+    let sp = rep_parse_quick_connect("u @h")
+    assert sp.ok
+    assert sp.user == "u"
+    assert sp.host == "h"
+    assert rep_parse_quick_connect("u@ a").ok == false
+    assert rep_parse_quick_connect("u@a b").ok == false
+    assert rep_parse_quick_connect("u@h:").ok == false
+    // Bracketed IPv6 literals.
+    let v6 = rep_parse_quick_connect("u@[::1]:2200")
+    assert v6.ok
+    assert v6.user == "u"
+    assert v6.host == "::1"
+    assert v6.port == 2200u16
+    let v6b = rep_parse_quick_connect("u@[fe80::1]")
+    assert v6b.ok
+    assert v6b.host == "fe80::1"
+    assert v6b.port == 22u16
+    assert rep_parse_quick_connect("u@[::1").ok == false
+    assert rep_parse_quick_connect("u@[::1]x").ok == false
+    assert rep_parse_quick_connect("u@[::1]:").ok == false
+    assert rep_parse_quick_connect("u@[]").ok == false
+}
+
+// ---------------------------------------------------------------------------
+// Palette commands
+// ---------------------------------------------------------------------------
+test "rep palette navigation and run" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "palette")
+        assert s.palette.selected == 0i64
+        rep_p_cmd(mut s, "palette:panel")
+        assert s.overlay is .Palette
+        // Up/down wrap over 18 results.
+        rep_p_cmd(mut s, "palette:up")
+        assert s.palette.selected == 17i64
+        rep_p_cmd(mut s, "palette:up")
+        assert s.palette.selected == 16i64
+        rep_p_cmd(mut s, "palette:down")
+        assert s.palette.selected == 17i64
+        rep_p_cmd(mut s, "palette:down")
+        assert s.palette.selected == 0i64
+        rep_p_cmd(mut s, "palette:down")
+        assert s.palette.selected == 1i64
+        rep_p_cmd(mut s, "palette:clear")
+        assert s.palette.query == ""
+        assert s.palette.selected == 0i64
+        // Zero-result query keeps selection at 0.
+        rep_edit(mut s, "palette-query", "zzzz")
+        rep_p_cmd(mut s, "palette:up")
+        assert s.palette.selected == 0i64
+        rep_p_cmd(mut s, "palette:down")
+        assert s.palette.selected == 0i64
+        // Single-result query.
+        rep_edit(mut s, "palette-query", "disk")
+        rep_p_cmd(mut s, "palette:up")
+        assert s.palette.selected == 0i64
+        // Item out of range is ignored.
+        rep_p_cmd(mut s, "palette:item:99")
+        assert s.overlay is .Palette
+        assert s.tabs.len() == 1u64
+        // Item 0 (snippet) opens the snippets overlay on sn-du.
+        rep_p_cmd(mut s, "palette:item:0")
+        assert s.overlay is .Snippets
+        assert s.snippet.editing_id == "sn-du"
+        assert s.overlay_return == "tool-snippets"
+        assert s.palette.query == ""
+        assert s.palette.selected == 0i64
+        // Quick connect via Enter (palette:run) for an existing demo host activates its tab.
+        apply_scene(mut s, "palette-connect")
+        rep_p_cmd(mut s, "palette:run")
+        assert s.overlay is .None
+        assert s.palette.query == ""
+        assert s.palette.selected == 0i64
+        assert s.tabs.len() == 1u64
+        assert s.active_tab == 1i64
+        assert s.tabs[0u64].label == "prod-web-01"
+        // Quick connect with user + non-default port via submit:palette-query opens ephemeral tab.
+        apply_scene(mut s, "palette")
+        rep_edit(mut s, "palette-query", "zzz@box:2200")
+        rep_p_cmd(mut s, "submit:palette-query")
+        assert s.tabs.len() == 2u64
+        assert s.tabs[1u64].label == "box"
+        assert s.tabs[1u64].host_id == ""
+        assert s.tabs[1u64].username == "zzz"
+        assert s.tabs[1u64].port == 2200u16
+        assert s.tabs[1u64].status is .Connected
+        assert s.overlay is .None
+        assert s.active_tab == s.tabs[1u64].id.to_i64()
+        assert s.focused_terminal == s.tabs[1u64].id
+        // Host result run: query "prod" -> item 1 is prod-web-02 (known host -> new tab).
+        apply_scene(mut s, "palette")
+        rep_edit(mut s, "palette-query", "prod")
+        rep_p_cmd(mut s, "palette:item:1")
+        assert s.overlay is .None
+        assert s.palette.query == ""
+        assert s.tabs.len() == 2u64
+        assert s.tabs[1u64].label == "prod-web-02"
+        assert s.tabs[1u64].status is .Connected
+        assert s.active_tab == s.tabs[1u64].id.to_i64()
+        // Host result for an unknown host key (metrics-01) opens the TOFU modal instead.
+        apply_scene(mut s, "palette")
+        rep_edit(mut s, "palette-query", "metrics")
+        rep_p_cmd(mut s, "palette:run")
+        assert s.overlay is .HostKey
+        assert s.host_key.host_label == "metrics-01"
+        assert s.tabs.len() == 1u64
+    }
+}
+
+test "rep palette actions" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        // 0: New host
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:new-host")
+        assert s.overlay is .HostEditor
+        assert s.host_form.editing_id == ""
+        assert s.overlay_return == "search-trigger"
+        assert s.palette.query == ""
+        // 1: Open keychain
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:keychain")
+        assert s.overlay is .Keychain
+        assert s.keychain.selected == "k-prod"
+        assert s.overlay_return == "tool-keys"
+        // 2: Known hosts
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:known-hosts")
+        assert s.overlay is .KnownHosts
+        assert s.overlay_return == "tool-known-hosts"
+        // 3: Open snippets (blank new form)
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:snippets")
+        assert s.overlay is .Snippets
+        assert s.snippet.editing_id == ""
+        assert s.snippet.name == ""
+        assert s.overlay_return == "tool-snippets"
+        // 4: Port forwarding
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:forwarding")
+        assert s.overlay is .Forwarding
+        assert s.fwd.form_open == false
+        assert s.overlay_return == "tool-forwards"
+        // 5: Browse files (SFTP) loads the demo tree when empty.
+        apply_scene(mut s, "palette")
+        assert s.sftp.local_dirs.is_empty()
+        rep_p_cmd(mut s, "palette:act:sftp")
+        assert s.overlay is .None
+        assert s.view is .Sftp
+        assert s.files_dock == false
+        assert !s.sftp.local_dirs.is_empty()
+        assert s.sftp.local_path.len() == 3u64
+        assert s.sftp.remote_path.len() == 2u64
+        assert s.sftp.remote_sel == "deploy.sh"
+        // 6: Import or export (Export tab)
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:transfer")
+        assert s.overlay is .ImportExport
+        assert s.ie.tab == 0u8
+        assert s.overlay_return == "tool-transfer"
+        // 7: Lock vault
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:lock")
+        assert s.mode is .Locked
+        assert s.overlay is .None
+        assert s.tabs.len() == 0u64
+        // 8: Settings
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:settings")
+        assert s.overlay is .Settings
+        assert s.overlay_return == "tool-settings"
+        // Unknown action slug is ignored.
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:bogus")
+        assert s.overlay is .Palette
+        // The removed toggle-theme action slug is unknown: ignored, theme stays dark, no toast.
+        apply_scene(mut s, "palette")
+        rep_p_cmd(mut s, "palette:act:toggle-theme")
+        assert s.overlay is .Palette
+        assert s.settings.theme == "dark"
+        assert s.toasts.len() == 0u64
+        // Filtered action picked with Enter: query "Settings" -> only action 8.
+        apply_scene(mut s, "palette")
+        rep_edit(mut s, "palette-query", "Settings")
+        assert rep_palette_results(s).len() == 1u64
+        rep_p_cmd(mut s, "palette:run")
+        assert s.overlay is .Settings
+        assert s.palette.query == ""
+        assert s.palette.selected == 0i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `.Edit` field id map
+// ---------------------------------------------------------------------------
+test "rep edit field ids" {
+    let s = new_rep_state()
+    rep_edit(mut s, "onboarding-pw", "alpha")
+    rep_edit(mut s, "onboarding-pw2", "beta")
+    rep_edit(mut s, "locked-pw", "gamma")
+    assert s.onb_pw == "alpha"
+    assert s.onb_pw2 == "beta"
+    assert s.locked_pw == "gamma"
+    rep_edit(mut s, "palette-query", "prod")
+    assert s.palette.query == "prod"
+    assert s.palette.selected == 0i64
+    // Host editor fields + error clearing.
+    s.host_form.err_label = "e".clone()
+    s.host_form.err_hostname = "e".clone()
+    s.host_form.err_port = "e".clone()
+    s.host_form.err_username = "e".clone()
+    s.host_form.group_error = "e".clone()
+    rep_edit(mut s, "host-editor:label", "lbl")
+    assert s.host_form.label == "lbl"
+    assert s.host_form.err_label == ""
+    assert s.host_form.err_hostname == "e"
+    rep_edit(mut s, "host-editor:hostname", "host")
+    assert s.host_form.hostname == "host"
+    assert s.host_form.err_hostname == ""
+    rep_edit(mut s, "host-editor:port", "2222")
+    assert s.host_form.port == "2222"
+    assert s.host_form.err_port == ""
+    rep_edit(mut s, "host-editor:username", "user")
+    assert s.host_form.username == "user"
+    assert s.host_form.err_username == ""
+    rep_edit(mut s, "host-editor:password", "pw")
+    assert s.host_form.password == "pw"
+    rep_edit(mut s, "host-editor:tags", "a, b")
+    assert s.host_form.tags == "a, b"
+    rep_edit(mut s, "host-editor:notes", "notes")
+    assert s.host_form.notes == "notes"
+    rep_edit(mut s, "host-editor:new-group", "New group")
+    assert s.host_form.new_group == "New group"
+    assert s.host_form.group_error == ""
+    // Keychain fields.
+    rep_edit(mut s, "keychain:name", "my-key")
+    rep_edit(mut s, "keychain:passphrase", "pass")
+    assert s.keychain.name == "my-key"
+    assert s.keychain.passphrase == "pass"
+    // Snippet fields.
+    rep_edit(mut s, "snippets:name", "sn")
+    rep_edit(mut s, "snippets:command", "uptime")
+    rep_edit(mut s, "snippets:description", "desc")
+    assert s.snippet.name == "sn"
+    assert s.snippet.command == "uptime"
+    assert s.snippet.description == "desc"
+    // Forwarding fields.
+    rep_edit(mut s, "fwd:name", "rule")
+    rep_edit(mut s, "fwd:bind-host", "0.0.0.0")
+    rep_edit(mut s, "fwd:bind-port", "9000")
+    rep_edit(mut s, "fwd:target-host", "db.local")
+    rep_edit(mut s, "fwd:target-port", "5432")
+    assert s.fwd.name == "rule"
+    assert s.fwd.bind_host == "0.0.0.0"
+    assert s.fwd.bind_port == "9000"
+    assert s.fwd.target_host == "db.local"
+    assert s.fwd.target_port == "5432"
+    // Import/export fields.
+    rep_edit(mut s, "ie:export-name", "x.bloodterm")
+    rep_edit(mut s, "ie:export-pw", "pw1")
+    rep_edit(mut s, "ie:export-pw2", "pw2")
+    rep_edit(mut s, "ie:import-pw", "demo")
+    assert s.ie.export_name == "x.bloodterm"
+    assert s.ie.export_pw == "pw1"
+    assert s.ie.export_pw2 == "pw2"
+    assert s.ie.import_pw == "demo"
+    // Unknown field ids are ignored.
+    rep_edit(mut s, "no-such:field", "zzz")
+    assert s.host_form.label == "lbl"
+    assert s.ie.export_name == "x.bloodterm"
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard FFI roundtrip (single test; restores the previous text when readable)
+// ---------------------------------------------------------------------------
+test "rep clipboard roundtrip" {
+    provide { bloodterm.WinSys } {
+        let prior = rep_clipboard_get()
+        let text = "BloodTerm clipboard — roundtrip ✓"
+        assert rep_clipboard_set(text)
+        assert rep_clipboard_get() == text
+        let multi = "line one\nline two\ttab"
+        assert rep_clipboard_set(multi)
+        assert rep_clipboard_get() == multi
+        assert rep_clipboard_set("")
+        assert rep_clipboard_get() == ""
+        // > 64 KiB exercises the 1 MiB retry path in rep_clipboard_get.
+        let b = std.text.Builder.new()
+        let i = 0u64
+        while i < 7000u64 {
+            b.push_str("0123456789")
+            i += 1u64
+        }
+        let big = b.finish()
+        assert big.len() == 70000u64
+        assert rep_clipboard_set(big.clone())
+        let got = rep_clipboard_get()
+        assert got.len() == 70000u64
+        assert got == big
+        // Restore the previous clipboard text when there was one.
+        if !prior.is_empty() {
+            let _ = rep_clipboard_set(prior)
+        }
+    }
+}

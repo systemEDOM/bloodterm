@@ -1,0 +1,230 @@
+/// Export v1 roundtrip tests: encrypted envelope (fields, exact AAD, independent decrypt,
+/// wrong-password/tamper rejection, fresh salt/nonce) and empty-vault roundtrip (plain +
+/// encrypted, locked session refusal). Shared fixture helpers (`ex_test_seed`, `ex_test_dir`,
+/// `ex_test_read_result`, ...) live in `build_tests.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+fn ex_test_json(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text.trim().clone())) {
+        .Ok(v) => v
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+fn ex_test_has_field(obj: std.json.Value, key: str) -> bool {
+    match ex_json_field(obj, key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Replaces the first base64 character with a different valid base64 character.
+fn ex_test_flip_first(b64: str) -> str {
+    if b64.is_empty() {
+        return "".clone()
+    }
+    let first = b64[0u64..1u64].clone()
+    let repl = if first == "A" {
+        "B".clone()
+    } else {
+        "A".clone()
+    }
+    "${repl}${b64[1u64..].clone()}"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "export v1 encrypted envelope: fields, AAD, decrypt, tamper and random salt/nonce" {
+  provide { std.sys.Host } {
+    let dir = ex_test_dir("enc")
+    defer ex_test_cleanup(dir.clone())
+    let s = create_vault(dir.clone(), EX_TEST_VAULT_PW)?
+    let _fx = ex_test_seed(s, dir.clone())?
+    let vid = s.vault_id.clone()
+    let dek = s.dek
+    let data_json = rep_export_data_json(rep_export_collect(dir.clone(), vid.clone(), dek)?)
+
+    let enc = rep_export_build(dir.clone(), vid.clone(), dek, false, EX_TEST_EXPORT_PW)?
+    let enc2 = rep_export_build(dir.clone(), vid.clone(), dek, false, EX_TEST_EXPORT_PW)?
+
+    // ---- raw envelope: fields, constants, sorted key order ----
+    let root = ex_test_json(enc.clone())
+    assert root.is_object()
+    assert !ex_test_has_field(root.clone(), "data")
+    assert ex_req_str_field(root.clone(), "format", "test")? == "rustyterm-export"
+    assert ex_req_int_field(root.clone(), "version", "test", -1i64, 100i64)? == 1i64
+    assert ex_req_bool_field(root.clone(), "encrypted", "test")?
+
+    let kdf = ex_obj_field(root.clone(), "kdf", "test")?
+    assert ex_req_str_field(kdf.clone(), "algorithm", "kdf")? == "argon2id"
+    assert ex_req_int_field(kdf.clone(), "memory_kib", "kdf", 0i64, 4294967295i64)? == 65536i64
+    assert ex_req_int_field(kdf.clone(), "iterations", "kdf", 0i64, 4294967295i64)? == 3i64
+    assert ex_req_int_field(kdf.clone(), "parallelism", "kdf", 0i64, 4294967295i64)? == 1i64
+    let salt_b64 = ex_req_str_field(kdf.clone(), "salt", "kdf")?
+
+    let cipher = ex_obj_field(root.clone(), "cipher", "test")?
+    assert ex_req_str_field(cipher.clone(), "algorithm", "cipher")? == "xchacha20poly1305"
+    let nonce_b64 = ex_req_str_field(root.clone(), "nonce", "test")?
+    let ct_b64 = ex_req_str_field(root.clone(), "ciphertext", "test")?
+
+    // Base64 rules: standard, padded; salt 16 bytes (24 chars), nonce 24 bytes (32 chars).
+    let salt = bloodterm.crypto.b64_decode(salt_b64.clone())?
+    let nonce_vec = bloodterm.crypto.b64_decode(nonce_b64.clone())?
+    let ct = bloodterm.crypto.b64_decode(ct_b64.clone())?
+    assert salt.len() == 16u64
+    assert nonce_vec.len() == 24u64
+    assert ct.len() >= 16u64
+    assert salt_b64.len() == 24u64
+    assert salt_b64.ends_with("==")
+    assert nonce_b64.len() == 32u64
+    assert !nonce_b64.contains("=")
+
+    // Exact compact serialization (sorted keys at every level).
+    let exp_env = "{\"cipher\":{\"algorithm\":\"xchacha20poly1305\"},\"ciphertext\":\"${ct_b64}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt_b64}\"},\"nonce\":\"${nonce_b64}\",\"version\":1}"
+    assert enc == exp_env
+
+    // ---- AAD ----
+    let aad = rep_export_aad(65536u32, 3u32, 1u32, salt_b64.clone(), nonce_b64.clone())
+    assert aad == "rustyterm-export|1|argon2id|65536|3|1|${salt_b64}|xchacha20poly1305|${nonce_b64}"
+    assert aad == rep_export_aad(
+        EXPORT_MEMORY_KIB,
+        EXPORT_ITERATIONS,
+        EXPORT_PARALLELISM,
+        salt_b64.clone(),
+        nonce_b64.clone(),
+    )
+    assert aad.starts_with("rustyterm-export|1|argon2id|65536|3|1|")
+    assert aad.ends_with("|xchacha20poly1305|${nonce_b64}")
+
+    // ---- independent decrypt with the crypto primitives ----
+    let key = bloodterm.crypto.derive_key(
+        EX_TEST_EXPORT_PW,
+        salt.view_of(),
+        65536u32,
+        3u32,
+        1u32,
+    )?
+    let aad_bytes = std.bytes.of_str(aad)
+    let pt = bloodterm.crypto.xopen(
+        key,
+        ex_fixed24(nonce_vec.clone()),
+        aad_bytes.view_of(),
+        ct.view_of(),
+    )?
+    let pt_text = match (try std.text.from_utf8(pt)) {
+        .Ok(t) => t
+        .Err(_) => "".clone()
+    }
+    assert pt_text == data_json
+    // The AAD is really bound: changing it makes the open fail.
+    let bad_aad_bytes = std.bytes.of_str("${aad}x")
+    let aad_fail = try {
+        let _ = bloodterm.crypto.xopen(
+            key,
+            ex_fixed24(nonce_vec.clone()),
+            bad_aad_bytes.view_of(),
+            ct.view_of(),
+        )?
+        false
+    } catch {
+        _ => true
+    }
+    assert aad_fail
+
+    // ---- API roundtrip: same data as the plain payload ----
+    let dec = rep_export_read(enc.clone(), EX_TEST_EXPORT_PW)?
+    assert rep_export_data_json(dec) == data_json
+    assert ex_test_read_result(enc.clone(), EX_TEST_EXPORT_PW) == "ok"
+
+    // ---- wrong password fails cleanly with DecryptionFailed ----
+    assert ex_test_read_result(enc.clone(), "wrong-password-999") == "decrypt"
+
+    // ---- tampering: ciphertext, nonce, salt, KDF parameters ----
+    let flip_ct = ex_test_flip_first(ct_b64.clone())
+    assert flip_ct != ct_b64
+    let tampered_ct = "{\"cipher\":{\"algorithm\":\"xchacha20poly1305\"},\"ciphertext\":\"${flip_ct}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt_b64}\"},\"nonce\":\"${nonce_b64}\",\"version\":1}"
+    assert tampered_ct != enc
+    assert ex_test_read_result(tampered_ct, EX_TEST_EXPORT_PW) == "decrypt"
+
+    let flip_nonce = ex_test_flip_first(nonce_b64.clone())
+    assert flip_nonce != nonce_b64
+    let tampered_nonce = "{\"cipher\":{\"algorithm\":\"xchacha20poly1305\"},\"ciphertext\":\"${ct_b64}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt_b64}\"},\"nonce\":\"${flip_nonce}\",\"version\":1}"
+    assert ex_test_read_result(tampered_nonce, EX_TEST_EXPORT_PW) == "decrypt"
+
+    let flip_salt = ex_test_flip_first(salt_b64.clone())
+    assert flip_salt != salt_b64
+    let tampered_salt = "{\"cipher\":{\"algorithm\":\"xchacha20poly1305\"},\"ciphertext\":\"${ct_b64}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${flip_salt}\"},\"nonce\":\"${nonce_b64}\",\"version\":1}"
+    assert ex_test_read_result(tampered_salt, EX_TEST_EXPORT_PW) == "decrypt"
+
+    // KDF parameters are in the AAD: changing iterations breaks decryption.
+    let tampered_kdf = "{\"cipher\":{\"algorithm\":\"xchacha20poly1305\"},\"ciphertext\":\"${ct_b64}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":{\"algorithm\":\"argon2id\",\"iterations\":4,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt_b64}\"},\"nonce\":\"${nonce_b64}\",\"version\":1}"
+    assert ex_test_read_result(tampered_kdf, EX_TEST_EXPORT_PW) == "decrypt"
+
+    // ---- fresh random salt and nonce on every export ----
+    assert enc2 != enc
+    let root2 = ex_test_json(enc2.clone())
+    let kdf2 = ex_obj_field(root2.clone(), "kdf", "test")?
+    let salt2_b64 = ex_req_str_field(kdf2.clone(), "salt", "kdf")?
+    let nonce2_b64 = ex_req_str_field(root2.clone(), "nonce", "test")?
+    assert salt2_b64 != salt_b64
+    assert nonce2_b64 != nonce_b64
+    let dec2 = rep_export_read(enc2.clone(), EX_TEST_EXPORT_PW)?
+    assert rep_export_data_json(dec2) == data_json
+  }
+}
+
+test "export v1 empty vault roundtrip (plain + encrypted)" {
+  provide { std.sys.Host } {
+    let dir = ex_test_dir("empty")
+    defer ex_test_cleanup(dir.clone())
+    let s = create_vault(dir.clone(), EX_TEST_VAULT_PW)?
+    let vid = s.vault_id.clone()
+    let dek = s.dek
+
+    let empty_data = "{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]}"
+    let plain = rep_export_build(dir.clone(), vid.clone(), dek, true, "")?
+    assert plain == "{\"data\":${empty_data},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+
+    let got = rep_export_read(plain.clone(), "")?
+    assert got.groups.len() == 0u64
+    assert got.hosts.len() == 0u64
+    assert got.ssh_keys.len() == 0u64
+    assert got.known_hosts.len() == 0u64
+    assert got.snippets.len() == 0u64
+    assert got.port_forwards.len() == 0u64
+    assert rep_export_data_json(got) == empty_data
+
+    let enc = rep_export_build(dir.clone(), vid.clone(), dek, false, EX_TEST_EXPORT_PW)?
+    let got_enc = rep_export_read(enc.clone(), EX_TEST_EXPORT_PW)?
+    assert got_enc.groups.len() == 0u64
+    assert got_enc.hosts.len() == 0u64
+    assert got_enc.ssh_keys.len() == 0u64
+    assert got_enc.known_hosts.len() == 0u64
+    assert got_enc.snippets.len() == 0u64
+    assert got_enc.port_forwards.len() == 0u64
+    assert rep_export_data_json(got_enc) == empty_data
+
+    // Wrong password still fails on an empty payload.
+    assert ex_test_read_result(enc, "wrong-password-999") == "decrypt"
+
+    // Locked session wrapper refuses to export.
+    let locked = VaultSession {
+        data_dir: dir.clone(),
+        vault_id: vid.clone(),
+        dek,
+        unlocked: false,
+    }
+    let locked_res = try {
+        let _ = rep_export_build_session(locked, true, "")?
+        "ok".clone()
+    } catch {
+        VaultError.Locked => "locked".clone()
+        _ => "other".clone()
+    }
+    assert locked_res == "locked"
+  }
+}

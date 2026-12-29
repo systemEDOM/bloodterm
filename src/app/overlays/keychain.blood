@@ -1,0 +1,332 @@
+/// Replica overlay command handlers: keychain (used-by, submit form, cmd; keys.cpp:202-259, 714-862).
+namespace bloodterm
+
+// ===========================================================================
+// 3. KEYCHAIN + KNOWN HOSTS (keys.cpp:77-100, 202-259, 714-862)
+// ===========================================================================
+fn rep_hosts_using_key(s: RepState, key_id: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    let i = 0u64
+    while i < s.hosts.len() {
+        if !s.hosts[i].key_id.is_empty() && s.hosts[i].key_id == key_id {
+            labels.push(s.hosts[i].label.clone())
+        }
+        i += 1u64
+    }
+    labels
+}
+
+/// `usedByMessage` (keys.cpp:90-99): `Can't remove <k>. It is used by N host(s): a, b. Change their
+/// authentication first.`
+fn rep_used_by_message(key_name: str, labels: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Can't remove ")
+    b.push_str(key_name)
+    b.push_str(". It is used by ")
+    b.push_u64(labels.len())
+    if labels.len() == 1u64 {
+        b.push_str(" host: ")
+    } else {
+        b.push_str(" hosts: ")
+    }
+    let i = 0u64
+    while i < labels.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(labels[i].clone())
+        i += 1u64
+    }
+    b.push_str(". Change their authentication first.")
+    b.finish()
+}
+
+/// `keychainSubmitForm` (keys.cpp:202-259): demo generates/imports a synthetic key entry. Live
+/// (`liveKeychainSubmit`, live.cpp:1919-1962) only generates real Ed25519 keys in the vault.
+fn rep_keychain_submit_form(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    if !s.demo {
+        // Live clears both error fields before validating (`liveKeychainSubmit`).
+        s.keychain.name_error = ""
+        s.keychain.action_error = ""
+    }
+    let generating = s.keychain.form == 1u8
+    let name = s.keychain.name.trim().clone()
+    if name.is_empty() {
+        s.keychain.name_error = "Give this key a name."
+        return
+    }
+    let i = 0u64
+    while i < s.keys.len() {
+        if rep_ascii_lower(s.keys[i].name.clone()) == rep_ascii_lower(name.clone()) {
+            s.keychain.name_error = "A key with this name already exists."
+            return
+        }
+        i += 1u64
+    }
+    s.keychain.name_error = ""
+    s.keychain.action_error = ""
+    if !s.demo {
+        if !generating {
+            s.keychain.action_error = "Importing existing key files isn't available in this build yet. Generate a new Ed25519 key instead."
+            return
+        }
+        if !s.keychain.passphrase.is_empty() {
+            s.keychain.action_error = "Passphrase-protected generated keys aren't supported in this build yet. Leave the passphrase blank."
+            return
+        }
+        let vs = rep_vault_session(s)
+        let saved = match (try bloodterm.vault.generate_and_save_key(vs, name.clone())) {
+            .Ok(k) => k,
+            .Err(e) => {
+                let info = rep_overlay_vault_error(e)
+                if info.0 {
+                    s.keychain.name_error = info.1
+                } else {
+                    s.keychain.action_error = "Couldn't save the key: ${info.1}"
+                }
+                return
+            }
+        }
+        rep_live_reload(mut s)
+        s.keychain.selected = saved.id.clone()
+        s.keychain.form = 0u8
+        s.keychain.name = ""
+        s.keychain.passphrase = ""
+        s.keychain.key_text = ""
+        s.keychain.import_type = 0u8
+        s.keychain.name_error = ""
+        s.keychain.action_error = ""
+        s.keychain.confirm_remove = false
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Key generated")
+        return
+    }
+    let stamp = rep_now_ms()
+    let prefix = if generating {
+        "gen|"
+    } else {
+        "import|"
+    }
+    let fp = rep_synth_fingerprint("${prefix}${name}|${stamp}")
+    let key_type = ""
+    let pub_key = ""
+    if generating {
+        key_type = "ssh-ed25519"
+        pub_key = rep_synth_public_key("ssh-ed25519", fp.clone(), "${name}@cppterm")
+    } else if s.keychain.import_type == 1u8 {
+        key_type = "ssh-rsa"
+        let raw_fp = rep_synth_fingerprint(fp.clone())
+        let body0 = if raw_fp.starts_with("SHA256:") {
+            let t = raw_fp[7u64..].clone()
+            t
+        } else {
+            raw_fp
+        }
+        let body = if body0.len() > 40u64 {
+            let cut = body0[0u64..40u64].clone()
+            cut
+        } else {
+            body0
+        }
+        pub_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ${body} ${name}@imported"
+    } else {
+        key_type = "ssh-ed25519"
+        pub_key = rep_synth_public_key("ssh-ed25519", fp.clone(), "${name}@imported")
+    }
+    let kid = rep_new_id()
+    s.keys.push(bloodterm.model.SshKey {
+        id: kid.clone(),
+        name: name.clone(),
+        key_type: key_type.clone(),
+        fingerprint_sha256: fp.clone(),
+        public_key: pub_key.clone(),
+        has_passphrase: !s.keychain.passphrase.is_empty(),
+        created_at: stamp,
+        updated_at: stamp,
+    })
+    s.keychain.selected = kid
+    s.keychain.form = 0u8
+    s.keychain.passphrase = ""
+    s.keychain.key_text = ""
+    s.keychain.import_type = 0u8
+    s.keychain.name_error = ""
+    s.keychain.action_error = ""
+    s.keychain.confirm_remove = false
+    if generating {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Key generated")
+    } else {
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Key imported")
+    }
+}
+
+fn rep_cmd_keychain(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "keychain:dialog" {
+        return true
+    }
+    if id == "key-form:generate" || id == "key-form:import" {
+        s.keychain.form = if id == "key-form:generate" {
+            1u8
+        } else {
+            2u8
+        }
+        s.keychain.name = ""
+        s.keychain.passphrase = ""
+        s.keychain.key_text = ""
+        s.keychain.import_type = 0u8
+        s.keychain.name_error = ""
+        s.keychain.action_error = ""
+        s.keychain.confirm_remove = false
+        return true
+    }
+    if id.starts_with("key-import-type:") {
+        let idx = rep_parse_int_or(id[16u64..].clone(), 0i64)
+        let clamped = rep_clamp_i64(idx, 0i64, 1i64)
+        s.keychain.import_type = clamped.to_u8()
+        return true
+    }
+    if id == "key-form:cancel" {
+        s.keychain.form = 0u8
+        s.keychain.name_error = ""
+        s.keychain.action_error = ""
+        s.keychain.passphrase = ""
+        s.keychain.key_text = ""
+        return true
+    }
+    if id == "keychain:submit-form" || id == "submit:keychain:name" || id == "submit:keychain:passphrase" {
+        if s.keychain.form != 0u8 {
+            rep_keychain_submit_form(mut s)
+        }
+        return true
+    }
+    if id.starts_with("key-select:") {
+        let key_id = id[11u64..].clone()
+        if rep_key_index(s, key_id.clone()) >= 0i64 {
+            s.keychain.selected = key_id
+            s.keychain.form = 0u8
+            s.keychain.name_error = ""
+            s.keychain.action_error = ""
+            s.keychain.confirm_remove = false
+        }
+        return true
+    }
+    if id == "keychain:copy-fp" {
+        let sel = s.keychain.selected.clone()
+        let ki = rep_key_index(s, sel)
+        if ki >= 0i64 {
+            let fp = s.keys[ki.to_u64()].fingerprint_sha256.clone()
+            let _ = rep_clipboard_set(fp)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Fingerprint copied")
+        }
+        return true
+    }
+    if id == "keychain:copy-pub" || id == "keychain:copy-public" {
+        let sel = s.keychain.selected.clone()
+        let ki = rep_key_index(s, sel)
+        if ki >= 0i64 {
+            let pk = s.keys[ki.to_u64()].public_key.clone()
+            let _ = rep_clipboard_set(pk)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Public key copied")
+        }
+        return true
+    }
+    if id == "keychain:remove-ask" {
+        let sel = s.keychain.selected.clone()
+        let ki = rep_key_index(s, sel)
+        if ki < 0i64 {
+            return true
+        }
+        let kix = ki.to_u64()
+        let key_id = s.keys[kix].id.clone()
+        let key_name = s.keys[kix].name.clone()
+        let labels = rep_hosts_using_key(s, key_id)
+        if !labels.is_empty() {
+            s.keychain.confirm_remove = false
+            let msg = rep_used_by_message(key_name, labels)
+            rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+        } else {
+            s.keychain.confirm_remove = true
+            s.keychain.action_error = ""
+        }
+        return true
+    }
+    if id == "keychain:remove-cancel" {
+        s.keychain.confirm_remove = false
+        return true
+    }
+    if id == "keychain:remove-confirm" {
+        let sel = s.keychain.selected.clone()
+        let ki = rep_key_index(s, sel)
+        if ki < 0i64 {
+            s.keychain.confirm_remove = false
+            return true
+        }
+        let i = ki.to_u64()
+        let key_id = s.keys[i].id.clone()
+        let key_name = s.keys[i].name.clone()
+        let labels = rep_hosts_using_key(s, key_id)
+        if !labels.is_empty() {
+            s.keychain.confirm_remove = false
+            let msg = rep_used_by_message(key_name, labels)
+            rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+            return true
+        }
+        if !s.demo {
+            // Live (`liveKeychainRemove`, live.cpp:1964-1997): delete the key row in the vault,
+            // reload the lists and select the first remaining key (or none), then toast. A vault
+            // error leaves the key and selection intact and reports the mapped error as a danger
+            // toast (copy: "Couldn't remove the key: <error>").
+            let vs = rep_vault_session(s)
+            match (try bloodterm.vault.delete_key(vs, key_id.clone())) {
+                .Ok(_) => {
+                    rep_live_reload(mut s)
+                    s.keychain.confirm_remove = false
+                    s.keychain.action_error = ""
+                    if s.keys.is_empty() {
+                        s.keychain.selected = ""
+                    } else {
+                        s.keychain.selected = s.keys[0u64].id.clone()
+                    }
+                    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Key removed")
+                }
+                .Err(e) => {
+                    s.keychain.confirm_remove = false
+                    rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't remove the key: ${rep_vault_error_text(e)}")
+                }
+            }
+            return true
+        }
+        let keep: Vec<bloodterm.model.SshKey> = []
+        let k = 0u64
+        while k < s.keys.len() {
+            if k != i {
+                keep.push(s.keys[k].clone())
+            }
+            k += 1u64
+        }
+        s.keys = keep
+        s.keychain.confirm_remove = false
+        s.keychain.form = 0u8
+        s.keychain.name_error = ""
+        s.keychain.action_error = ""
+        if s.keys.is_empty() {
+            s.keychain.selected = ""
+        } else {
+            let next_i = i
+            if next_i >= s.keys.len() {
+                next_i = s.keys.len() - 1u64
+            }
+            s.keychain.selected = s.keys[next_i].id.clone()
+        }
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Key removed")
+        return true
+    }
+    false
+}

@@ -1,0 +1,281 @@
+/// Hex/SHA-256 helpers, Ed25519 release signature verification and the download+verify
+/// orchestration (ported from CppTerm `parseSha256Hex`, `sha256Hex`, `constantTimeEqual`,
+/// `downloadAndVerifyWithKey`, `downloadAndVerify`).
+namespace bloodterm.updater
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Lowercase hex encoding of `bytes` (2 characters per byte).
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        b.push_byte(HEX_DIGITS.byte((v >> 4u8).to_u64()))
+        b.push_byte(HEX_DIGITS.byte((v & 15u8).to_u64()))
+    }
+    b.finish()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a') + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A') + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes an even-length ASCII hex string (upper or lower case) into bytes; `.None` on bad input.
+pub fn hex_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2u64 != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        match (hex_nibble(text.byte(i)), hex_nibble(text.byte(i + 1u64))) {
+            (.Some(hi), .Some(lo)) => out.push((hi << 4u8) | lo)
+            _ => return .None
+        }
+        i += 2u64
+    }
+    .Some(out)
+}
+
+/// `parseSha256Hex`: 64 ASCII hex characters (any case) normalized to 64 lowercase hex; `.None`
+/// when the length is not 64 or any character is not hex.
+pub fn normalize_sha256_hex(text: str) -> Option<str> {
+    if text.len() != 64u64 {
+        return .None
+    }
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < 64u64 {
+        match hex_nibble(text.byte(i)) {
+            .Some(v) => b.push_byte(HEX_DIGITS.byte(v.to_u64())),
+            .None => return .None
+        }
+        i += 1u64
+    }
+    .Some(b.finish())
+}
+
+/// Decodes a 64-hex public key into its 32 bytes (`.None` unless exactly 64 hex chars).
+pub fn parse_pubkey_hex(hex: str) -> Option<[u8; 32]> {
+    let normalized = match normalize_sha256_hex(hex) {
+        .Some(n) => n
+        .None => return .None
+    }
+    let raw = match hex_decode(normalized) {
+        .Some(b) => b
+        .None => return .None
+    }
+    let out: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// SHA-256 of `bytes` as 64 lowercase hex characters.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    bytes_to_hex(std.crypto.sha256(bytes))
+}
+
+/// Constant-time byte-slice equality (length mismatch answers `false` immediately).
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0u8
+}
+
+/// Constant-time text equality over bytes (length mismatch answers `false` immediately).
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0u8
+}
+
+/// The embedded release signing public key ([`RELEASE_SIGNING_PUBKEY_HEX`] decoded to 32 bytes).
+pub fn release_pubkey() -> [u8; 32] {
+    let fallback: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    match parse_pubkey_hex(RELEASE_SIGNING_PUBKEY_HEX.clone()) {
+        .Some(k) => k
+        .None => fallback
+    }
+}
+
+/// Verifies a detached Ed25519 signature (`sig_bytes` must be exactly 64 bytes) over the exact
+/// `manifest_bytes` with `pubkey`.
+pub fn verify_manifest_signature(pubkey: [u8; 32], manifest_bytes: [u8], sig_bytes: [u8]) -> bool {
+    if sig_bytes.len() != SIGNATURE_BYTES {
+        return false
+    }
+    match std.crypto.ed25519_verify_bytes(pubkey, manifest_bytes, sig_bytes) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+/// Verification steps 2-3 of the release contract with an explicit public key: checks the
+/// 64-byte Ed25519 signature over the exact manifest bytes **before** parsing the manifest, then
+/// returns the checksum digest for the exact `expected_asset` name.
+///
+/// Errors: `InvalidSignature` (wrong length or bad signature), `InvalidChecksumFormat` (bad
+/// manifest after a valid signature), `AssetNotFound` (no checksum line for `expected_asset`).
+pub fn verify_signed_manifest_with_key(
+    pubkey: [u8; 32],
+    manifest_bytes: [u8],
+    sig_bytes: [u8],
+    expected_asset: str,
+) -> str fails { UpdateError } {
+    if sig_bytes.len() != SIGNATURE_BYTES {
+        fail invalid_signature()
+    }
+    if !verify_manifest_signature(pubkey, manifest_bytes, sig_bytes) {
+        fail invalid_signature()
+    }
+    let entries = parse_checksums_bytes(manifest_bytes)?
+    match checksum_lookup(entries.view_of(), expected_asset.clone()) {
+        .Some(digest) => digest
+        .None => fail err(.AssetNotFound, "release asset not found: `$expected_asset`")
+    }
+}
+
+/// [`verify_signed_manifest_with_key`] with the embedded release key ([`release_pubkey`]).
+pub fn verify_signed_manifest(manifest_bytes: [u8], sig_bytes: [u8], expected_asset: str) -> str fails { UpdateError } {
+    verify_signed_manifest_with_key(release_pubkey(), manifest_bytes, sig_bytes, expected_asset)?
+}
+
+/// Verification step 4 checks over downloaded payload bytes: optional release `size` match then
+/// constant-time SHA-256 compare against `expected_sha256_hex`.
+///
+/// Errors: `InvalidRelease` (size mismatch), `ChecksumMismatch` (digest mismatch).
+pub fn verify_payload_bytes(
+    payload: [u8],
+    expected_size: Option<u64>,
+    expected_sha256_hex: str,
+    asset_name: str,
+) -> () fails { UpdateError } {
+    if expected_size is .Some(want) {
+        if payload.len() != want {
+            fail invalid_release("asset `${truncate_utf8(asset_name, 128u64)}` size mismatch: release metadata says ${want} bytes, downloaded ${payload.len()}")
+        }
+    }
+    let actual = sha256_hex(payload)
+    if !constant_time_eq_str(actual.clone(), expected_sha256_hex.clone()) {
+        fail err(.ChecksumMismatch, "checksum mismatch for `$asset_name`: expected $expected_sha256_hex, got $actual")
+    }
+}
+
+/// Mirrors `validAssetFileName`: nonempty, at most 256 bytes, not `.`/`..`, no control characters,
+/// spaces, `/` or `\`.
+pub fn valid_asset_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256u64 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 || c == 32u8 || c == 47u8 || c == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Full download + verification (CppTerm `downloadAndVerifyWithKey`) using the explicit
+/// 64-hex `pubkey_hex` (test seam; production uses [`download_and_verify`]).
+///
+/// Order:
+/// 1. validate the asset name, declared size ([`ASSET_MAX_BYTES`]) and all three download URLs;
+/// 2. GET `SHA256SUMS.txt` (cap [`CHECKSUMS_MAX_BYTES`], [`METADATA_TIMEOUT_SECS`] s);
+/// 3. GET `SHA256SUMS.txt.sig` (cap [`SIGNATURE_BYTES`], [`METADATA_TIMEOUT_SECS`] s), require 64 bytes;
+/// 4. verify Ed25519 over the exact manifest bytes BEFORE parsing the manifest or fetching the payload;
+/// 5. parse the manifest and require an entry for the exact payload asset name;
+/// 6. GET the payload (cap [`ASSET_MAX_BYTES`], [`ASSET_TIMEOUT_SECS`] s);
+/// 7. check its byte length against the release asset size when present, then SHA-256 in constant time.
+///
+/// Any failure returns an `UpdateError` and yields no payload bytes.
+pub fn download_and_verify_with_key(candidate: Candidate, pubkey_hex: str) -> Vec<u8> needs { HttpTransport } fails { UpdateError } {
+    if !valid_asset_file_name(candidate.asset_name.clone()) {
+        fail invalid_release("invalid asset name")
+    }
+    if candidate.size is .Some(sz) {
+        if sz > ASSET_MAX_BYTES {
+            fail too_large()
+        }
+    }
+    if !is_valid_download_url(candidate.asset_url.clone()) {
+        fail invalid_url()
+    }
+    if !is_valid_download_url(candidate.checksums_url.clone()) {
+        fail invalid_url()
+    }
+    if !is_valid_download_url(candidate.checksums_signature_url.clone()) {
+        fail invalid_url()
+    }
+    let pubkey = match parse_pubkey_hex(pubkey_hex) {
+        .Some(k) => k
+        .None => fail invalid_signature()
+    }
+    let manifest = HttpTransport.get(
+        candidate.checksums_url.clone(),
+        BINARY_ACCEPT.clone(),
+        CHECKSUMS_MAX_BYTES,
+        METADATA_TIMEOUT_SECS,
+    )?
+    let sig = HttpTransport.get(
+        candidate.checksums_signature_url.clone(),
+        BINARY_ACCEPT.clone(),
+        SIGNATURE_BYTES,
+        METADATA_TIMEOUT_SECS,
+    )?
+    if sig.len() != SIGNATURE_BYTES {
+        fail invalid_signature()
+    }
+    let expected_digest = verify_signed_manifest_with_key(
+        pubkey,
+        manifest.view_of(),
+        sig.view_of(),
+        candidate.asset_name.clone(),
+    )?
+    let payload = HttpTransport.get(
+        candidate.asset_url.clone(),
+        BINARY_ACCEPT.clone(),
+        ASSET_MAX_BYTES,
+        ASSET_TIMEOUT_SECS,
+    )?
+    verify_payload_bytes(payload.view_of(), candidate.size, expected_digest, candidate.asset_name.clone())?
+    payload
+}
+
+/// Downloads and verifies `candidate` using the embedded release public key
+/// ([`RELEASE_SIGNING_PUBKEY_HEX`]). See [`download_and_verify_with_key`] for the exact steps.
+pub fn download_and_verify(candidate: Candidate) -> Vec<u8> needs { HttpTransport } fails { UpdateError } {
+    download_and_verify_with_key(candidate, RELEASE_SIGNING_PUBKEY_HEX.clone())?
+}

@@ -1,0 +1,340 @@
+/// Replica overlay command handlers: snippets (focus/insert/run/save/cmd; snippets.cpp:49-173, 460-549).
+namespace bloodterm
+
+// ===========================================================================
+// 4. SNIPPETS (snippets.cpp:49-173, 460-549)
+// ===========================================================================
+/// `focusedTerminalTab`: `focused_terminal` when it names a live tab, else the focused pane tab
+/// (split tab when `focus_pane == 1`, else the active tab). Returns the tab index or -1.
+fn rep_focused_tab_index(s: RepState) -> i64 {
+    if s.focused_terminal != 0u64 {
+        let idx = rep_tab_index(s, s.focused_terminal.to_i64())
+        if idx >= 0i64 {
+            return idx
+        }
+    }
+    if s.focus_pane == 1u8 && s.split_tab >= 0i64 {
+        let sidx = rep_tab_index(s, s.split_tab)
+        if sidx >= 0i64 {
+            return sidx
+        }
+    }
+    rep_tab_index(s, s.active_tab)
+}
+
+/// `connectedFocusedTab`: focused tab index when its status is Connected, else -1.
+fn rep_connected_focused_tab_index(s: RepState) -> i64 {
+    let idx = rep_focused_tab_index(s)
+    if idx >= 0i64 && s.tabs[idx.to_u64()].status is .Connected {
+        idx
+    } else {
+        -1i64
+    }
+}
+
+/// `Tab::insertText` at `s.tabs[ix]` (`demo_terminal.cpp:381-390`): single-line sanitize, insert at
+/// the cursor, advance cursor, clear history navigation.
+fn rep_tab_insert_text_at(mut s: RepState, ix: u64, text: str) {
+    let clean = rep_sanitize_paste(text, true)
+    if clean.is_empty() {
+        return
+    }
+    let cur_len = s.tabs[ix].input.len()
+    let mut_cur = s.tabs[ix].cursor
+    if mut_cur > cur_len {
+        mut_cur = cur_len
+    }
+    let pre = s.tabs[ix].input[0u64..mut_cur].clone()
+    let post = s.tabs[ix].input[mut_cur..cur_len].clone()
+    s.tabs[ix].input = "${pre}${clean}${post}"
+    s.tabs[ix].cursor = mut_cur + clean.len()
+    s.tabs[ix].hist_pos = -1i64
+}
+
+fn rep_snippet_clear_form(mut s: RepState) {
+    s.snippet.editing_id = ""
+    s.snippet.name = ""
+    s.snippet.command = ""
+    s.snippet.description = ""
+    s.snippet.error = ""
+    s.snippet.action_error = ""
+    s.snippet.confirm_delete = false
+    s.snippet.run_confirm = false
+}
+
+fn rep_snippet_load_into(mut s: RepState, ix: u64) {
+    s.snippet.editing_id = s.snippets[ix].id.clone()
+    s.snippet.name = s.snippets[ix].name.clone()
+    s.snippet.command = s.snippets[ix].command.clone()
+    s.snippet.description = s.snippets[ix].description.clone()
+    s.snippet.error = ""
+    s.snippet.action_error = ""
+    s.snippet.confirm_delete = false
+    s.snippet.run_confirm = false
+}
+
+/// `snippetTerminalCommand`: newlines/carriage returns -> spaces, sanitize single-line, trim.
+fn rep_snippet_terminal_command(raw: str) -> str {
+    let joined = raw.replace("\r", " ").replace("\n", " ")
+    rep_sanitize_paste(joined, true).trim().clone()
+}
+
+fn rep_snippet_save(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    let name = s.snippet.name.trim().clone()
+    let command = s.snippet.command.trim().clone()
+    let description = s.snippet.description.trim().clone()
+    if name.is_empty() {
+        s.snippet.error = "Give this snippet a name."
+        return
+    }
+    if command.is_empty() {
+        s.snippet.error = "Add the command this snippet should run."
+        return
+    }
+    let editing = s.snippet.editing_id.clone()
+    let i = 0u64
+    while i < s.snippets.len() {
+        let is_self = !editing.is_empty() && s.snippets[i].id == editing
+        if !is_self && rep_ascii_lower(s.snippets[i].name.clone()) == rep_ascii_lower(name.clone()) {
+            s.snippet.error = "A snippet with this name already exists."
+            return
+        }
+        i += 1u64
+    }
+    if !s.demo {
+        // Live: persist through the vault (create when `editing` is empty, update otherwise),
+        // reload the lists and keep the saved row loaded in the editor.
+        s.snippet.error = ""
+        s.snippet.action_error = ""
+        let vs = rep_vault_session(s)
+        let saved = match (try bloodterm.vault.save_snippet(
+            vs,
+            editing.clone(),
+            name.clone(),
+            command.clone(),
+            description.clone(),
+        )) {
+            .Ok(sn) => sn,
+            .Err(e) => {
+                let info = rep_overlay_vault_error(e)
+                if info.0 {
+                    s.snippet.error = info.1
+                } else {
+                    s.snippet.action_error = info.1
+                }
+                return
+            }
+        }
+        let saved_id = saved.id.clone()
+        let saved_name = saved.name.clone()
+        let saved_command = saved.command.clone()
+        let saved_description = saved.description.clone()
+        rep_live_reload(mut s)
+        s.snippet.editing_id = saved_id
+        s.snippet.name = saved_name
+        s.snippet.command = saved_command
+        s.snippet.description = saved_description
+        s.snippet.error = ""
+        s.snippet.action_error = ""
+        s.snippet.confirm_delete = false
+        s.snippet.run_confirm = false
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Snippet saved")
+        return
+    }
+    let stamp = rep_now_ms()
+    let id = ""
+    let existing = rep_snippet_index(s, editing.clone())
+    if existing >= 0i64 {
+        let ix = existing.to_u64()
+        s.snippets[ix].name = name.clone()
+        s.snippets[ix].command = command.clone()
+        s.snippets[ix].description = description.clone()
+        s.snippets[ix].updated_at = stamp
+        id = s.snippets[ix].id.clone()
+    } else {
+        let sid = rep_new_id()
+        s.snippets.push(bloodterm.model.Snippet {
+            id: sid.clone(),
+            name: name.clone(),
+            command: command.clone(),
+            description: description.clone(),
+            created_at: stamp,
+            updated_at: stamp,
+        })
+        id = sid
+    }
+    s.snippet.editing_id = id
+    s.snippet.name = name.clone()
+    s.snippet.command = command.clone()
+    s.snippet.description = description.clone()
+    s.snippet.error = ""
+    s.snippet.action_error = ""
+    s.snippet.confirm_delete = false
+    s.snippet.run_confirm = false
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Snippet saved")
+}
+
+/// `snippetExecuteRun` (snippets.cpp:150-173): run the command on the focused connected demo tab.
+fn rep_snippet_execute_run(mut s: RepState) {
+    s.snippet.run_confirm = false
+    let tabi = rep_connected_focused_tab_index(s)
+    if tabi < 0i64 {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host before running snippets")
+        return
+    }
+    let cmd = rep_snippet_terminal_command(s.snippet.command.clone())
+    if cmd.is_empty() {
+        s.snippet.error = "Add the command this snippet should run."
+        return
+    }
+    if !s.demo {
+        rep_push_toast(mut s, REP_TOAST_INFO, "Running snippets in a live session isn't available yet")
+        return
+    }
+    let ix = tabi.to_u64()
+    let tab_id = s.tabs[ix].id
+    let close = rep_tab_run_command_at(mut s, ix, cmd)
+    s.view = .Terminal
+    s.overlay = .None
+    if close {
+        rep_close_tab(mut s, tab_id.to_i64())
+    }
+}
+
+fn rep_cmd_snippets(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "snippets:dialog" {
+        return true
+    }
+    if id == "snippet:new" {
+        rep_snippet_clear_form(mut s)
+        return true
+    }
+    if id.starts_with("snippet-row:") {
+        let sid = id[12u64..].clone()
+        let idx = rep_snippet_index(s, sid)
+        if idx >= 0i64 {
+            rep_snippet_load_into(mut s, idx.to_u64())
+        }
+        return true
+    }
+    if id == "snippet:save"
+        || id == "submit:snippets:name"
+        || id == "submit:snippets:command"
+        || id == "submit:snippets:description" {
+        rep_snippet_save(mut s)
+        return true
+    }
+    if id == "snippet:delete-ask" {
+        if !s.snippet.editing_id.is_empty() {
+            s.snippet.confirm_delete = true
+        }
+        return true
+    }
+    if id == "snippet:delete-cancel" {
+        s.snippet.confirm_delete = false
+        return true
+    }
+    if id == "snippet:delete-confirm" {
+        if !s.snippet.editing_id.is_empty() {
+            if !s.demo {
+                // Live: delete through the vault, reload, then load the first remaining snippet
+                // (or clear the form) and toast — mirrors the reference live payload diff.
+                let deleting = s.snippet.editing_id.clone()
+                let vs = rep_vault_session(s)
+                match (try bloodterm.vault.delete_snippet(vs, deleting.clone())) {
+                    .Ok(_) => {
+                        rep_live_reload(mut s)
+                        if !s.snippets.is_empty() {
+                            rep_snippet_load_into(mut s, 0u64)
+                        } else {
+                            rep_snippet_clear_form(mut s)
+                        }
+                        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Snippet deleted")
+                    }
+                    .Err(e) => {
+                        s.snippet.confirm_delete = false
+                        s.snippet.action_error = rep_vault_error_text(e)
+                    }
+                }
+                return true
+            }
+            let idx = rep_snippet_index(s, s.snippet.editing_id.clone())
+            if idx >= 0i64 {
+                let ix = idx.to_u64()
+                let keep: Vec<bloodterm.model.Snippet> = []
+                let k = 0u64
+                while k < s.snippets.len() {
+                    if k != ix {
+                        keep.push(s.snippets[k].clone())
+                    }
+                    k += 1u64
+                }
+                s.snippets = keep
+            }
+            if !s.snippets.is_empty() {
+                rep_snippet_load_into(mut s, 0u64)
+            } else {
+                rep_snippet_clear_form(mut s)
+            }
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Snippet deleted")
+        }
+        return true
+    }
+    if id == "snippet:paste" {
+        let tabi = rep_connected_focused_tab_index(s)
+        if tabi < 0i64 {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host before running snippets")
+            return true
+        }
+        let cmd = rep_snippet_terminal_command(s.snippet.command.clone())
+        if cmd.is_empty() {
+            s.snippet.error = "Add the command this snippet should run."
+            return true
+        }
+        if !s.demo {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Pasting snippets in a live session isn't available yet")
+            return true
+        }
+        rep_tab_insert_text_at(mut s, tabi.to_u64(), cmd)
+        s.view = .Terminal
+        s.overlay = .None
+        rep_push_toast(mut s, REP_TOAST_INFO, "Snippet pasted — press Enter to run")
+        return true
+    }
+    if id == "snippet:run" {
+        let tabi = rep_connected_focused_tab_index(s)
+        if tabi < 0i64 {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host before running snippets")
+            return true
+        }
+        if rep_snippet_terminal_command(s.snippet.command.clone()).is_empty() {
+            s.snippet.error = "Add the command this snippet should run."
+            return true
+        }
+        s.snippet.action_error = ""
+        if s.settings.confirm_snippet_run {
+            s.snippet.run_confirm = true
+        } else {
+            rep_snippet_execute_run(mut s)
+        }
+        return true
+    }
+    if id == "snippet:run-cancel" {
+        s.snippet.run_confirm = false
+        return true
+    }
+    if id == "snippet:run-confirm" {
+        rep_snippet_execute_run(mut s)
+        return true
+    }
+    false
+}

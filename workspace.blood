@@ -1,0 +1,8 @@
+/// BloodTerm workspace: single app package. Official Blood v0.0.26 packages (ui, ui.app,
+/// color, motion, vt, bsqlite) are fetched from the package registry via the `.Blood` deps in
+/// package.blood; there are no vendored copies.
+Workspace {
+    members: [
+        ".",
+    ]
+}

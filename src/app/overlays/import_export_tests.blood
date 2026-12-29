@@ -1,0 +1,265 @@
+/// Phase 2 overlay command tests (demo mode): import/export validation, tabs, preview, confirm/report.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Import / export
+// ---------------------------------------------------------------------------
+test "rep ie export validation and tabs" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "import")
+        assert s.overlay is .ImportExport
+        assert s.ie.tab == 0u8
+        rep_o_cmd(mut s, "ie:dialog")
+        // Default name valid, empty passwords -> pw + confirm errors.
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_done == false
+        assert s.ie.export_errors.name == ""
+        assert s.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        assert s.ie.export_errors.confirm == "Passwords don't match."
+        rep_edit(mut s, "ie:export-name", "foo.txt")
+        rep_o_cmd(mut s, "submit:ie:export-name")
+        assert s.ie.export_errors.name == "Export files end in .bloodterm."
+        rep_edit(mut s, "ie:export-name", "   ")
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_errors.name == "Name the export file."
+        rep_edit(mut s, "ie:export-name", "backup.bloodterm")
+        rep_edit(mut s, "ie:export-pw", "12345")
+        rep_edit(mut s, "ie:export-pw2", "12345")
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_errors.name == ""
+        assert s.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        assert s.ie.export_errors.confirm == ""
+        rep_edit(mut s, "ie:export-pw", "1234567890")
+        rep_edit(mut s, "ie:export-pw2", "12345678901")
+        rep_o_cmd(mut s, "submit:ie:export-pw2")
+        assert s.ie.export_errors.pw == ""
+        assert s.ie.export_errors.confirm == "Passwords don't match."
+        rep_edit(mut s, "ie:export-pw2", "1234567890")
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_done
+        assert s.ie.export_name == "backup.bloodterm"
+        assert s.ie.export_pw == ""
+        assert s.ie.export_pw2 == ""
+        assert s.ie.export_errors.pw == ""
+        assert s.ie.export_errors.confirm == ""
+        assert s.ie.export_errors.name == ""
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_o_last_toast(s) == "Encrypted export ready"
+        // Done state ignores further submits until export-another.
+        let nt = s.toasts.len()
+        rep_o_cmd(mut s, "ie:export-submit")
+        rep_o_cmd(mut s, "submit:ie:export-pw")
+        assert s.toasts.len() == nt
+        assert s.ie.export_done
+        rep_o_cmd(mut s, "ie:export-another")
+        assert s.ie.export_done == false
+        assert s.ie.export_plain == false
+        assert s.ie.export_ack == false
+        assert s.ie.export_pw == ""
+        assert s.ie.export_errors.pw == ""
+        // Plain mode validation.
+        rep_o_cmd(mut s, "ie:mode-plain")
+        assert s.ie.export_plain
+        rep_edit(mut s, "ie:export-name", "plain.bloodterm")
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_errors.ack == "Confirm that you understand the file will be readable."
+        assert s.ie.export_errors.pw == ""
+        assert s.ie.export_errors.confirm == ""
+        rep_o_cmd(mut s, "ie:export-ack")
+        assert s.ie.export_ack
+        assert s.ie.export_errors.ack == ""
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_done
+        assert s.ie.export_name == "plain.bloodterm"
+        assert rep_o_last_toast(s) == "Plain-text export ready"
+        // Mode switch resets errors and done state.
+        rep_o_cmd(mut s, "ie:mode-encrypted")
+        assert s.ie.export_plain == false
+        assert s.ie.export_errors.ack == ""
+        rep_o_cmd(mut s, "ie:mode-plain")
+        assert s.ie.export_done == false
+        // Tab switching resets per-tab transients.
+        apply_scene(mut s, "import")
+        rep_o_cmd(mut s, "ie:mode-plain")
+        rep_edit(mut s, "ie:export-name", "plain.bloodterm")
+        rep_o_cmd(mut s, "ie:export-ack")
+        rep_o_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_done
+        rep_o_cmd(mut s, "ie:tab:1")
+        assert s.ie.tab == 1u8
+        assert s.ie.import_pw == ""
+        assert s.ie.import_stage == 0u8
+        assert s.ie.import_has_done == false
+        assert s.ie.import_conflict_keep == false
+        assert s.ie.import_error == ""
+        assert s.ie.export_done
+        rep_o_cmd(mut s, "ie:import-preview")
+        assert s.ie.import_error == "Enter the export password to decrypt this file."
+        rep_o_cmd(mut s, "ie:tab:0")
+        assert s.ie.tab == 0u8
+        assert s.ie.export_done == false
+        assert s.ie.import_error == ""
+        rep_o_cmd(mut s, "ie:tab:1")
+        assert s.ie.import_error == ""
+        assert s.ie.import_stage == 0u8
+        rep_o_cmd(mut s, "ie:tab:1")
+        assert s.ie.tab == 1u8
+    }
+}
+
+test "rep ie import preview confirm and report" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "import-file")
+        assert s.ie.tab == 1u8
+        assert s.ie.import_file == 0u8
+        assert s.ie.import_stage == 0u8
+        // Encrypted pick: empty password error.
+        rep_o_cmd(mut s, "ie:import-preview")
+        assert s.ie.import_error == "Enter the export password to decrypt this file."
+        assert s.ie.import_stage == 0u8
+        // Wrong password error.
+        rep_edit(mut s, "ie:import-pw", "wrong")
+        rep_o_cmd(mut s, "submit:ie:import-pw")
+        assert s.ie.import_error == "That password didn't decrypt this file. Check it and try again."
+        assert s.ie.import_stage == 0u8
+        // Right password -> Preview stage.
+        rep_edit(mut s, "ie:import-pw", "demo")
+        rep_o_cmd(mut s, "submit:ie:import-pw")
+        assert s.ie.import_error == ""
+        assert s.ie.import_stage == 1u8
+        assert s.ie.import_conflict_keep == false
+        assert s.ie.import_has_done == false
+        // Back to pick, then preview again resets conflict_keep.
+        rep_o_cmd(mut s, "ie:import-back")
+        assert s.ie.import_stage == 0u8
+        assert s.ie.import_error == ""
+        rep_o_cmd(mut s, "ie:import-preview")
+        assert s.ie.import_stage == 1u8
+        assert s.ie.import_conflict_keep == false
+        // Blocked confirm: nothing changes, no toast.
+        let nt0 = s.toasts.len()
+        rep_o_cmd(mut s, "ie:import-confirm")
+        assert s.ie.import_has_done == false
+        assert s.hosts.len() == 9u64
+        assert s.keys.len() == 4u64
+        assert s.known.len() == 6u64
+        assert s.snippets.len() == 5u64
+        assert s.forwards.len() == 5u64
+        assert s.toasts.len() == nt0
+        // Toggle keep + confirm via submit:ie:import-pw (Preview -> confirm).
+        rep_o_cmd(mut s, "ie:conflict-keep")
+        assert s.ie.import_conflict_keep
+        rep_o_cmd(mut s, "ie:conflict-keep")
+        assert s.ie.import_conflict_keep == false
+        rep_o_cmd(mut s, "ie:conflict-keep")
+        rep_o_cmd(mut s, "submit:ie:import-pw")
+        assert s.ie.import_has_done
+        assert s.hosts.len() == 12u64
+        assert s.keys.len() == 6u64
+        assert s.known.len() == 8u64
+        assert s.snippets.len() == 6u64
+        assert s.forwards.len() == 6u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_o_last_toast(s) == "Import complete — 11 items applied, 1 trusted key kept"
+        let r = s.ie.import_report.clone()
+        assert r.hosts_added == 3u64
+        assert r.hosts_replaced == 1u64
+        assert r.keys_added == 2u64
+        assert r.known_added == 2u64
+        assert r.known_conflict_skipped
+        assert r.snippets_added == 1u64
+        assert r.snippets_replaced == 1u64
+        assert r.forwards_added == 1u64
+        assert r.skipped == 4u64
+        // Imported hosts.
+        let e1 = rep_host_index_by_label(s, "edge-cache-01").to_u64()
+        assert s.hosts[e1].hostname == "10.24.8.60"
+        assert s.hosts[e1].port == 22u16
+        assert s.hosts[e1].username == "deploy"
+        assert s.hosts[e1].auth_method is .Key
+        assert s.hosts[e1].key_id == "k-prod"
+        assert s.hosts[e1].group_id == "g-prod"
+        assert s.hosts[e1].tags.len() == 2u64
+        assert s.hosts[e1].tags[0u64] == "cache"
+        assert s.hosts[e1].tags[1u64] == "edge"
+        assert s.hosts[e1].favorite == false
+        assert s.hosts[e1].notes == "Edge cache imported from cppterm-export-2026-12-25."
+        let q1 = rep_host_index_by_label(s, "queue-worker-02").to_u64()
+        assert s.hosts[q1].hostname == "10.24.8.61"
+        assert s.hosts[q1].group_id == "g-stage"
+        assert s.hosts[q1].tags[1u64] == "worker"
+        let d1 = rep_host_index_by_label(s, "dev-sandbox").to_u64()
+        assert s.hosts[d1].hostname == "10.24.50.7"
+        assert s.hosts[d1].username == "dev"
+        assert s.hosts[d1].auth_method is .Password
+        assert s.hosts[d1].key_id == ""
+        assert s.hosts[d1].group_id == "g-data"
+        assert s.hosts[d1].tags[0u64] == "sandbox"
+        // staging-api notes replaced.
+        let st = rep_host_index_by_label(s, "staging-api").to_u64()
+        assert s.hosts[st].notes == "Staging runs the same compose stack as production, one release ahead. Updated from import."
+        // Imported keys (synth fingerprints from import-<name>).
+        let kc = rep_o_key_name_index(s, "imported-cache")
+        assert kc >= 0i64
+        let kci = kc.to_u64()
+        assert s.keys[kci].fingerprint_sha256 == "SHA256:p7ItHbYFyBAm7hL5SRW1riI1XKi8Z3Thu0eLkv6vkZC"
+        assert s.keys[kci].key_type == "ssh-ed25519"
+        assert s.keys[kci].public_key == rep_synth_public_key("ssh-ed25519", s.keys[kci].fingerprint_sha256.clone(), "cache@laptop")
+        assert s.keys[kci].has_passphrase == false
+        let kw = rep_o_key_name_index(s, "imported-worker")
+        assert kw >= 0i64
+        assert s.keys[kw.to_u64()].fingerprint_sha256 == "SHA256:VceUSeKsMQDzrha1PqdgX2i03VGFmwo0hhcdaw4XYph"
+        assert s.keys[kw.to_u64()].public_key == rep_synth_public_key("ssh-ed25519", s.keys[kw.to_u64()].fingerprint_sha256.clone(), "worker@laptop")
+        // Imported known hosts.
+        let kn = rep_known_for_index(s, "10.24.8.60", 22u16)
+        assert kn >= 0i64
+        assert s.known[kn.to_u64()].fingerprint_sha256 == "SHA256:Z7mpCen1ou1JamUzlcQDWh1JHd44iTqhrw21B7ao5pV"
+        assert s.known[kn.to_u64()].key_type == "ssh-ed25519"
+        assert s.known[kn.to_u64()].public_key == rep_synth_public_key("ssh-ed25519", "SHA256:Z7mpCen1ou1JamUzlcQDWh1JHd44iTqhrw21B7ao5pV", "10.24.8.60:22")
+        let kn2 = rep_known_for_index(s, "10.24.8.61", 22u16)
+        assert kn2 >= 0i64
+        assert s.known[kn2.to_u64()].fingerprint_sha256 == "SHA256:oABBjP4OLH6RH5trJNK754931zFC8jGROxKHcAddErN"
+        // Imported snippet.
+        let tls = rep_snippet_index(s, s.snippets[5u64].id.clone())
+        assert tls == 5i64
+        assert s.snippets[5u64].name == "Check TLS certificate expiry"
+        assert s.snippets[5u64].command == "echo | openssl s_client -connect $$HOST:443 2>/dev/null | openssl x509 -noout -dates"
+        assert s.snippets[5u64].description == "Read the notBefore and notAfter dates of a TLS certificate."
+        // Imported forward on edge-cache-01.
+        let pv = 0u64
+        while pv < s.forwards.len() {
+            if s.forwards[pv].name == "Preview site" {
+                break
+            }
+            pv += 1u64
+        }
+        assert pv == 5u64
+        assert s.forwards[pv].host_id == s.hosts[e1].id
+        assert s.forwards[pv].kind is .Local
+        assert s.forwards[pv].bind_host == "127.0.0.1"
+        assert s.forwards[pv].bind_port == 4321u16
+        assert s.forwards[pv].target_host == "localhost"
+        assert s.forwards[pv].target_port == 4321u16
+        assert s.forwards[pv].auto_start == false
+        // Confirm again is a no-op; conflict toggle ignored once done.
+        let nt1 = s.toasts.len()
+        rep_o_cmd(mut s, "ie:import-confirm")
+        rep_o_cmd(mut s, "ie:conflict-keep")
+        assert s.ie.import_conflict_keep
+        assert s.hosts.len() == 12u64
+        assert s.toasts.len() == nt1
+        // Plain file pick needs no password.
+        apply_scene(mut s, "import-file")
+        rep_o_cmd(mut s, "ie:file-plain")
+        assert s.ie.import_file == 1u8
+        rep_o_cmd(mut s, "ie:import-preview")
+        assert s.ie.import_stage == 1u8
+        assert s.ie.import_error == ""
+        rep_o_cmd(mut s, "ie:file-encrypted")
+        assert s.ie.import_file == 0u8
+        assert s.ie.import_stage == 0u8
+        assert s.ie.import_conflict_keep == false
+    }
+}

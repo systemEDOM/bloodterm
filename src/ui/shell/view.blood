@@ -1,0 +1,70 @@
+/// Replica shell root view (split from `shell.blood`; mirrors CppTerm `paintShell`): the
+/// `[sidebar 292 | main]` row over the status bar. The sidebar always uses `theme.sidebar()`;
+/// the main area uses the Blood Charcoal palette `t` (`theme.dark()`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Root: [sidebar 292 | main] over the status bar
+// ---------------------------------------------------------------------------
+
+pub fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let tsb = theme.sidebar()
+    let collapsed = s.sidebar_collapsed
+    v.col("rep-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        v.row("rep-body", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            if !collapsed {
+                rep_sidebar(s, tsb, mut v)
+            }
+            // FLIP X: when the sidebar collapses or expands, `rep-main` glides 292 px into its
+            // new x on `MOTION_GLIDE` (the style never changes, so only position animates).
+            v.col("rep-main", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                style: v.style(ui.Style { bg: .Some(t.bg), transition: .Curve(MOTION_GLIDE.enter) }),
+            }) { mut v =>
+                rep_tab_strip(s, collapsed, t, mut v)
+                rep_content(s, collapsed, t, mut v)
+            }
+        }
+        // Live update strip: full-width 32 px bar above the status bar (shell.cpp:848-881);
+        // hidden in demo scenes and while dismissed or not Ready.
+        if rep_upd_strip_visible(s) {
+            rep_update_strip(s, t, mut v)
+        }
+        rep_status_bar(s, t, mut v)
+        if s.overlay is .None {
+            rep_shell_shortcut_keys(mut v)
+        }
+    }
+}
+
+/// Global keyboard shortcuts (`App::onKey`, actions.cpp:73-117), bound on the shell root only
+/// while unlocked (this view) and no overlay is open. `Mods.cmd` is Command on macOS and Control
+/// on Windows/Linux (`ui.engine.mac_mods`), so this one table mirrors CppTerm's Qt `command`
+/// chords on every host; plain text editing chords (Cmd/Ctrl+A/C/V/X/Z/Y) stay with focused
+/// fields because `ui.edit_key` claims them before any `View.key` binding. Live terminal typing
+/// keeps its keys while the terminal itself holds focus (its `View.on_input` consumes chords
+/// first, matching `liveOnKey` running before the global block in C++). Letter chords arrive
+/// lowercase under Cmd/Ctrl on all hosts (`KeyIn.Char`).
+fn rep_shell_shortcut_keys(mut v: ui.View<RepMsg>) {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(ui.KeyIn.Char { ch: 'k' }, cmd, .Cmd("search-trigger"))
+    v.key(ui.KeyIn.Char { ch: 'n' }, cmd_shift, .Cmd("new-host"))
+    v.key(ui.KeyIn.Char { ch: 'l' }, cmd_shift, .Cmd("lock-vault"))
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd_shift, .Cmd("shortcut:files-dock"))
+    v.key(ui.KeyIn.Char { ch: ',' }, cmd, .Cmd("tool-settings"))
+    v.key(ui.KeyIn.Char { ch: 'b' }, cmd, .Cmd("shortcut:sidebar"))
+    v.key(ui.KeyIn.Tab, cmd, .Cmd("shortcut:next-tab"))
+    v.key(ui.KeyIn.Tab, cmd_shift, .Cmd("shortcut:prev-tab"))
+}

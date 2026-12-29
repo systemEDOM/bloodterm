@@ -1,0 +1,616 @@
+/// Replica command palette / quick connect overlay (CppTerm `src/ui/palette.cpp`,
+/// overlays-b §5): 640 px panel centred horizontally, top-anchored at y = 76 — fixed 54 px search
+/// row (Search icon, bare query field, clear icon, Esc kbd), scrolling 386 px-max result viewport
+/// (46 px rows: 30 px icon tile, title + detail, type badge or Enter kbd; selected = accent_soft +
+/// accent_line), and a 36 px footer ("N results" + Move / Run / Close kbd hints). Rows come from
+/// `rep_palette_results(s)`; `s.palette.selected` picks the highlighted row. Emits `overlay:scrim`,
+/// `palette:panel`, `palette:clear`, `palette:item:<idx>`, `.Edit("palette-query", text)` and the
+/// keyboard ids `palette:run` / `palette:up` / `palette:down` / `overlay:close`.
+namespace bloodterm
+
+const REP_PALV_W: f32 = 640.0
+const REP_PALV_TOP: f32 = 76.0
+const REP_PALV_SEARCH_H: f32 = 54.0
+const REP_PALV_LIST_PAD: f32 = 6.0
+const REP_PALV_ROW_H: f32 = 46.0
+const REP_PALV_ROW_GAP: f32 = 1.0
+const REP_PALV_ROW_ICON: f32 = 30.0
+const REP_PALV_LIST_MAX_H: f32 = 386.0
+const REP_PALV_FOOTER_H: f32 = 36.0
+const REP_PALV_EMPTY_PAD_Y: f32 = 34.0
+const REP_PALV_EMPTY_TILE: f32 = 40.0
+const REP_PALV_EMPTY_GAP: f32 = 6.0
+const REP_PALV_EMPTY_BODY_W: f32 = 360.0
+const REP_PALV_EMPTY_BODY: str = "Try a host label, a snippet name, or type user@host to connect once."
+const REP_PALV_PLACEHOLDER: str = "Search hosts, snippets, actions — or type user@host"
+
+/// Search-field typography (`palette.cpp:16`): SansRegular 14.5 / 20.
+fn rep_palv_search_font() -> ui.Font {
+    theme.font(14.5, theme.F_REG, 20.0)
+}
+
+/// Node id of the palette search field (`v.field("palette-query", ...)` inside
+/// `rep_palette_view`): `rep-frame` -> `rep-ov-host` (modal overlay wrapper in `draw_rep_main`)
+/// -> `rep-pal-layer` -> `pal-pos` -> `pal-panel` -> `pal-search` -> `pal-srow` ->
+/// `pal-field-stack` -> `palette-query`. Used by `rep_cmd_dispatch` with `ui.Cmds.focus` to
+/// autofocus the query when the palette opens (`palette.cpp:464-469`).
+pub fn rep_palette_query_id() -> ui.Id {
+    ui.key("rep-frame").child("rep-ov-host").child("rep-pal-layer").child("pal-pos").child("pal-panel").child("pal-search").child("pal-srow").child("pal-field-stack").child("palette-query")
+}
+
+/// Maps a `RepPaletteResult.icon` name to its `RepIcon` variant (`roverlay.blood:2180-2181`).
+fn rep_palv_icon(name: str) -> RepIcon {
+    if name == "Bolt" {
+        .Bolt
+    } else if name == "Server" {
+        .Server
+    } else if name == "Snippets" {
+        .Snippets
+    } else if name == "Plus" {
+        .Plus
+    } else if name == "Key" {
+        .Key
+    } else if name == "ShieldCheck" {
+        .ShieldCheck
+    } else if name == "Forward" {
+        .Forward
+    } else if name == "Folder" {
+        .Folder
+    } else if name == "Transfer" {
+        .Transfer
+    } else if name == "Sun" {
+        .Sun
+    } else if name == "Lock" {
+        .Lock
+    } else if name == "Sliders" {
+        .Sliders
+    } else {
+        .Search
+    }
+}
+
+/// Wrapped copy emitted line by line (`rep_text_lines`) so line pitch = theme line height.
+fn rep_palv_wrap(mut v: ui.View<RepMsg>, key: str, text: str, font: ui.Font, color: ui.Color, align: ui.TextAlign, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, align, w)
+}
+
+/// `listContentH` (`palette.cpp:264-268`).
+fn rep_palv_list_h(n: u64) -> f32 {
+    if n == 0u64 {
+        0.0
+    } else {
+        REP_PALV_LIST_PAD * 2.0 + n.to_f32() * REP_PALV_ROW_H + (n - 1u64).to_f32() * REP_PALV_ROW_GAP
+    }
+}
+
+/// One result row (`drawResultRow`, `palette.cpp:418-463`); emits `palette:item:<i>`.
+fn rep_palv_row(
+    item: RepPaletteResult,
+    i: u64,
+    selected: bool,
+    row_w: f32,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let id = "palette:item:${i}"
+    // Row fills are translucent over the opaque panel behind them.
+    let sel_bg = rep_flat(t.accent_soft, t.panel)
+    let bg: Option<ui.Color> = if selected {
+        .Some(sel_bg)
+    } else {
+        .None
+    }
+    let hover_bg = if selected {
+        rep_over(t.accent, sel_bg, 0.18)
+    } else {
+        rep_flat(t.hover, t.panel)
+    }
+    let press_bg = rep_flat(t.press, t.panel)
+    let border: Option<ui.Color> = if selected {
+        .Some(rep_flat(t.accent_line, sel_bg))
+    } else {
+        .None
+    }
+    let st = v.style(ui.Style {
+        bg,
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(press_bg),
+        border_w: if selected {
+            1.0
+        } else {
+            0.0
+        },
+        border,
+        radius: theme.R_SM,
+    })
+    // Right-hand affordance: quick connect shows kbd "Enter"; others show the type label.
+    let quick = item.kind == REP_PAL_QUICK
+    let badge_tw = if quick {
+        0.0
+    } else {
+        v.measure_text(item.badge.clone(), theme.small())
+    }
+    let kbd_w = if quick {
+        rep_kbd_w(mut v, "Enter")
+    } else {
+        0.0
+    }
+    let right_w = if quick {
+        kbd_w
+    } else {
+        badge_tw
+    }
+    let gap_right = if quick {
+        8.0
+    } else {
+        6.0
+    }
+    // colW = rightEdge - rightW - 8 - colX in C++ (rightEdge = row.r - 9, colX = row.x + 49). The
+    // badge text rect is rightW + 2 wide (ends at rightEdge), so the gap before it is 6.
+    let extra = if quick {
+        0.0
+    } else {
+        2.0
+    }
+    let col_w = row_w - 18.0 - 30.0 - 10.0 - right_w - gap_right - extra
+    // Icon tile: panel fill when selected else raised; hairline_soft border over the tile fill.
+    let tile_bg = if selected {
+        t.panel
+    } else {
+        t.raised
+    }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline_soft, tile_bg)),
+    })
+    let icon_col = if selected {
+        t.accent_text
+    } else {
+        t.muted
+    }
+    v.row("${id}-row", ui.Box {
+        w: .Fixed(row_w),
+        h: .Fixed(REP_PALV_ROW_H),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets {
+            left: 9.0,
+            top: 0.0,
+            right: 9.0,
+            bottom: 0.0,
+        },
+        style: st,
+    }) { mut v =>
+        v.col("tile-col", ui.Box {
+            w: .Fixed(REP_PALV_ROW_ICON),
+            h: .Fixed(REP_PALV_ROW_H),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 8.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(REP_PALV_ROW_ICON),
+                h: .Fixed(REP_PALV_ROW_ICON),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: tile_st,
+            }) { mut v =>
+                rep_icon(mut v, "ic", rep_palv_icon(item.icon.clone()), 16.0, icon_col)
+            }
+        }
+        rep_gap_w(mut v, "g0", 10.0)
+        v.col("txt", ui.Box {
+            w: .Fixed(col_w),
+            h: .Fixed(REP_PALV_ROW_H),
+            gap: 0.0,
+            align: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 4.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "title", item.title.clone(), theme.body_medium(), t.text, .Left, col_w)
+            rep_gap_h(mut v, "tg", 1.0)
+            rep_label_w(mut v, "detail", item.detail.clone(), theme.small(), t.muted, .Left, col_w)
+        }
+        rep_gap_w(mut v, "g1", gap_right)
+        if quick {
+            v.col("kbd-col", ui.Box {
+                w: .Fixed(kbd_w),
+                h: .Fixed(REP_PALV_ROW_H),
+                gap: 0.0,
+                justify: .Center,
+            }) { mut v =>
+                rep_kbd(mut v, "enter-kbd", "Enter", t)
+            }
+        } else {
+            let badge_col = if selected {
+                t.accent_text
+            } else {
+                t.muted
+            }
+            v.col("badge-col", ui.Box {
+                w: .Fixed(badge_tw + 2.0),
+                h: .Fixed(REP_PALV_ROW_H),
+                gap: 0.0,
+                justify: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "badge", item.badge.clone(), theme.small(), badge_col, .Right, badge_tw + 2.0)
+            }
+        }
+    }
+    v.on_click(.Cmd(id.clone()))
+}
+
+/// Empty state (`drawEmptyState`, `palette.cpp:392-416`): 40 px tile, `No matches for “query”`
+/// title, centred body copy.
+fn rep_palv_empty(query: str, pw: f32, body_h: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let avail_w = std.num.max<f32>(80.0, pw - 48.0)
+    let body_w = std.num.min<f32>(REP_PALV_EMPTY_BODY_W, std.num.max<f32>(120.0, pw - 48.0))
+    let title = "No matches for “${query}”"
+    let full_tw = v.measure_text(title.clone(), theme.body_medium())
+    let shown = if full_tw > avail_w {
+        rep_elide(mut v, title.clone(), theme.body_medium(), avail_w)
+    } else {
+        title.clone()
+    }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline, t.raised)),
+    })
+    v.col("pal-empty", ui.Box {
+        w: .Fixed(pw),
+        h: .Hug,
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+        pad: ui.Insets {
+            left: 0.0,
+            top: REP_PALV_EMPTY_PAD_Y,
+            right: 0.0,
+            bottom: REP_PALV_EMPTY_PAD_Y,
+        },
+    }) { mut v =>
+        v.row("empty-tile", ui.Box {
+            w: .Fixed(REP_PALV_EMPTY_TILE),
+            h: .Fixed(REP_PALV_EMPTY_TILE),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+            style: tile_st,
+        }) { mut v =>
+            rep_icon(mut v, "ic", .Search, 19.0, t.muted)
+        }
+        rep_gap_h(mut v, "eg0", REP_PALV_EMPTY_GAP)
+        v.row("empty-title-row", ui.Box {
+            w: .Fixed(avail_w),
+            h: .Fixed(19.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            rep_label_w(mut v, "title", shown.clone(), theme.body_medium(), t.text_soft, .Center, avail_w)
+        }
+        rep_gap_h(mut v, "eg1", REP_PALV_EMPTY_GAP)
+        v.col("empty-body", ui.Box {
+            w: .Fixed(body_w),
+            h: .Fixed(body_h),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            rep_palv_wrap(mut v, "body", REP_PALV_EMPTY_BODY, theme.small(), t.muted, .Center, body_w)
+        }
+    }
+}
+
+/// Footer (`drawFooter`, `palette.cpp:465-489`): top 1 px hairline_soft; "N results" at +14;
+/// right group kbd "↑↓" Move · kbd "Enter" Run · kbd "Esc" Close, 12 px between groups.
+fn rep_palv_footer(count: u64, pw: f32, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let count_text = if count == 1u64 {
+        "1 result"
+    } else {
+        "${count} results"
+    }
+    let rule_st = v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) })
+    v.stack("pal-foot", ui.Box {
+        w: .Fixed(pw),
+        h: .Fixed(REP_PALV_FOOTER_H),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("foot-row", ui.Box {
+            w: .Fixed(pw),
+            h: .Fixed(REP_PALV_FOOTER_H),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 14.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_hug(mut v, "count", count_text.clone(), theme.small(), t.muted, .Left)
+            v.space()
+            rep_kbd(mut v, "k-move", "↑↓", t)
+            rep_gap_w(mut v, "g-move", 5.0)
+            rep_label_hug(mut v, "l-move", "Move", theme.small(), t.muted, .Left)
+            rep_gap_w(mut v, "g1", 12.0)
+            rep_kbd(mut v, "k-run", "Enter", t)
+            rep_gap_w(mut v, "g-run", 5.0)
+            rep_label_hug(mut v, "l-run", "Run", theme.small(), t.muted, .Left)
+            rep_gap_w(mut v, "g2", 12.0)
+            rep_kbd(mut v, "k-close", "Esc", t)
+            rep_gap_w(mut v, "g-close", 5.0)
+            rep_label_hug(mut v, "l-close", "Close", theme.small(), t.muted, .Left)
+        }
+        v.col("foot-rule-col", ui.Box {
+            w: .Fixed(pw),
+            h: .Fixed(REP_PALV_FOOTER_H),
+            gap: 0.0,
+            justify: .Start,
+        }) { mut v =>
+            v.rect("foot-rule", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(1.0),
+                style: rule_st,
+            })
+        }
+    }
+}
+
+/// Palette overlay layer (`paintPalette`, `palette.cpp:493-618`). Call inside the root stack while
+/// `s.overlay` is `.Palette`.
+pub fn rep_palette_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let results = rep_palette_results(s)
+    let n = results.len()
+    let pw = std.num.min<f32>(REP_PALV_W, vw)
+    let sfont = rep_palv_search_font()
+    let query = s.palette.query.clone()
+    let trimmed = query.trim().clone()
+    let empty_query = query.is_empty()
+    let body_w = std.num.min<f32>(REP_PALV_EMPTY_BODY_W, std.num.max<f32>(120.0, pw - 48.0))
+    let empty_body_h = if n == 0u64 {
+        rep_wrap_h(mut v, REP_PALV_EMPTY_BODY, theme.small(), body_w)
+    } else {
+        0.0
+    }
+    let content_h = if n > 0u64 {
+        rep_palv_list_h(n)
+    } else {
+        REP_PALV_EMPTY_PAD_Y * 2.0 + REP_PALV_EMPTY_TILE + REP_PALV_EMPTY_GAP + 19.0 + REP_PALV_EMPTY_GAP + empty_body_h
+    }
+    let viewport_h = std.num.min<f32>(content_h, REP_PALV_LIST_MAX_H)
+    let panel_h = REP_PALV_SEARCH_H + viewport_h + REP_PALV_FOOTER_H
+    // Clamp the highlight to the live result count.
+    let sel: u64 = if n == 0u64 {
+        0u64
+    } else if s.palette.selected < 0i64 {
+        0u64
+    } else if s.palette.selected.to_u64() >= n {
+        n - 1u64
+    } else {
+        s.palette.selected.to_u64()
+    }
+    // Search row geometry.
+    let esc_w = rep_kbd_w(mut v, "Esc")
+    let field_w = std.num.max<f32>(40.0, pw - 102.0 - esc_w)
+    let ink = if empty_query {
+        t.faint
+    } else {
+        t.text
+    }
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: 0.0,
+        pad: ui.Insets {
+            left: 7.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+        font: sfont,
+        color: .Some(ink),
+        caret_ink: .Some(t.text),
+    })
+    // Caret: at field.x + 0.5 when empty, else after the text (capped to the visible tail).
+    let tw = if empty_query {
+        0.0
+    } else {
+        v.measure_text(query.clone(), sfont)
+    }
+    let avail = std.num.max<f32>(10.0, field_w - 9.0)
+    let caret_x = if empty_query {
+        0.5
+    } else {
+        let raw = 7.0 + std.num.min<f32>(tw, avail) + 1.0
+        std.num.min<f32>(raw, std.num.max<f32>(0.0, field_w - 1.5))
+    }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_LG,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.overlay_border, t.panel)),
+        shadow_blur: 6.0,
+        shadow_dy: 12.0,
+        shadow_alpha: rep_clamp01(t.shadow.a),
+    })
+    let row_w = pw - REP_PALV_LIST_PAD * 2.0
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + panel) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-pal-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "pal-scrim", t, .Some(.Cmd("overlay:scrim")))
+        v.col("pal-pos", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 0.0,
+                top: REP_PALV_TOP,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.col("pal-panel", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(panel_h),
+                gap: 0.0,
+                align: .Start,
+                style: panel_st,
+            }) { mut v =>
+                // ---- search row (h 54, bottom 1 px hairline_soft) ----
+                v.stack("pal-search", ui.Box {
+                    w: .Fixed(pw),
+                    h: .Fixed(REP_PALV_SEARCH_H),
+                    gap: 0.0,
+                }) { mut v =>
+                    v.row("pal-srow", ui.Box {
+                        w: .Fixed(pw),
+                        h: .Fixed(REP_PALV_SEARCH_H),
+                        gap: 0.0,
+                        align: .Center,
+                        justify: .Start,
+                        pad: ui.Insets {
+                            left: 16.0,
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        rep_icon(mut v, "pal-mag", .Search, 18.0, t.muted)
+                        rep_gap_w(mut v, "sp0", 10.0)
+                        v.stack("pal-field-stack", ui.Box {
+                            w: .Fixed(field_w),
+                            h: .Fixed(34.0),
+                            gap: 0.0,
+                        }) { mut v =>
+                            v.field(
+                                "palette-query",
+                                REP_PALV_PLACEHOLDER,
+                                query.clone(),
+                                ui.FieldSpec {
+                                    w: ui.Sizing.Fixed { pt: field_w },
+                                    h: ui.Sizing.Fixed { pt: 34.0 },
+                                    font: .Some(sfont),
+                                    style: field_st,
+                                },
+                                { move x => .Edit("palette-query", x) },
+                            )
+                            // Focus-owned arrow keys on the query field: the focused field claims
+                            // Up/Down on macOS ahead of `View.key`, so bind the palette navigation
+                            // here too (fires only while the query field holds focus).
+                            v.on_key(ui.KeyIn.Up, ui.Mods {}, .Cmd("palette:up"))
+                            v.on_key(ui.KeyIn.Down, ui.Mods {}, .Cmd("palette:down"))
+                            v.col("pal-caret-pos", ui.Box {
+                                w: .Fixed(field_w),
+                                h: .Fixed(34.0),
+                                gap: 0.0,
+                                align: .Start,
+                                justify: .Start,
+                                pad: ui.Insets {
+                                    left: caret_x,
+                                    top: 8.0,
+                                    right: 0.0,
+                                    bottom: 0.0,
+                                },
+                            }) { mut v =>
+                                v.rect("pal-caret", ui.Box {
+                                    w: .Fixed(1.5),
+                                    h: .Fixed(18.0),
+                                    style: v.style(ui.Style { bg: .Some(t.text) }),
+                                })
+                            }
+                        }
+                        rep_gap_w(mut v, "sp1", 10.0)
+                        rep_icon_btn(
+                            mut v,
+                            "pal-clear",
+                            .X,
+                            26.0,
+                            26.0,
+                            .Ghost,
+                            t,
+                            13.0,
+                            t.panel,
+                            .Some(.Cmd("palette:clear")),
+                        )
+                        rep_gap_w(mut v, "sp2", 10.0)
+                        rep_kbd(mut v, "pal-esc", "Esc", t)
+                    }
+                    v.col("pal-search-rule-col", ui.Box {
+                        w: .Fixed(pw),
+                        h: .Fixed(REP_PALV_SEARCH_H),
+                        gap: 0.0,
+                        justify: .End,
+                    }) { mut v =>
+                        v.rect("pal-search-rule", ui.Box {
+                            w: .Fixed(pw),
+                            h: .Fixed(1.0),
+                            style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                        })
+                    }
+                }
+                // ---- results viewport (clipped, scrollable; CppTerm id `palette-list`) ----
+                if n == 0u64 {
+                    v.scroll("palette-list", ui.Box {
+                        w: .Fixed(pw),
+                        h: .Fixed(viewport_h),
+                        gap: 0.0,
+                    }) { mut v =>
+                        rep_palv_empty(trimmed.clone(), pw, empty_body_h, t, mut v)
+                    }
+                } else {
+                    v.scroll("palette-list", ui.Box {
+                        w: .Fixed(pw),
+                        h: .Fixed(viewport_h),
+                        gap: REP_PALV_ROW_GAP,
+                        pad: ui.Insets {
+                            left: REP_PALV_LIST_PAD,
+                            top: REP_PALV_LIST_PAD,
+                            right: REP_PALV_LIST_PAD,
+                            bottom: REP_PALV_LIST_PAD,
+                        },
+                    }) { mut v =>
+                        for i in 0..n {
+                            rep_palv_row(results[i].clone(), i, i == sel, row_w, t, mut v)
+                        }
+                    }
+                }
+                rep_palv_footer(n, pw, t, mut v)
+            }
+            v.on_click(.Cmd("palette:panel"))
+        }
+    }
+    // Palette key routing (`App::onKey`, actions.cpp:53-67): Esc closes, Ctrl+K toggles the
+    // palette closed, Up/Down move the highlight, Enter runs the selected row. These bind to the
+    // modal overlay wrapper (`rep-ov-host`), so they win over any base binding.
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .Cmd("overlay:close"))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Cmd("palette:run"))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Cmd("palette:up"))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Cmd("palette:down"))
+    // C++ swallows Tab in the palette (`if (key == Qt::Key_Tab) return true;`) so focus never
+    // wanders to the clear button; routing it through `palette:panel` keeps the query focused.
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Cmd("palette:panel"))
+    v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Cmd("palette:panel"))
+}

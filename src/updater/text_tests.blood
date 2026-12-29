@@ -1,0 +1,121 @@
+/// Text helper tests: clean_text, truncate_utf8, notes_preview, json_quote (offline, pure).
+namespace bloodterm.updater
+
+test "updater text: clean_text matches CppTerm cleanText cases" {
+    // "line1\r\nline2<BEL>\tend" with keep_whitespace -> "line1\nline2\tend"
+    let b = std.text.Builder.new()
+    b.push_str("line1\r\nline2")
+    b.push_scalar(7u32)
+    b.push_str("\tend")
+    let input = b.finish()
+    assert clean_text(input.clone(), 64u64, true) == "line1\nline2\tend"
+    let collapsed = clean_text(input, 64u64, false)
+    assert collapsed == "line1 line2 end"
+
+    // "curl: <ESC>[31mfailed\nplease retry" collapsed -> "curl: [31mfailed please retry"
+    let c = std.text.Builder.new()
+    c.push_str("curl: ")
+    c.push_scalar(27u32)
+    c.push_str("[31mfailed\nplease retry")
+    assert clean_text(c.finish(), 64u64, false) == "curl: [31mfailed please retry"
+
+    // Spaces collapse between words; leading/trailing whitespace drops when !keep_whitespace.
+    assert clean_text("  a   b  ", 64u64, false) == "a b"
+    assert clean_text("a\tb", 64u64, false) == "a b"
+    // keep_whitespace preserves spaces and drops \r and other controls.
+    assert clean_text("  a  b ", 64u64, true) == "  a  b "
+    assert clean_text("", 64u64, true) == ""
+    // Non-breaking space U+00A0 collapses like other Unicode whitespace when !keep_whitespace.
+    let nbsp = std.text.Builder.new()
+    nbsp.push_str("a")
+    nbsp.push_scalar(0xA0u32)
+    nbsp.push_str("b")
+    assert clean_text(nbsp.finish(), 64u64, false) == "a b"
+
+    // Byte cap: ASCII prefix; never splits a scalar; stops at the first scalar that would not fit.
+    assert clean_text("abcdef", 3u64, false) == "abc"
+    assert clean_text("héllo", 2u64, false) == "h"
+    assert clean_text("héllo", 3u64, false) == "hé"
+    assert clean_text("ab\ncd", 3u64, true) == "ab\n"
+    assert clean_text("ab\ncd", 2u64, true) == "ab"
+    // \r is dropped before counting toward the cap.
+    assert clean_text("a\r\nb", 2u64, true) == "a\n"
+}
+
+test "updater text: truncate_utf8 keeps scalar boundaries" {
+    assert truncate_utf8("héllo", 2u64) == "h"
+    assert truncate_utf8("héllo", 3u64) == "hé"
+    assert truncate_utf8("héllo", 4u64) == "hél"
+    assert truncate_utf8("héllo", 0u64) == ""
+    assert truncate_utf8("hello", 10u64) == "hello"
+    assert truncate_utf8("hello", 5u64) == "hello"
+    assert truncate_utf8("hello", 0u64) == ""
+    assert truncate_utf8("hello", 4u64) == "hell"
+    // 4-byte scalar needs all four bytes.
+    let emoji = "😀"
+    assert emoji.len() == 4u64
+    assert truncate_utf8("a😀b", 4u64) == "a"
+    assert truncate_utf8("a😀b", 5u64) == "a😀"
+    assert truncate_utf8("a😀b", 6u64) == "a😀b"
+}
+
+test "updater text: notes_preview caps lines and length" {
+    assert notes_preview("") == ""
+    assert notes_preview("  \n\t ") == ""
+    assert notes_preview("line1\nline2") == "line1\nline2"
+    assert notes_preview("  padded  ") == "padded"
+
+    // 9 lines: only the first 8 kept and an ellipsis appended.
+    let b = std.text.Builder.new()
+    for i in 0..9u64 {
+        if i > 0u64 {
+            b.push_str("\n")
+        }
+        b.push_str("l${i}")
+    }
+    let nine = notes_preview(b.finish())
+    assert nine.ends_with("…")
+    assert !nine.contains("\nl8")
+    assert nine.starts_with("l0\nl1")
+    assert nine.len() == "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7".len() + 3u64
+
+    // 700 characters on one line: 600 scalars + ellipsis.
+    let long = std.text.Builder.new()
+    for _ in 0..700u64 {
+        long.push_str("x")
+    }
+    let lp = notes_preview(long.finish())
+    assert lp.len() == 603u64
+    assert lp.ends_with("…")
+
+    // Exactly 8 lines and at most 600 characters is returned unchanged.
+    let ok = std.text.Builder.new()
+    for i in 0..8u64 {
+        if i > 0u64 {
+            ok.push_str("\n")
+        }
+        ok.push_str("l${i}")
+    }
+    assert notes_preview(ok.finish()) == "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7"
+
+    // Exactly 600 characters is unchanged; 601 is cut to 600 + ellipsis.
+    let exact_b = std.text.Builder.new()
+    for _ in 0..600u64 {
+        exact_b.push_str("y")
+    }
+    let exact = exact_b.finish()
+    assert notes_preview(exact.clone()) == exact
+    assert notes_preview("${exact}z").len() == 603u64
+    assert notes_preview("${exact}z").ends_with("…")
+}
+
+test "updater text: json_quote escapes" {
+    assert json_quote("plain") == "\"plain\""
+    assert json_quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert json_quote("a\nb\tc\rd") == "\"a\\nb\\tc\\rd\""
+    let ctrl = std.text.Builder.new()
+    ctrl.push_scalar(1u32)
+    assert json_quote(ctrl.finish()) == "\"\\u0001\""
+    assert json_quote("héllo") == "\"héllo\""
+    assert json_quote("") == "\"\""
+}

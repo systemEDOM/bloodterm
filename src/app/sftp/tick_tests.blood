@@ -1,0 +1,116 @@
+/// Phase 2 SFTP tests: tick scheduling through `rep_update` (`.Cmd` arms, `.Tick` advances and
+/// re-arms, snap runs stay static).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Tick scheduling through rep_update (.Cmd arms, .Tick advances/re-arms, snap static)
+// ---------------------------------------------------------------------------
+test "rep sftp tick scheduling via rep_update" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "sftp")
+        assert s.sftp_tick_armed == false
+        // A command while the queue is visible with an Active transfer arms one 16 ms tick.
+        let c1 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("sftp:aim-local"), mut c1)
+        assert s.sftp_tick_armed
+        assert c1.len() == 1u64
+        let e1 = c1.pop()
+        match move e1 {
+            .Some(.After { delay_ns, msg }) => {
+                assert delay_ns == 16_000_000u64
+                let got_tick = false
+                match move msg {
+                    .Tick => {
+                        got_tick = true
+                    }
+                    _ => ()
+                }
+                assert got_tick
+            }
+            _ => {
+                assert false
+            }
+        }
+        // Another command while armed does not schedule a duplicate timer.
+        let c2 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("sftp:refresh"), mut c2)
+        assert c2.len() == 0u64
+        assert s.sftp_tick_armed
+        // .Tick consumes the timer: advances the fixture Active transfer by 16 ms and re-arms.
+        let before = s.sftp.transfers[1u64].done
+        let f0 = s.frames
+        let c3 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c3)
+        assert s.frames == f0 + 1u64
+        assert rep_s_approx(s.sftp.transfers[1u64].done, before + 6200000.0 * 0.016)
+        assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+        assert c3.len() == 1u64
+        assert s.sftp_tick_armed
+        // Finishing the last Active transfer stops the chain (no re-arm).
+        s.sftp.transfers[1u64].done = s.sftp.transfers[1u64].total.to_f64() - 1.0
+        let c4 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c4)
+        assert s.sftp.transfers[1u64].status == REP_XFER_DONE
+        assert s.sftp.transfers[1u64].done == s.sftp.transfers[1u64].total.to_f64()
+        assert c4.len() == 0u64
+        assert s.sftp_tick_armed == false
+        let c5 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c5)
+        assert c5.len() == 0u64
+        assert s.sftp_tick_armed == false
+        // Hidden queue (Terminal view, no dock): no arming, no advancing.
+        apply_scene(mut s, "workspace")
+        s.sftp = rep_sftp_demo_state()
+        assert s.view is .Terminal
+        assert s.files_dock == false
+        let c6 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("collapse-sidebar"), mut c6)
+        assert c6.len() == 0u64
+        assert s.sftp_tick_armed == false
+        let before2 = s.sftp.transfers[1u64].done
+        let c7 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c7)
+        assert s.sftp.transfers[1u64].done == before2
+        assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+        assert c7.len() == 0u64
+        // Files dock visible from the terminal view counts as visible.
+        let c8 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("files-action"), mut c8)
+        assert s.files_dock
+        assert c8.len() == 1u64
+        assert s.sftp_tick_armed
+        let before3 = s.sftp.transfers[1u64].done
+        let c9 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c9)
+        assert rep_s_approx(s.sftp.transfers[1u64].done, before3 + 6200000.0 * 0.016)
+        assert c9.len() == 1u64
+        // Snapshot runs never arm or advance transfers; snap ticks keep the 8-frame schedule.
+        apply_scene(mut s, "sftp")
+        s.snap = true
+        s.frames = 0u64
+        s.sftp_tick_armed = false
+        let done0 = s.sftp.transfers[1u64].done
+        let c10 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("sftp:aim-local"), mut c10)
+        assert c10.len() == 0u64
+        assert s.sftp_tick_armed == false
+        let c11 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c11)
+        assert s.frames == 1u64
+        assert s.sftp.transfers[1u64].done == done0
+        assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+        assert c11.len() == 1u64
+        s.frames = 7u64
+        let c12 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Tick, mut c12)
+        assert s.frames == 8u64
+        assert c12.len() == 0u64
+        assert s.sftp.transfers[1u64].done == done0
+        // Starting a transfer via command in snap mode does not arm transfer ticks either.
+        let c13 = ui.Cmds.new<RepMsg>()
+        rep_update(mut s, .Cmd("sftp:download"), mut c13)
+        assert c13.len() == 0u64
+        assert s.sftp_tick_armed == false
+    }
+}

@@ -1,0 +1,453 @@
+/// Replica app actions + demo command dispatch (CppTerm `app.cpp` dispatch + `auth.cpp` /
+/// `shell.cpp` / `settings.cpp` / `split_menu.cpp` basics). Phase 2 overlay commands plug into
+/// `rep_cmd` before the shell fallback.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Small parse helpers
+// ---------------------------------------------------------------------------
+fn rep_parse_id(text: str) -> i64 {
+    let n = std.num.parse_u64(text.trim()) ?? 0u64
+    n.to_i64()
+}
+
+fn rep_rfind_byte(s: str, ch: u8) -> i64 {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+// ---------------------------------------------------------------------------
+// Toasts (`app.cpp:824-828`)
+// ---------------------------------------------------------------------------
+fn rep_push_toast(mut s: RepState, kind: u8, text: str) {
+    while s.toasts.len() >= REP_TOAST_MAX {
+        let rest: Vec<RepToast> = []
+        let i = 1u64
+        while i < s.toasts.len() {
+            rest.push(s.toasts[i].clone())
+            i += 1u64
+        }
+        s.toasts = rest
+    }
+    let id = s.next_toast_id
+    s.next_toast_id += 1u64
+    // `expires_at_ms` is stamped from `s.now_ms` (the demo fixture clock, 0 in most scenes). Live
+    // sessions never advance `s.now_ms`, so `rep_toasts_sweep` compares against wall time there;
+    // keeping this call free of `std.sys.Clock` avoids pushing a Clock need through every toast
+    // caller (overlays, SFTP transfers, live/ssh). See the glue notes for the live timestamp.
+    s.toasts.push(RepToast { id, kind, text: text.clone(), expires_at_ms: s.now_ms + REP_TOAST_TTL_MS })
+}
+
+/// Drops every toast whose TTL ran out at `now_ms` (`expires_at_ms <= now_ms`), keeping the
+/// remaining toasts in their original column order (oldest on top, newest at the bottom) and
+/// leaving `next_toast_id` untouched so `toast-<id>` keys never repeat. Returns how many toasts
+/// were removed; 0 leaves `s.toasts` exactly as it was. When a toast is removed its live row
+/// leaves the tree and `rep_toast`'s `fade_exit` turns it into a non-interactive exit ghost
+/// (`MotionPref.Instant` spawns none), so the column visibly settles as it expires.
+pub fn rep_toasts_sweep_at(mut s: RepState, now_ms: i64) -> u64 {
+    let keep: Vec<RepToast> = []
+    let removed = 0u64
+    let i = 0u64
+    while i < s.toasts.len() {
+        if s.toasts[i].expires_at_ms <= now_ms {
+            removed += 1u64
+        } else {
+            keep.push(s.toasts[i].clone())
+        }
+        i += 1u64
+    }
+    if removed > 0u64 {
+        s.toasts = keep
+    }
+    removed
+}
+
+/// TTL sweep against the running clock: demo scenes read the fixture clock `s.now_ms` (tests and
+/// captures stay deterministic), live sessions read the wall clock (`rep_now_ms`, millisecond
+/// Unix time) because `s.now_ms` stays frozen at 0 there. Does not arm timers; the update loop
+/// calls it and decides when to poll next.
+pub fn rep_toasts_sweep(mut s: RepState) -> u64 needs { std.sys.Clock } {
+    let now = if s.demo {
+        s.now_ms
+    } else {
+        rep_now_ms()
+    }
+    rep_toasts_sweep_at(mut s, now)
+}
+
+// ---------------------------------------------------------------------------
+// Tabs (`app.cpp:547-607`)
+// ---------------------------------------------------------------------------
+/// `connectHostDemo`: makes a new tab for `s.hosts[host_idx]`, activates it (or makes it the split
+/// pane when `as_split`), focuses it and returns its id.
+fn rep_connect_host_demo(mut s: RepState, host_idx: u64, immediate: bool, as_split: bool) -> u64 {
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let host_id = s.hosts[host_idx].id.clone()
+    let label = s.hosts[host_idx].label.clone()
+    let hostname = s.hosts[host_idx].hostname.clone()
+    let port = s.hosts[host_idx].port
+    let username = s.hosts[host_idx].username.clone()
+    let tab = rep_tab_make(id, host_id, label, hostname, port, username, s.now_ms, immediate)
+    s.tabs.push(tab)
+    if as_split {
+        s.split_tab = id.to_i64()
+    } else {
+        s.active_tab = id.to_i64()
+    }
+    s.focused_terminal = id
+    id
+}
+
+fn rep_activate_tab(mut s: RepState, tab_id: i64, pane: u8) {
+    if rep_tab_index(s, tab_id) < 0i64 {
+        return
+    }
+    if s.split_tab == tab_id {
+        s.focus_pane = 1u8
+    } else {
+        s.active_tab = tab_id
+        s.focus_pane = if pane == 1u8 && s.split_tab >= 0i64 {
+            1u8
+        } else {
+            0u8
+        }
+    }
+    s.focused_terminal = tab_id.to_u64()
+}
+
+fn rep_close_tab(mut s: RepState, tab_id: i64) {
+    let ti = rep_tab_index(s, tab_id)
+    if ti < 0i64 {
+        return
+    }
+    // Live: drop queued opens/pending connects for the tab and defer closing its SSH socket.
+    rep_live_forget_tab(mut s, tab_id.to_u64())
+    // Live SFTP: detach/forget the session when its attached/pending tab closes (no effects).
+    rep_live_sftp_forget_tab(mut s, tab_id.to_u64())
+    let keep: Vec<RepTab> = []
+    let i = 0u64
+    while i < s.tabs.len() {
+        if i != ti.to_u64() {
+            keep.push(s.tabs[i].clone())
+        }
+        i += 1u64
+    }
+    s.tabs = keep
+    if s.split_tab == tab_id {
+        s.split_tab = -1i64
+    }
+    if s.active_tab == tab_id {
+        if s.split_tab >= 0i64 {
+            s.active_tab = s.split_tab
+            s.split_tab = -1i64
+        } else if !s.tabs.is_empty() {
+            s.active_tab = s.tabs[s.tabs.len() - 1u64].id.to_i64()
+        } else {
+            s.active_tab = -1i64
+        }
+    }
+    if s.focused_terminal == tab_id.to_u64() {
+        s.focused_terminal = if s.active_tab >= 0i64 {
+            s.active_tab.to_u64()
+        } else {
+            0u64
+        }
+    }
+    s.focus_pane = 0u8
+    if s.tabs.is_empty() {
+        s.active_tab = -1i64
+        s.split_tab = -1i64
+        s.focused_terminal = 0u64
+        s.files_dock = false
+    }
+    if s.split_tab >= 0i64 && s.split_tab == s.active_tab {
+        s.split_tab = -1i64
+    }
+}
+
+/// First tab id bound to `host_id` (`terminalTabByHost`), or -1.
+fn rep_terminal_tab_by_host(s: RepState, host_id: str) -> i64 {
+    let i = 0u64
+    while i < s.tabs.len() {
+        if !s.tabs[i].host_id.is_empty() && s.tabs[i].host_id == host_id {
+            return s.tabs[i].id.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+// ---------------------------------------------------------------------------
+// Overlay open/close (`app.cpp:691-821`)
+// ---------------------------------------------------------------------------
+fn rep_close_overlay(mut s: RepState) {
+    let was = s.overlay
+    s.overlay = .None
+    if was is .Keychain && s.keychain.return_to_editor {
+        s.keychain.return_to_editor = false
+        s.overlay = .HostEditor
+    }
+    if was is .HostEditor {
+        s.host_form.new_group = ""
+        s.host_form.group_error = ""
+        s.host_form.password = ""
+    }
+    if was is .ImportExport {
+        s.ie.export_pw = ""
+        s.ie.export_pw2 = ""
+        s.ie.import_pw = ""
+    }
+    if was is .Palette {
+        s.palette.query = ""
+    }
+}
+
+fn rep_open_host_editor(mut s: RepState, id: str, ret: str) {
+    s.host_form = RepHostForm {}
+    s.overlay = .HostEditor
+    s.overlay_return = ret.clone()
+    if !id.is_empty() {
+        let hi = rep_host_index(s, id)
+        if hi < 0i64 {
+            s.overlay = .None
+            return
+        }
+        let ix = hi.to_u64()
+        s.host_form.editing_id = id.clone()
+        s.host_form.label = s.hosts[ix].label.clone()
+        s.host_form.hostname = s.hosts[ix].hostname.clone()
+        s.host_form.port = "${s.hosts[ix].port}"
+        s.host_form.username = s.hosts[ix].username.clone()
+        s.host_form.auth = if s.hosts[ix].auth_method is .Key {
+            "key"
+        } else if s.hosts[ix].auth_method is .Agent {
+            "agent"
+        } else {
+            "password"
+        }
+        s.host_form.key_id = s.hosts[ix].key_id.clone()
+        s.host_form.group_id = s.hosts[ix].group_id.clone()
+        s.host_form.favorite = s.hosts[ix].favorite
+        s.host_form.notes = s.hosts[ix].notes.clone()
+        let b = std.text.Builder.new()
+        let t = 0u64
+        while t < s.hosts[ix].tags.len() {
+            if t > 0u64 {
+                b.push_str(", ")
+            }
+            b.push_str(s.hosts[ix].tags[t].clone())
+            t += 1u64
+        }
+        s.host_form.tags = b.finish()
+        if s.host_form.auth == "key" && s.host_form.key_id.is_empty() && !s.keys.is_empty() {
+            s.host_form.key_id = s.keys[0u64].id.clone()
+        }
+    } else {
+        if !s.keys.is_empty() {
+            s.host_form.key_id = s.keys[0u64].id.clone()
+        }
+    }
+}
+
+fn rep_open_keychain(mut s: RepState, ret: str) {
+    s.keychain = RepKeychainState {}
+    s.overlay = .Keychain
+    s.overlay_return = ret.clone()
+    if !s.keys.is_empty() {
+        s.keychain.selected = s.keys[0u64].id.clone()
+    }
+}
+
+fn rep_open_known_hosts(mut s: RepState, ret: str) {
+    s.known_del_ask = ""
+    s.overlay = .KnownHosts
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_snippets(mut s: RepState, id: str, ret: str) {
+    s.snippet = RepSnippetState {}
+    s.overlay = .Snippets
+    s.overlay_return = ret.clone()
+    if !id.is_empty() {
+        let i = 0u64
+        while i < s.snippets.len() {
+            if s.snippets[i].id == id {
+                s.snippet.editing_id = s.snippets[i].id.clone()
+                s.snippet.name = s.snippets[i].name.clone()
+                s.snippet.command = s.snippets[i].command.clone()
+                s.snippet.description = s.snippets[i].description.clone()
+                break
+            }
+            i += 1u64
+        }
+    }
+}
+
+fn rep_open_forwarding(mut s: RepState, ret: str) {
+    s.fwd = RepForwardState {}
+    s.overlay = .Forwarding
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_import_export(mut s: RepState, tab: u8, ret: str) {
+    s.ie = RepImportExportState {}
+    s.ie.tab = tab
+    s.overlay = .ImportExport
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_settings(mut s: RepState, ret: str) {
+    s.overlay = .Settings
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_palette(mut s: RepState, ret: str) {
+    s.palette = RepPaletteState {}
+    s.overlay = .Palette
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_split_menu(mut s: RepState, ret: str) {
+    s.overlay = .SplitMenu
+    s.overlay_return = ret.clone()
+}
+
+fn rep_open_host_key_prompt(mut s: RepState, host_id: str) {
+    let hi = rep_host_index(s, host_id)
+    if hi < 0i64 {
+        return
+    }
+    let ix = hi.to_u64()
+    let pk = rep_presented_key(s, s.hosts[ix].label.clone(), s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+    s.host_key = RepHostKeyState {}
+    s.host_key.active = true
+    s.host_key.host_id = s.hosts[ix].id.clone()
+    s.host_key.host_label = s.hosts[ix].label.clone()
+    s.host_key.target = rep_host_target_full(s.hosts[ix].hostname.clone(), s.hosts[ix].port, s.hosts[ix].username.clone())
+    s.host_key.key_type = pk.key_type.clone()
+    s.host_key.fingerprint = pk.fingerprint.clone()
+    s.overlay = .HostKey
+}
+
+// ---------------------------------------------------------------------------
+// Host / quick connect (`app.cpp:609-688`)
+// ---------------------------------------------------------------------------
+fn rep_open_host(mut s: RepState, host_id: str) {
+    let hi = rep_host_index(s, host_id)
+    if hi < 0i64 {
+        return
+    }
+    let ix = hi.to_u64()
+    let existing = rep_terminal_tab_by_host(s, host_id)
+    if existing >= 0i64 {
+        rep_activate_tab(mut s, existing, 0u8)
+        s.overlay = .None
+        if !s.demo {
+            // Live: an offline live tab (Disconnected/Failed/WaitingHostKey, no session)
+            // reconnects when its host row / palette entry is activated again.
+            rep_live_reconnect_tab(mut s, existing, ix)
+        }
+        return
+    }
+    if !s.demo {
+        rep_live_open_host(mut s, ix)
+        return
+    }
+    let kh = rep_known_for_index(s, s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+    let pk = rep_presented_key(s, s.hosts[ix].label.clone(), s.hosts[ix].hostname.clone(), s.hosts[ix].port)
+    let mismatch = rep_is_mismatch_host(s, s.hosts[ix].label.clone())
+    if kh < 0i64 || mismatch {
+        s.host_key = RepHostKeyState {}
+        s.host_key.active = true
+        s.host_key.host_id = s.hosts[ix].id.clone()
+        s.host_key.host_label = s.hosts[ix].label.clone()
+        s.host_key.target = rep_host_target_full(s.hosts[ix].hostname.clone(), s.hosts[ix].port, s.hosts[ix].username.clone())
+        s.host_key.key_type = pk.key_type.clone()
+        s.host_key.fingerprint = pk.fingerprint.clone()
+        s.host_key.mismatch = mismatch
+        if mismatch && kh >= 0i64 {
+            let kix = kh.to_u64()
+            s.host_key.trusted_fp = s.known[kix].fingerprint_sha256.clone()
+            s.host_key.trusted_type = s.known[kix].key_type.clone()
+        }
+        s.overlay = .HostKey
+        return
+    }
+    let _tab_id = rep_connect_host_demo(mut s, ix, true, false)
+    s.overlay = .None
+}
+
+/// `connectQuickDemo`: `user@host[:port]` (user defaults to `deploy`). Opens a matching host or
+/// makes an ephemeral demo tab labelled with the hostname.
+fn rep_connect_quick_demo(mut s: RepState, input: str) {
+    let text = input.trim().clone()
+    let at_pos = rep_find_byte(text, 64u8)  // '@'
+    let user = if at_pos >= 0i64 {
+        text[0u64..at_pos.to_u64()].clone()
+    } else {
+        "deploy".clone()
+    }
+    let hp0 = if at_pos >= 0i64 {
+        text[(at_pos.to_u64() + 1u64)..].clone()
+    } else {
+        text.clone()
+    }
+    let mut_hp = hp0.clone()
+    let mut_port: u16 = 22u16
+    let colon = rep_rfind_byte(mut_hp.clone(), 58u8)  // ':'
+    let hp = if colon >= 0i64 {
+        let port_txt = mut_hp[(colon.to_u64() + 1u64)..].clone()
+        let parsed = std.num.parse_u64(port_txt) ?? 22u64
+        mut_port = if parsed >= 1u64 && parsed <= 65535u64 {
+            parsed.to_u16()
+        } else {
+            22u16
+        }
+        mut_hp[0u64..colon.to_u64()].clone()
+    } else {
+        mut_hp
+    }
+    let final_user = if user.is_empty() {
+        "deploy".clone()
+    } else {
+        user
+    }
+    if hp.is_empty() {
+        return
+    }
+    let i = 0u64
+    while i < s.hosts.len() {
+        if s.hosts[i].hostname == hp && s.hosts[i].port == mut_port && s.hosts[i].username == final_user {
+            let hid = s.hosts[i].id.clone()
+            rep_open_host(mut s, hid)
+            return
+        }
+        i += 1u64
+    }
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let tab = rep_tab_make(id, "", hp.clone(), hp.clone(), mut_port, final_user, s.now_ms, true)
+    s.tabs.push(tab)
+    s.active_tab = id.to_i64()
+    s.focused_terminal = id
+    s.focus_pane = 0u8
+    s.overlay = .None
+}
+
+fn rep_find_byte(s: str, ch: u8) -> i64 {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}

@@ -1,0 +1,544 @@
+/// Replica SFTP / Files lane — file pane (split from `sftp.blood`): `paintFilePane`
+/// (`sftp.cpp:414-574`) with pane header, breadcrumbs, column headers, empty-folder state,
+/// file rows (click + in-app drag & drop) and the scrollable pane body.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// File pane (`paintFilePane`, `sftp.cpp:414-574`)
+// ---------------------------------------------------------------------------
+
+fn rep_sftp_pane_header(
+    side: u8,
+    pw: f32,
+    active: bool,
+    pane_bg: ui.Color,
+    count: u64,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let sn = rep_sf_side_name(side)
+    let is_local = side == REP_SIDE_LOCAL
+    let label = if is_local { "Local" } else { "Remote" }
+    let label_font = theme.body_semi()
+    let label_lh = rep_line_pitch(label_font)
+    let label_w = v.measure_text(label, label_font)
+    let count_label = if count == 1u64 {
+        "1 item".clone()
+    } else {
+        "${count} items"
+    }
+    let count_w = v.measure_text(count_label.clone(), theme.mono_micro())
+    let badge_w = rep_badge_w(mut v, "Active")
+    let icon: RepIcon = if is_local {
+        .Terminal
+    } else {
+        .Server
+    }
+    let icol = if is_local {
+        t.muted
+    } else if active {
+        t.accent_text
+    } else {
+        t.muted
+    }
+    v.stack("phe-${sn}", ui.Box {
+        w: .Fixed(pw),
+        h: .Fixed(40.0),
+        gap: 0.0,
+        style: v.style(ui.Style { hover_bg: .Some(rep_flat(t.hover, pane_bg)) }),
+    }) { mut v =>
+        v.on_click(.Cmd("sftp:aim-${sn}"))
+        rep_sf_at(mut v, "ic", 14.0, 12.0, |mut v| {
+            rep_icon(mut v, "i", icon, 16.0, icol)
+        })
+        rep_sf_at(mut v, "lbl", 38.0, (40.0 - label_lh) * 0.5, |mut v| {
+            rep_sf_text(mut v, "t", label, label_font, t.text, .Left, label_w + 2.0)
+        })
+        if active {
+            rep_sf_at(mut v, "badge", 38.0 + label_w + 8.0, 10.0, |mut v| {
+                rep_badge(mut v, "b", "Active", .Accent, t, pane_bg, badge_w)
+            })
+        }
+        rep_sf_at(mut v, "cnt", pw - 14.0 - count_w - 2.0, (40.0 - 16.0) * 0.5, |mut v| {
+            rep_sf_text(mut v, "c", count_label, theme.mono_micro(), t.muted, .Right, count_w + 2.0)
+        })
+        rep_sf_at(mut v, "line", 0.0, 39.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, pane_bg)) }),
+            })
+        })
+    }
+}
+
+fn rep_sftp_crumbs(
+    is_local: bool,
+    pw: f32,
+    path: Vec<str>,
+    pane_bg: ui.Color,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let sn = if is_local { "local" } else { "remote" }
+    let font = theme.small_medium()
+    let limit = pw - 8.0
+    let c_text: Vec<str> = []
+    let c_depth: Vec<u64> = []
+    let c_x: Vec<f32> = []
+    let c_w: Vec<f32> = []
+    let c_last: Vec<bool> = []
+    let c_chev: Vec<f32> = []
+    let orphan_chev = -1.0
+    let cx = 10.0
+    let root_text = if is_local { "C:" } else { "/" }
+    let root_w = v.measure_text(root_text, font) + 12.0
+    // Live local paths keep the drive segment ("C:") first; the root crumb already shows "C:",
+    // so hide that segment and keep crumb depths pointing at real path truncations. Demo paths
+    // start at "Users" (base 0), so their crumbs are unchanged.
+    let base = if is_local && !path.is_empty() && path[0u64].ends_with(":") {
+        1u64
+    } else {
+        0u64
+    }
+    if cx + root_w <= limit {
+        c_text.push(root_text.clone())
+        c_depth.push(base)
+        c_x.push(cx)
+        c_w.push(root_w)
+        c_last.push(path.len() <= base)
+        c_chev.push(-1.0)
+        cx += root_w
+        let i = base
+        let stop = false
+        loop {
+            if stop || i >= path.len() {
+                break
+            }
+            if cx + 13.0 > limit {
+                break
+            }
+            let chx = cx
+            cx += 13.0
+            let cw = v.measure_text(path[i].clone(), font) + 12.0
+            if cx + cw > limit {
+                orphan_chev = chx
+                stop = true
+                break
+            }
+            c_text.push(path[i].clone())
+            c_depth.push(i + 1u64)
+            c_x.push(cx)
+            c_w.push(cw)
+            c_last.push(i + 1u64 == path.len())
+            c_chev.push(chx)
+            cx += cw
+            i += 1u64
+        }
+    }
+    let hover_bg = rep_flat(t.hover, pane_bg)
+    v.stack("crumbs", ui.Box {
+        w: .Fixed(pw),
+        h: .Fixed(34.0),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("crumbs-row", ui.Box {
+            w: .Fixed(pw),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            let cur = 0.0
+            for k in 0..c_text.len() {
+                let chx = c_chev[k]
+                if chx >= 0.0 {
+                    let g = chx - cur
+                    if g > 0.0 {
+                        rep_gap_w(mut v, "cg-${k}", g)
+                    }
+                    v.row("chev-${k}", ui.Box {
+                        w: .Fixed(13.0),
+                        h: .Fixed(34.0),
+                        gap: 0.0,
+                        align: .Start,
+                        justify: .Start,
+                        pad: ui.Insets {
+                            left: 1.0,
+                            top: 11.5,
+                            right: 0.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        rep_icon(mut v, "i", .ChevronRight, 11.0, t.faint)
+                    }
+                    cur = chx + 13.0
+                }
+                let gx = c_x[k] - cur
+                if gx > 0.0 {
+                    rep_gap_w(mut v, "cgx-${k}", gx)
+                }
+                let cw = c_w[k]
+                let is_last = c_last[k]
+                let tcol = if is_last { t.text } else { t.muted }
+                v.row("crumb-${k}", ui.Box {
+                    w: .Fixed(cw),
+                    h: .Fixed(22.0),
+                    gap: 0.0,
+                    align: .Center,
+                    justify: .Center,
+                    style: v.style(ui.Style {
+                        hover_bg: .Some(hover_bg),
+                        radius: theme.R_XS,
+                    }),
+                }) { mut v =>
+                    v.on_click(.Cmd("sftp:crumb-${sn}:${c_depth[k]}"))
+                    rep_sf_text(mut v, "t", c_text[k].clone(), font, tcol, .Center, cw)
+                }
+                cur = c_x[k] + cw
+            }
+            if orphan_chev >= 0.0 {
+                let g = orphan_chev - cur
+                if g > 0.0 {
+                    rep_gap_w(mut v, "cg-orphan", g)
+                }
+                v.row("chev-orphan", ui.Box {
+                    w: .Fixed(13.0),
+                    h: .Fixed(34.0),
+                    gap: 0.0,
+                    align: .Start,
+                    justify: .Start,
+                    pad: ui.Insets {
+                        left: 1.0,
+                        top: 11.5,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_icon(mut v, "i", .ChevronRight, 11.0, t.faint)
+                }
+            }
+        }
+        rep_sf_at(mut v, "line", 0.0, 33.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, pane_bg)) }),
+            })
+        })
+    }
+}
+
+fn rep_sftp_cols(pw: f32, pane_bg: ui.Color, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let mod_x = pw - 14.0 - 86.0
+    let size_x = mod_x - 8.0 - 76.0
+    let name_x = 32.0
+    let name_w = std.num.max<f32>(0.0, size_x - 8.0 - name_x)
+    let ty = (26.0 - 15.0) * 0.5
+    let font = theme.micro()
+    v.stack("cols", ui.Box {
+        w: .Fixed(pw),
+        h: .Fixed(26.0),
+        gap: 0.0,
+    }) { mut v =>
+        if name_w > 0.0 {
+            rep_sf_at(mut v, "cn", name_x, ty, |mut v| {
+                rep_sf_text(mut v, "n", "Name", font, t.faint, .Left, name_w)
+            })
+        }
+        rep_sf_at(mut v, "cs", size_x, ty, |mut v| {
+            rep_sf_text(mut v, "s", "Size", font, t.faint, .Right, 76.0)
+        })
+        rep_sf_at(mut v, "cm", mod_x, ty, |mut v| {
+            rep_sf_text(mut v, "m", "Modified", font, t.faint, .Right, 86.0)
+        })
+        rep_sf_at(mut v, "line", 0.0, 25.0, |mut v| {
+            v.rect("l", ui.Box {
+                w: .Fixed(pw),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, pane_bg)) }),
+            })
+        })
+    }
+}
+
+/// `paintEmptyFolder` (`sftp.cpp:388-411`) inside the pane's list area, clipped to it.
+fn rep_sftp_empty(
+    pw: f32,
+    list_h: f32,
+    is_local: bool,
+    dock: bool,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let top = if dock { 14.0 } else { 46.0 }
+    let cx = pw * 0.5
+    let sub = if is_local {
+        "Nothing to show here yet. Use the breadcrumbs above to go back."
+    } else {
+        "Upload a file or create a folder to put something here."
+    }
+    let max_w = std.num.min<f32>(260.0, std.num.max<f32>(0.0, pw - 48.0))
+    let lines = if max_w >= 60.0 {
+        rep_wrap_split(mut v, sub, theme.small(), max_w)
+    } else {
+        []
+    }
+    let sub_h = lines.len().to_f32() * 17.0
+    let y_title = top + 46.0 + 6.0
+    let y_sub = y_title + 19.0 + 6.0
+    let show_sub = max_w >= 60.0 && !(y_sub + sub_h > list_h + 2.0)
+    v.col("empty-clip", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { clip_children: true }),
+    }) { mut v =>
+        v.stack("empty", ui.Box {
+            w: .Fixed(pw),
+            h: .Fixed(list_h),
+            gap: 0.0,
+        }) { mut v =>
+            rep_sf_at(mut v, "tile", cx - 23.0, top, |mut v| {
+                v.col("tile", ui.Box {
+                    w: .Fixed(46.0),
+                    h: .Fixed(46.0),
+                    gap: 0.0,
+                    align: .Center,
+                    justify: .Center,
+                    style: v.style(ui.Style {
+                        bg: .Some(t.raised),
+                        radius: theme.R_LG,
+                        border_w: 1.0,
+                        border: .Some(rep_flat(t.hairline, t.raised)),
+                    }),
+                }) { mut v =>
+                    rep_icon(mut v, "i", .Folder, 22.0, t.muted)
+                }
+            })
+            rep_sf_at(mut v, "title", 24.0, y_title, |mut v| {
+                rep_sf_text(
+                    mut v,
+                    "t",
+                    "This folder is empty",
+                    theme.body_medium(),
+                    t.text_soft,
+                    .Center,
+                    pw - 48.0,
+                )
+            })
+            if show_sub {
+                rep_sf_at(mut v, "sub", cx - max_w * 0.5, y_sub, |mut v| {
+                    rep_sf_wrap(mut v, "w", lines, theme.small(), t.muted, .Center, max_w)
+                })
+            }
+        }
+    }
+}
+
+/// One file row (34 high, radius 4). Attaches the row click and the in-app drag handler: a press
+/// that stays inside the 5 px threshold is a normal row click (select / enter folder); past it a
+/// drag begins (`sftp:drag-begin:<side>:<idx>:<x>:<y>`), moves report the hit-tested drop pane and
+/// pointer position (`sftp:drag-move:<tgt>:<x>:<y>`, or `sftp:drag-pos:<x>:<y>` when only the
+/// pointer moved) for the floating drag chip, and the release drops on the pane under the pointer
+/// (`sftp:drag-end:<tgt>`).
+fn rep_sftp_row(
+    s: RepState,
+    side: u8,
+    idx: u64,
+    e: RepFileEntry,
+    rw: f32,
+    active: bool,
+    sel: str,
+    local_rect: RepSfRect,
+    remote_rect: RepSfRect,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let sn = rep_sf_side_name(side)
+    let pane_bg = if active { t.panel } else { t.bg }
+    let selected = !sel.is_empty() && sel == e.name
+    let bg: Option<ui.Color> = .None
+    let hover: Option<ui.Color> = .None
+    let border: Option<ui.Color> = .None
+    if selected {
+        if active {
+            let soft = rep_flat(t.accent_soft, pane_bg)
+            bg = .Some(soft)
+            hover = .Some(rep_over(t.accent, pane_bg, 0.18))
+            border = .Some(rep_flat(t.accent_line, soft))
+        } else {
+            bg = .Some(t.raised)
+            hover = .Some(rep_over(t.accent, pane_bg, 0.18))
+            border = .Some(rep_flat(t.hairline, t.raised))
+        }
+    } else {
+        hover = .Some(rep_flat(t.hover, pane_bg))
+    }
+    // While a drag is in flight, mark the row being dragged with an accent outline.
+    let drag_src = s.sftp_drag_active && s.sftp_drag_side == side && s.sftp_drag_index == idx.to_i64()
+    let final_border: Option<ui.Color> = if drag_src {
+        .Some(rep_flat(t.accent_line, pane_bg))
+    } else {
+        border
+    }
+    let bw = if final_border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    let is_dir = e.kind == REP_FILE_DIR
+    let name_font = if is_dir { theme.small_medium() } else { theme.small() }
+    let name_lh = rep_line_pitch(name_font)
+    let name_col = if is_dir { t.text } else { t.text_soft }
+    let (ic, icol) = rep_sf_file_icon(e.kind, t)
+    let size_text = if is_dir {
+        REP_SF_MDASH.clone()
+    } else {
+        rep_sf_size(e.size)
+    }
+    let mod_x = rw - 8.0 - 86.0
+    let size_x = mod_x - 8.0 - 76.0
+    let name_x = 32.0
+    let name_w = std.num.max<f32>(0.0, size_x - 8.0 - name_x)
+    v.stack("row-${idx}", ui.Box {
+        w: .Fill,
+        h: .Fixed(34.0),
+        gap: 0.0,
+        style: v.style(ui.Style {
+            bg,
+            hover_bg: hover,
+            border_w: bw,
+            border: final_border,
+            radius: theme.R_XS,
+        }),
+    }) { mut v =>
+        v.on_click(.Cmd("sftp:row-${sn}:${idx}"))
+        v.on_drag(|ev| -> Option<RepMsg> {
+            let res: Option<RepMsg> = .None
+            if ev.kind is .Start {
+                res = .None
+            } else if ev.kind is .Move {
+                // Pointer position (window logical points, truncated to whole px for the command
+                // id) drives the floating drag chip; the target still comes from the hit test.
+                let px = ev.x.to_i64()
+                let py = ev.y.to_i64()
+                if !s.sftp_drag_active {
+                    if ev.dx * ev.dx + ev.dy * ev.dy >= REP_SF_DRAG_THRESHOLD * REP_SF_DRAG_THRESHOLD {
+                        res = .Some(.Cmd("sftp:drag-begin:${side}:${idx}:${px}:${py}"))
+                    }
+                } else {
+                    let tgt = rep_sf_drop_target(ev.x, ev.y, local_rect, remote_rect)
+                    if tgt != s.sftp_drag_target {
+                        // Target change and pointer position travel in one command.
+                        res = .Some(.Cmd("sftp:drag-move:${tgt}:${px}:${py}"))
+                    } else if px != s.sftp_drag_x.to_i64() || py != s.sftp_drag_y.to_i64() {
+                        res = .Some(.Cmd("sftp:drag-pos:${px}:${py}"))
+                    }
+                }
+            } else if ev.kind is .End {
+                if s.sftp_drag_active {
+                    let tgt = rep_sf_drop_target(ev.x, ev.y, local_rect, remote_rect)
+                    res = .Some(.Cmd("sftp:drag-end:${tgt}"))
+                } else {
+                    // Released inside the 5 px threshold: a plain row click.
+                    res = .Some(.Cmd("sftp:row-${sn}:${idx}"))
+                }
+            } else {
+                if s.sftp_drag_active {
+                    res = .Some(.Cmd("sftp:drag-cancel"))
+                }
+            }
+            res
+        })
+        rep_sf_at(mut v, "ic", 8.0, 9.0, |mut v| {
+            rep_icon(mut v, "i", ic, 16.0, icol)
+        })
+        if name_w > 0.0 {
+            rep_sf_at(mut v, "nm", name_x, (34.0 - name_lh) * 0.5, |mut v| {
+                rep_sf_text(mut v, "n", e.name.clone(), name_font, name_col, .Left, name_w)
+            })
+        }
+        rep_sf_at(mut v, "sz", size_x, (34.0 - 16.0) * 0.5, |mut v| {
+            rep_sf_text(mut v, "s", size_text.clone(), theme.mono_micro(), t.muted, .Right, 76.0)
+        })
+        rep_sf_at(mut v, "md", mod_x, (34.0 - 16.0) * 0.5, |mut v| {
+            rep_sf_text(mut v, "m", e.modified.clone(), theme.mono_micro(), t.faint, .Right, 86.0)
+        })
+    }
+}
+
+fn rep_sftp_pane(
+    s: RepState,
+    side: u8,
+    pw: f32,
+    ph: f32,
+    dock: bool,
+    local_rect: RepSfRect,
+    remote_rect: RepSfRect,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    if pw <= 0.0 || ph <= 8.0 {
+        return
+    }
+    let sn = rep_sf_side_name(side)
+    let is_local = side == REP_SIDE_LOCAL
+    let active = s.sftp.active_side == side
+    let pane_bg = if active { t.panel } else { t.bg }
+    let entries = rep_sftp_entries_for(s.sftp, side)
+    let path = if is_local {
+        s.sftp.local_path.clone()
+    } else {
+        s.sftp.remote_path.clone()
+    }
+    let sel = if is_local {
+        s.sftp.local_sel.clone()
+    } else {
+        s.sftp.remote_sel.clone()
+    }
+    let list_h = ph - 100.0
+    v.col("sfpane-${sn}", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style { bg: .Some(pane_bg) }),
+    }) { mut v =>
+        rep_sftp_pane_header(side, pw, active, pane_bg, entries.len(), t, mut v)
+        rep_sftp_crumbs(is_local, pw, path, pane_bg, t, mut v)
+        rep_sftp_cols(pw, pane_bg, t, mut v)
+        if list_h > 1.0 {
+            if entries.is_empty() {
+                rep_sftp_empty(pw, list_h, is_local, dock, t, mut v)
+            } else {
+                v.scroll("sftp-list-${sn}", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 1.0,
+                    pad: ui.Insets {
+                        left: 6.0,
+                        top: 6.0,
+                        right: 6.0,
+                        bottom: 6.0,
+                    },
+                }) { mut v =>
+                    for i in 0..entries.len() {
+                        rep_sftp_row(
+                            s,
+                            side,
+                            i,
+                            entries[i].clone(),
+                            pw - 12.0,
+                            active,
+                            sel.clone(),
+                            local_rect,
+                            remote_rect,
+                            t,
+                            mut v,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

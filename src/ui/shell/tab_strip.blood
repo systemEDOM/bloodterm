@@ -1,0 +1,366 @@
+/// Replica main tab strip (split from `shell.blood`; mirrors CppTerm `src/ui/shell.cpp:359-453`):
+/// 44 px strip with chips laid out from the left until 180 px of right-hand actions are reserved
+/// (`RepChipLayout`, `rep_tab_chips`), chip painting (`rep_tab_chip`: active `panel` fill
+/// crossfade + fading accent underline on `MOTION_TOUCH`) and the strip actions (expand sidebar,
+/// quick connect, divider, Files / Split).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Main tab strip (h 44, bg t.bg, 1px bottom hairline)
+// ---------------------------------------------------------------------------
+
+struct RepChipLayout {
+    id: u64 = 0u64,
+    label: str = "",
+    status: RepConnStatus = .Connecting,
+    w: f32 = 0.0,
+    text_w: f32 = 0.0,
+    split: bool = false,
+}
+
+/// `tabChipLayouts` (`shell.cpp:359-381`): chips stop (not scroll) before the 180 px reserved for
+/// the right-hand action group. Coordinates are relative to the main area's left edge.
+fn rep_tab_chips(s: RepState, start_x: f32, right_limit: f32, mut v: ui.View<RepMsg>) -> Vec<RepChipLayout> {
+    let out: Vec<RepChipLayout> = []
+    let x = start_x
+    let i = 0u64
+    loop {
+        if i >= s.tabs.len() {
+            break
+        }
+        let tb = s.tabs[i]
+        let raw = v.measure_text(tb.label, theme.body_medium())
+        let text_w = if raw > 150.0 {
+            150.0
+        } else {
+            raw
+        }
+        let is_split = s.split_tab >= 0i64 && s.split_tab == tb.id.to_i64()
+        let split_w = if is_split {
+            17.0
+        } else {
+            0.0
+        }
+        let w = 56.0 + text_w + split_w
+        if x + w > right_limit - 180.0 && x > start_x {
+            break
+        }
+        out.push(RepChipLayout {
+            id: tb.id,
+            label: tb.label.clone(),
+            status: tb.status,
+            w,
+            text_w,
+            split: is_split,
+        })
+        x += w + 4.0
+        i += 1u64
+    }
+    out
+}
+
+fn rep_tab_chip(c: RepChipLayout, active: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let close_back = if active {
+        t.panel
+    } else {
+        t.bg
+    }
+    v.stack("tab-${c.id}", ui.Box {
+        w: .Fixed(c.w),
+        h: .Fixed(34.0),
+        gap: 0.0,
+    }) { mut v =>
+        // Active fill crossfades in/out on `MOTION_TOUCH`: the idle state keeps an explicit
+        // transparent fill so the engine animates fill alpha instead of dropping the track.
+        let bg_style = if active {
+            ui.Style {
+                bg: .Some(t.panel),
+                radius: theme.R_SM,
+                transition: .Curve(MOTION_TOUCH.enter),
+            }
+        } else {
+            ui.Style {
+                bg: .Some(ui.Color.clear()),
+                hover_bg: .Some(t.panel),
+                pressed_bg: .Some(rep_flat(t.hover, t.bg)),
+                radius: theme.R_SM,
+                transition: .Curve(MOTION_TOUCH.enter),
+            }
+        }
+        v.row("bg", ui.Box {
+            w: .Fixed(c.w),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            style: v.style(bg_style),
+        }) { mut v =>
+            v.on_click(.Cmd("tab:${c.id}"))
+        }
+        if active {
+            // The underline slot takes the enter fade (it is the outermost new node); the bar
+            // itself is opaque and inherits the fade through its parent.
+            let bar_slot_st = v.style(ui.Style {
+                fade_enter: true,
+                transition: .Curve(MOTION_TOUCH.enter),
+            })
+            v.row("bar-slot", ui.Box {
+                w: .Fixed(c.w),
+                h: .Fixed(34.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: 32.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+                style: bar_slot_st,
+            }) { mut v =>
+                v.rect("bar", ui.Box {
+                    w: .Fixed(c.w),
+                    h: .Fixed(2.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(t.accent),
+                        radius: 1.0,
+                    }),
+                })
+            }
+        }
+        v.row("dot-slot", ui.Box {
+            w: .Fixed(c.w),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 9.0,
+                top: 13.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_dot(mut v, "dot", 3.5, rep_status_color(t, c.status))
+        }
+        v.row("lbl-slot", ui.Box {
+            w: .Fixed(c.w),
+            h: .Fixed(26.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 23.0,
+                top: 7.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            let lcol = if active {
+                t.text
+            } else {
+                t.muted
+            }
+            rep_label_w(mut v, "lbl", c.label, theme.body_medium(), lcol, .Left, c.text_w + 2.0)
+        }
+        if c.split {
+            v.row("split-slot", ui.Box {
+                w: .Fixed(c.w),
+                h: .Fixed(22.5),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 23.0 + c.text_w + 5.0,
+                    top: 10.5,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                let icol = if active {
+                    t.accent_text
+                } else {
+                    t.muted
+                }
+                rep_icon(mut v, "split-ic", .PanelRight, 12.0, icol)
+            }
+        }
+        v.row("close-slot", ui.Box {
+            w: .Fixed(c.w),
+            h: .Fixed(29.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: c.w - 28.0,
+                top: 5.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon_btn(
+                mut v,
+                "close",
+                .X,
+                24.0,
+                24.0,
+                .Ghost,
+                t,
+                12.0,
+                close_back,
+                .Some(.Cmd("tab-close:${c.id}")),
+            )
+        }
+    }
+}
+
+fn rep_tab_strip(s: RepState, collapsed: bool, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let main_w = v.width() - if collapsed {
+        0.0
+    } else {
+        theme.SIDEBAR_W
+    }
+    let start_x = if collapsed {
+        42.0
+    } else {
+        8.0
+    }
+    let chips = rep_tab_chips(s, start_x, main_w, mut v)
+    let active_chip = if s.focus_pane == 1u8 && s.split_tab >= 0i64 {
+        s.split_tab
+    } else {
+        s.active_tab
+    }
+    let has_tabs = !s.tabs.is_empty()
+    let split_kind: RepBtnKind = if s.split_tab >= 0i64 || s.files_dock {
+        .Active
+    } else {
+        .Subtle
+    }
+    let files_kind: RepBtnKind = if s.files_dock || (s.view is .Sftp) {
+        .Active
+    } else {
+        .Subtle
+    }
+    v.stack("rep-tabstrip", ui.Box {
+        w: .Fill,
+        h: .Fixed(theme.TAB_STRIP_H),
+        style: v.style(ui.Style { bg: .Some(t.bg) }),
+    }) { mut v =>
+        v.row("ts-row", ui.Box {
+            w: .Fill,
+            h: .Fixed(theme.TAB_STRIP_H),
+            gap: 0.0,
+            align: .Center,
+            pad: ui.Insets {
+                left: 8.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            if collapsed {
+                rep_icon_btn(
+                    mut v,
+                    "expand-sidebar",
+                    .PanelLeft,
+                    30.0,
+                    30.0,
+                    .Ghost,
+                    t,
+                    17.0,
+                    t.bg,
+                    move .Some(.Cmd("expand-sidebar")),
+                )
+                rep_gap_w(mut v, "ts-g0", 4.0)
+            }
+            if !has_tabs {
+                v.col("ts-empty-slot", ui.Box {
+                    w: .Fixed(140.0),
+                    h: .Fixed(theme.TAB_STRIP_H),
+                    gap: 0.0,
+                    justify: .Center,
+                    pad: ui.Insets {
+                        left: 0.0,
+                        top: 1.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                }) { mut v =>
+                    rep_label_w(mut v, "ts-empty", "No open sessions", theme.small(), t.muted, .Left, 140.0)
+                }
+            } else {
+                for ci in 0..chips.len() {
+                    let c = chips[ci].clone()
+                    let active = c.id.to_i64() == active_chip
+                    rep_tab_chip(c, active, t, mut v)
+                    rep_gap_w(mut v, "ts-cg-${ci}", 4.0)
+                }
+            }
+            v.space()
+            rep_icon_btn(
+                mut v,
+                "quick-connect",
+                .Plus,
+                30.0,
+                30.0,
+                .Ghost,
+                t,
+                17.0,
+                t.bg,
+                move .Some(.Cmd("quick-connect")),
+            )
+            // CppTerm: end = Files.x - 8; divider at end - 1; end -= 8; plus at end - 30.
+            rep_gap_w(mut v, "ts-g1", 7.0)
+            v.rect("ts-div", ui.Box {
+                w: .Fixed(1.0),
+                h: .Fixed(18.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.bg)) }),
+            })
+            rep_gap_w(mut v, "ts-g2", 8.0)
+            let fw = rep_btn_w(mut v, "Files", true, true)
+            rep_btn(
+                mut v,
+                "files-action",
+                "Files",
+                files_kind,
+                t,
+                true,
+                has_tabs,
+                .Some(.Folder),
+                14.0,
+                .Center,
+                t.bg,
+                fw,
+                move .Some(.Cmd("files-action")),
+            )
+            rep_gap_w(mut v, "ts-g3", 4.0)
+            let sw = rep_btn_w(mut v, "Split", true, true)
+            rep_btn(
+                mut v,
+                "split-action",
+                "Split",
+                split_kind,
+                t,
+                true,
+                has_tabs,
+                .Some(.PanelRight),
+                14.0,
+                .Center,
+                t.bg,
+                sw,
+                move .Some(.Cmd("split-action")),
+            )
+        }
+        v.col("ts-line-box", ui.Box {
+            w: .Fill,
+            h: .Fixed(theme.TAB_STRIP_H),
+            gap: 0.0,
+            justify: .End,
+        }) { mut v =>
+            v.rect("ts-line", ui.Box {
+                w: .Fill,
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline, t.bg)) }),
+            })
+        }
+    }
+}

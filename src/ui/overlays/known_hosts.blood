@@ -1,0 +1,667 @@
+/// Replica Known hosts overlay (CppTerm `src/ui/keys.cpp:536-700`): scrim + 900x580 centred
+/// dialog (guard `dw < 320 || dh < 200` -> scrim-only swallow hit), shared dialog header, body
+/// table (Host / Key type / SHA256 fingerprint / Added headers + 48 px rows with hover fill,
+/// bottom hairlines and a DangerGhost trash button `known-del-ask:{id}` per row, scroll id
+/// `known-scroll`) or the centred empty state, footer with ShieldCheck + copy + Done Secondary
+/// (`overlay:close`), and the delete confirmation footer (danger_soft bottom-rounded fill,
+/// `danger@36%` top line, title + sub, Cancel Ghost + Remove key Danger, re-stroked outline).
+namespace bloodterm
+
+fn rep_kh_para<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, color: ui.Color, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, .Left, w)
+}
+
+/// `ellipsizeMiddle` (`keys.cpp:60-74`): keeps the start and tail around "…" so the tail stays
+/// visible; returns `text` unchanged when it fits `max_w`.
+fn rep_kh_ellipsize_middle(mut v: ui.View<RepMsg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if v.measure_text(text.clone(), font) <= max_w {
+        return text.clone()
+    }
+    let ell = "…"
+    if text.len() < 4u64 || v.measure_text(ell, font) > max_w {
+        return ell.clone()
+    }
+    let n = text.len()
+    let keep = n - 1u64
+    while keep >= 2u64 {
+        let left = (keep + 1u64) / 2u64
+        let right = keep / 2u64
+        let cand = "${text[0u64..left]}…${text[n - right..n]}"
+        if v.measure_text(cand.clone(), font) <= max_w {
+            return cand
+        }
+        keep -= 1u64
+    }
+    ell.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Entry (`paintKnownHostsImpl` 538-561)
+// ---------------------------------------------------------------------------
+
+pub fn rep_known_hosts_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let dw = std.num.min<f32>(900.0, vw - 40.0)
+    let dh = std.num.min<f32>(580.0, vh - 40.0)
+    let dx = (vw - dw) * 0.5
+    let dy = (vh - dh) * 0.5
+    // Overlay enter: the layer is the outermost new node under `rep-frame`, so the whole layer
+    // (scrim + dialog) fades in and rises 6 px on `MOTION_PRESENCE`; close fades out as a ghost.
+    v.stack("rep-kh-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(m_layer_style()),
+    }) { mut v =>
+        rep_ov_scrim(mut v, "rep-kh-scrim", t, .Some(.Cmd("overlay:scrim")))
+        if dw < 320.0 || dh < 200.0 {
+            // Small-window guard: scrim only; swallow clicks so the scrim does not close it.
+            v.col("known-dialog-guard", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+            }) { mut v =>
+                v.on_click(.Cmd("known:dialog"))
+            }
+        } else {
+            v.col("rep-kh-anchor", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: dx,
+                    top: dy,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_kh_panel(s, t, dw, dh, mut v)
+            }
+        }
+    }
+    // Esc cancels the remove-trusted-key confirmation footer first; otherwise closes the overlay.
+    if rep_kh_known_index(s, s.known_del_ask) >= 0i64 {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("known-del-cancel"))
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cmd("overlay:close"))
+    }
+}
+
+/// Index of `id` in `s.known` (or -1).
+fn rep_kh_known_index(s: RepState, id: str) -> i64 {
+    if id.is_empty() {
+        return -1i64
+    }
+    let i = 0u64
+    while i < s.known.len() {
+        if s.known[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn rep_kh_panel(s: RepState, t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let subtitle = "Servers you trust. A new server is confirmed before connecting (trust on first use); a changed key blocks the session until you replace it deliberately."
+    let header_h = rep_dialog_header_h(mut v, subtitle, dw)
+    let body_y = header_h
+
+    let del_idx = rep_kh_known_index(s, s.known_del_ask)
+    let deleting = del_idx >= 0i64
+
+    // ---- footer metrics (`keys.cpp:568-591`) ----
+    let foot_text = "BloodTerm checks every host key before it sends credentials. Mismatches block the session."
+    let done_w = rep_btn_w(mut v, "Done", true, false)
+    let foot_text_x = 20.0 + 15.0 + 8.0
+    let foot_text_w = std.num.max<f32>(60.0, dw - 20.0 - done_w - 10.0 - foot_text_x)
+    let foot_text_h = rep_wrap_h(mut v, foot_text, theme.small(), foot_text_w)
+    let normal_footer_h = 1.0 + 12.0 + std.num.max<f32>(28.0, foot_text_h) + 12.0
+
+    let del_title = if deleting {
+        let kh = s.known[del_idx.to_u64()]
+        "Remove the trusted key for ${kh.hostname}:${kh.port}?"
+    } else {
+        ""
+    }
+    let del_sub = "The next connection to this server will ask you to trust its key again."
+    let del_cancel_w = rep_btn_w(mut v, "Cancel", true, false)
+    let del_remove_w = rep_btn_w(mut v, "Remove key", true, true)
+    let del_text_w = std.num.max<f32>(80.0, dw - 40.0 - del_cancel_w - 10.0 - del_remove_w - 10.0)
+    let del_sub_h = rep_wrap_h(mut v, del_sub, theme.small(), del_text_w)
+    let del_text_h = 17.0 + 1.0 + del_sub_h
+    let del_inner_h = std.num.max<f32>(del_text_h, 28.0)
+    let confirm_footer_h = 1.0 + 12.0 + del_inner_h + 12.0
+    let footer_h = if deleting {
+        confirm_footer_h
+    } else {
+        normal_footer_h
+    }
+    let footer_y = dh - footer_h
+
+    rep_dialog_box(mut v, "known:dialog", dw, dh, t, false) { mut v =>
+        v.on_click(.Cmd("known:dialog"))
+        v.stack("kh-inner", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(dh),
+            gap: 0.0,
+        }) { mut v =>
+            rep_dialog_header(
+                mut v,
+                "kh-header",
+                "Known hosts",
+                subtitle,
+                dw,
+                t,
+                .Some(.Cmd("overlay:close")),
+            )
+            if s.known.is_empty() {
+                rep_kh_empty(t, dw, body_y, footer_y, mut v)
+            } else {
+                rep_kh_table(s, t, dw, body_y, footer_y, mut v)
+            }
+            // Dialog outline re-stroke (`keys.cpp:699`): the final `strokeRound(dlg, R_XL,
+            // overlay_border, 1.0)` stacks a second overlay_border over the dialogBox border
+            // (`60,98,152` on the panel side). In the confirm state the outline is drawn before
+            // the footer so the footer fill composes over the single border ring and the footer
+            // canvas re-strokes the ring-aware inks.
+            if deleting {
+                // Only the region above the footer gets the full-width outline rect; the footer
+                // fill composes over the single border ring and the footer canvas re-strokes
+                // the ring-aware inks below.
+                rep_kh_outline_above_footer(t, dw, footer_y, mut v)
+                rep_kh_footer_confirm(
+                    t,
+                    dw,
+                    footer_y,
+                    footer_h,
+                    del_title.clone(),
+                    del_sub,
+                    del_text_w,
+                    del_text_h,
+                    del_inner_h,
+                    del_cancel_w,
+                    del_remove_w,
+                    mut v,
+                )
+            } else {
+                rep_kh_footer_normal(
+                    t,
+                    dw,
+                    footer_y,
+                    footer_h,
+                    foot_text,
+                    foot_text_x,
+                    foot_text_w,
+                    foot_text_h,
+                    done_w,
+                    mut v,
+                )
+                rep_kh_outline(t, dw, dh, mut v)
+            }
+        }
+    }
+}
+
+/// Full-panel outline rect with the twice-stroked border colour (overlay_border over
+/// overlay_border over panel).
+fn rep_kh_outline(t: theme.Palette, dw: f32, dh: f32, mut v: ui.View<RepMsg>) {
+    let ring_base = rep_flat(t.overlay_border, t.panel)
+    let ring_panel = rep_flat(t.overlay_border, ring_base)
+    v.rect("kh-outline", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(dh),
+        style: v.style(ui.Style {
+            radius: theme.R_XL,
+            border_w: 1.0,
+            border: .Some(ring_panel),
+        }),
+    })
+}
+
+/// Same twice-stroked outline restricted to the dialog area above `footer_y` (top corners
+/// rounded, bottom corners square; the bottom line coincides with the footer's 1 px danger line).
+fn rep_kh_outline_above_footer(t: theme.Palette, dw: f32, footer_y: f32, mut v: ui.View<RepMsg>) {
+    let ring_base = rep_flat(t.overlay_border, t.panel)
+    let ring_panel = rep_flat(t.overlay_border, ring_base)
+    v.rect("kh-outline-top", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(footer_y),
+        style: v.style(ui.Style {
+            radii: .Some(ui.CornerRadii.new(theme.R_XL, theme.R_XL, 0.0, 0.0)),
+            border_w: 1.0,
+            border: .Some(ring_panel),
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Empty state (`keys.cpp:594-613`)
+// ---------------------------------------------------------------------------
+
+fn rep_kh_empty(t: theme.Palette, dw: f32, body_y: f32, footer_y: f32, mut v: ui.View<RepMsg>) {
+    let sub = "The next time you connect to a new server, BloodTerm asks you to verify its fingerprint first."
+    let sub_w = std.num.min<f32>(420.0, dw - 48.0)
+    let sub_lines = rep_wrap_split(mut v, sub, theme.small(), sub_w)
+    let sub_h = sub_lines.len().to_f32() * 17.0
+    let total = 48.0 + 8.0 + 19.0 + 8.0 + sub_h
+    let mid_h = footer_y - body_y
+    let y_off = std.num.max<f32>(12.0, (mid_h - total) * 0.5)
+    v.col("kh-empty-pos", rep_ov_at(0.0, body_y, dw, mid_h)) { mut v =>
+        v.col("kh-empty", ui.Box {
+            w: .Fixed(dw),
+            h: .Hug,
+            gap: 0.0,
+            align: .Center,
+            pad: ui.Insets {
+                left: 0.0,
+                top: y_off,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(48.0),
+                h: .Fixed(48.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(t.raised),
+                    radius: theme.R_LG,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .ShieldCheck, 24.0, t.muted)
+            }
+            rep_gap_h(mut v, "g1", 8.0)
+            rep_label_w(mut v, "t", "No trusted host keys yet", theme.body_medium(), t.text_soft, .Center, dw - 48.0)
+            rep_gap_h(mut v, "g2", 8.0)
+            rep_text_lines(mut v, "sub", sub_lines, theme.small(), t.muted, .Center, sub_w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table (`keys.cpp:613-667`)
+// ---------------------------------------------------------------------------
+
+/// Header cell: LABEL muted, left/middle in a 32 px tall column at `x`.
+fn rep_kh_head_cell(mut v: ui.View<RepMsg>, key: str, label: str, x: f32, w: f32, t: theme.Palette) {
+    v.col(key, rep_ov_at(x, 0.0, w, 32.0)) { mut v =>
+        v.row("r", ui.Box {
+            w: .Fixed(w),
+            h: .Fixed(32.0),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            rep_label_w(mut v, "t", label, theme.label(), t.muted, .Left, w)
+        }
+    }
+}
+
+fn rep_kh_table(s: RepState, t: theme.Palette, dw: f32, body_y: f32, footer_y: f32, mut v: ui.View<RepMsg>) {
+    let pad_x = 20.0
+    let col_gap = 10.0
+    let w_key = 150.0
+    let w_fp = 268.0
+    let w_added = 94.0
+    let w_del = 28.0
+    let head_h = 32.0
+    let row_h = 48.0
+    let host_w = std.num.max<f32>(60.0, dw - pad_x * 2.0 - (w_key + w_fp + w_added + w_del + col_gap * 4.0))
+    let x_host = pad_x
+    let x_key = x_host + host_w + col_gap
+    let x_fp = x_key + w_key + col_gap
+    let x_added = x_fp + w_fp + col_gap
+    let x_del = x_added + w_added + col_gap
+
+    // ---- header row ----
+    v.col("kh-head-pos", rep_ov_at(0.0, body_y, dw, head_h)) { mut v =>
+        v.stack("kh-head", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(head_h),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("kh-head-div", rep_ov_at(0.0, head_h - 1.0, dw, 1.0)) { mut v =>
+                v.rect("line", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                })
+            }
+            rep_kh_head_cell(mut v, "h-host", "Host", x_host, host_w, t)
+            rep_kh_head_cell(mut v, "h-key", "Key type", x_key, w_key, t)
+            rep_kh_head_cell(mut v, "h-fp", "SHA256 fingerprint", x_fp, w_fp, t)
+            rep_kh_head_cell(mut v, "h-added", "Added", x_added, w_added, t)
+        }
+    }
+
+    // ---- rows viewport ----
+    let vp_y = body_y + head_h
+    let vp_h = std.num.max<f32>(0.0, footer_y - vp_y)
+    let n = s.known.len()
+    v.col("kh-scroll-pos", rep_ov_at(0.0, vp_y, dw, vp_h)) { mut v =>
+        v.scroll("known-scroll", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(vp_h),
+            gap: 0.0,
+        }) { mut v =>
+            for i in 0..n {
+                rep_kh_row(s, i, t, dw, x_host, host_w, x_key, w_key, x_fp, w_fp, x_added, w_added, x_del, row_h, mut v)
+            }
+        }
+    }
+}
+
+/// One table row (`keys.cpp:639-665`): full-width 48 px, hover fill, always a 1 px hairline_soft
+/// bottom divider; hostname + "port N" cell, key type, middle-ellipsised fingerprint, added date
+/// and the DangerGhost trash button at x_del.
+fn rep_kh_row(
+    s: RepState,
+    ix: u64,
+    t: theme.Palette,
+    dw: f32,
+    x_host: f32,
+    host_w: f32,
+    x_key: f32,
+    w_key: f32,
+    x_fp: f32,
+    w_fp: f32,
+    x_added: f32,
+    w_added: f32,
+    x_del: f32,
+    row_h: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let k = s.known[ix]
+    let hostname_s = rep_elide(mut v, k.hostname.clone(), theme.body_medium(), host_w - 0.5)
+    let port_s = "port ${k.port}"
+    let kt_s = rep_elide(mut v, k.key_type.clone(), theme.mono_micro(), w_key - 0.5)
+    let fp_s = rep_kh_ellipsize_middle(mut v, k.fingerprint_sha256, theme.mono_micro(), w_fp)
+    let added_s = rep_elide(mut v, rep_format_date(k.added_at), theme.small(), w_added - 0.5)
+    let row_style = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(rep_flat(t.hover, t.panel)),
+    })
+    v.stack("kh-row-${k.id}", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(row_h),
+        gap: 0.0,
+        style: row_style,
+    }) { mut v =>
+        // 1 px hairline_soft bottom divider (always drawn, also on hover).
+        v.col("div-pos", rep_ov_at(0.0, row_h - 1.0, dw, 1.0)) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(dw),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+            })
+        }
+        // Host column: hostname (BODY_MEDIUM, ellipsis) + "port N" (MONO_MICRO muted).
+        v.col("host-pos", rep_ov_at(x_host, 6.0, host_w, 36.0)) { mut v =>
+            rep_label_w(mut v, "host", hostname_s, theme.body_medium(), t.text, .Left, host_w)
+            rep_gap_h(mut v, "g", 1.0)
+            rep_label_w(mut v, "port", port_s, theme.mono_micro(), t.muted, .Left, host_w)
+        }
+        // Key type (MONO_MICRO text_soft, left/middle in 48 px).
+        v.col("key-pos", rep_ov_at(x_key, 0.0, w_key, row_h)) { mut v =>
+            v.row("r", ui.Box {
+                w: .Fixed(w_key),
+                h: .Fixed(row_h),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "t", kt_s, theme.mono_micro(), t.text_soft, .Left, w_key)
+            }
+        }
+        // Fingerprint (MONO_MICRO muted, middle-ellipsised, left/middle in 48 px).
+        v.col("fp-pos", rep_ov_at(x_fp, 0.0, w_fp, row_h)) { mut v =>
+            v.row("r", ui.Box {
+                w: .Fixed(w_fp),
+                h: .Fixed(row_h),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "t", fp_s, theme.mono_micro(), t.muted, .Left, w_fp)
+            }
+        }
+        // Added date (SMALL muted, left/middle in 48 px).
+        v.col("added-pos", rep_ov_at(x_added, 0.0, w_added, row_h)) { mut v =>
+            v.row("r", ui.Box {
+                w: .Fixed(w_added),
+                h: .Fixed(row_h),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "t", added_s, theme.small(), t.muted, .Left, w_added)
+            }
+        }
+        // Delete icon button (DangerGhost 28x28, Trash 14) at (x_del, y + 10).
+        v.col("del-pos", rep_ov_at(x_del, (row_h - 28.0) * 0.5, 28.0, 28.0)) { mut v =>
+            rep_icon_btn(
+                mut v,
+                "known-del-ask:${k.id}",
+                .Trash,
+                28.0,
+                28.0,
+                .DangerGhost,
+                t,
+                14.0,
+                t.panel,
+                .Some(.Cmd("known-del-ask:${k.id}")),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Footers (`keys.cpp:670-697`)
+// ---------------------------------------------------------------------------
+
+fn rep_kh_footer_normal(
+    t: theme.Palette,
+    dw: f32,
+    footer_y: f32,
+    footer_h: f32,
+    foot_text: str,
+    foot_text_x: f32,
+    foot_text_w: f32,
+    foot_text_h: f32,
+    done_w: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    let inner_y = 13.0
+    let inner_h = std.num.max<f32>(28.0, foot_text_h)
+    let done_s = "Done"
+    v.col("kh-foot-pos", rep_ov_at(0.0, footer_y, dw, footer_h)) { mut v =>
+        v.stack("kh-foot", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(footer_h),
+            gap: 0.0,
+        }) { mut v =>
+            v.col("div-pos", rep_ov_at(0.0, 0.0, dw, 1.0)) { mut v =>
+                v.rect("line", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+                })
+            }
+            v.col("ic-pos", rep_ov_at(20.0, inner_y + (inner_h - 15.0) * 0.5, 15.0, 15.0)) { mut v =>
+                rep_icon(mut v, "ic", .ShieldCheck, 15.0, t.muted)
+            }
+            v.col("txt-pos", rep_ov_at(foot_text_x, inner_y, foot_text_w, inner_h)) { mut v =>
+                v.row("r", ui.Box {
+                    w: .Fixed(foot_text_w),
+                    h: .Fixed(inner_h),
+                    gap: 0.0,
+                    align: .Center,
+                }) { mut v =>
+                    let lines = rep_wrap_split(mut v, foot_text, theme.small(), foot_text_w)
+                    rep_text_lines(mut v, "lines", lines, theme.small(), t.muted, .Left, foot_text_w)
+                }
+            }
+            v.col("done-pos", rep_ov_at(dw - 20.0 - done_w, inner_y, done_w, 28.0)) { mut v =>
+                rep_btn(
+                    mut v,
+                    "overlay:close",
+                    done_s,
+                    .Secondary,
+                    t,
+                    true,
+                    true,
+                    .None,
+                    14.0,
+                    .Center,
+                    t.panel,
+                    done_w,
+                    .Some(.Cmd("overlay:close")),
+                )
+            }
+        }
+    }
+}
+
+fn rep_kh_footer_confirm(
+    t: theme.Palette,
+    dw: f32,
+    footer_y: f32,
+    footer_h: f32,
+    del_title: str,
+    del_sub: str,
+    del_text_w: f32,
+    del_text_h: f32,
+    del_inner_h: f32,
+    del_cancel_w: f32,
+    del_remove_w: f32,
+    mut v: ui.View<RepMsg>,
+) {
+    // CppTerm `fillRoundBottom` blends the translucent danger_soft fill twice over the top
+    // `h - rad - 1` rows (rounded fill + square fillRect over it); the 1 px dialog outline under
+    // the fill is the already-stroked overlay_border over the panel, and the final
+    // `strokeRound(dlg, ...)` stacks one more overlay_border over all of it (`keys.cpp:672,699`).
+    let ring_base = rep_flat(t.overlay_border, t.panel)
+    let single = rep_flat(t.danger_soft, t.panel)
+    let double = rep_flat(t.danger_soft, single)
+    let double_h = footer_h - 13.0
+    let ring_double = rep_flat(t.overlay_border, rep_flat(t.danger_soft, rep_flat(t.danger_soft, ring_base)))
+    let ring_single = rep_flat(t.overlay_border, rep_flat(t.danger_soft, ring_base))
+    let inner_y = 1.0 + 12.0
+    let by = inner_y + (del_inner_h - 28.0) * 0.5
+    let ty = inner_y + (del_inner_h - del_text_h) * 0.5
+    let title_s = rep_elide(mut v, del_title, theme.small_medium(), del_text_w - 0.5)
+    // Confirm footer: keys differ from the normal footer (`kh-foot-pos-confirm` / `kh-foot-confirm`)
+    // so the whole strip is a new node under the surviving `kh-inner` stack and can fade in with
+    // a 4 px rise on `MOTION_PRESENCE`; closing ghosts out over the normal footer.
+    let foot_pos_st = v.style(m_rise_style(4.0))
+    v.col("kh-foot-pos-confirm", rep_ov_at(0.0, footer_y, dw, footer_h)) { mut v =>
+        v.stack("kh-foot-confirm", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(footer_h),
+            gap: 0.0,
+            style: foot_pos_st,
+        }) { mut v =>
+            // Bottom-rounded danger_soft fill from footer_y + 1 to the panel bottom, then the
+            // square double-blended band over its top `footer_h - 13` rows.
+            v.col("fill-pos", rep_ov_at(0.0, 1.0, dw, footer_h - 1.0)) { mut v =>
+                v.rect("fill", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(footer_h - 1.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(single),
+                        radii: .Some(ui.CornerRadii.new(0.0, 0.0, theme.R_XL, theme.R_XL)),
+                    }),
+                })
+            }
+            v.col("fill2-pos", rep_ov_at(0.0, 1.0, dw, double_h)) { mut v =>
+                v.rect("fill2", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(double_h),
+                    style: v.style(ui.Style { bg: .Some(double) }),
+                })
+            }
+            // 1 px danger@36% line at footer_y over the panel.
+            v.col("topline-pos", rep_ov_at(0.0, 0.0, dw, 1.0)) { mut v =>
+                v.rect("line", ui.Box {
+                    w: .Fixed(dw),
+                    h: .Fixed(1.0),
+                    style: v.style(ui.Style { bg: .Some(rep_over(t.danger, t.panel, 0.36)) }),
+                })
+            }
+            // Title (SMALL_MEDIUM danger_text, ellipsis) + sub (SMALL text_soft, wrap).
+            v.col("txt-pos", rep_ov_at(20.0, ty, del_text_w, del_text_h)) { mut v =>
+                rep_label_w(mut v, "title", title_s, theme.small_medium(), t.danger_text, .Left, del_text_w)
+                rep_gap_h(mut v, "g", 1.0)
+                rep_kh_para(mut v, "sub", del_sub, theme.small(), t.text_soft, del_text_w)
+            }
+            // Buttons: Cancel Ghost small, then 10 px, Remove key Danger small with Trash 14.
+            v.col("cancel-pos", rep_ov_at(dw - 20.0 - del_remove_w - 10.0 - del_cancel_w, by, del_cancel_w, 28.0)) { mut v =>
+                rep_btn(
+                    mut v,
+                    "known-del-cancel",
+                    "Cancel",
+                    .Ghost,
+                    t,
+                    true,
+                    true,
+                    .None,
+                    14.0,
+                    .Center,
+                    single,
+                    del_cancel_w,
+                    .Some(.Cmd("known-del-cancel")),
+                )
+            }
+            v.col("remove-pos", rep_ov_at(dw - 20.0 - del_remove_w, by, del_remove_w, 28.0)) { mut v =>
+                rep_btn(
+                    mut v,
+                    "known-del-confirm",
+                    "Remove key",
+                    .Danger,
+                    t,
+                    true,
+                    true,
+                    .Some(.Trash),
+                    14.0,
+                    .Center,
+                    single,
+                    del_remove_w,
+                    .Some(.Cmd("known-del-confirm")),
+                )
+            }
+            // Re-stroked dialog outline over the footer fill (`keys.cpp:699`): the straight side
+            // segments lie over the double-blended band (ring_double), the bottom corners + edge
+            // over the single-blended strip (ring_single).
+            v.canvas_styled(
+                "kh-foot-outline",
+                ui.Size {
+                    w: dw,
+                    h: footer_h,
+                },
+                v.style(ui.Style { pad: ui.Insets.all(0.0) }),
+                |mut c, _| {
+                    let st_hi = ui.canvas.StrokeStyle {
+                        width: 1.0,
+                        ink: ring_double,
+                        caps: ui.CAP_ROUND,
+                    }
+                    let st_lo = ui.canvas.StrokeStyle {
+                        width: 1.0,
+                        ink: ring_single,
+                        caps: ui.CAP_ROUND,
+                    }
+                    let r = 11.5
+                    let ys = double_h + 1.0
+                    c.line(ui.canvas.Pt.new(0.5, 1.0), ui.canvas.Pt.new(0.5, ys), st_hi)
+                    c.arc(ui.canvas.Pt.new(12.0, footer_h - 12.0), r, 3.14159265, 1.57079633, st_lo)
+                    c.line(ui.canvas.Pt.new(12.0, footer_h - 0.5), ui.canvas.Pt.new(dw - 12.0, footer_h - 0.5), st_lo)
+                    c.arc(ui.canvas.Pt.new(dw - 12.0, footer_h - 12.0), r, 1.57079633, 0.0, st_lo)
+                    c.line(ui.canvas.Pt.new(dw - 0.5, ys), ui.canvas.Pt.new(dw - 0.5, 1.0), st_hi)
+                },
+            )
+        }
+    }
+}

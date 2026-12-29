@@ -1,0 +1,876 @@
+/// Live local-forward tests: handler validation + intents, pump start/stop/auto-start/reconcile/
+/// delete/lock/boot through `rep_update`, bind-conflict latches, and (when the synthetic
+/// dev_server banner is present) an end-to-end `direct-tcpip` round trip through the real tunnel
+/// core. Temp vault per test; listeners bind loopback ephemeral ports only.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+fn rep_lfwd_cmd(mut s: RepState, id: str) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_update(mut s, .Cmd(id.clone()), mut cmds)
+    cmds.len()
+}
+
+fn rep_lfwd_tick(mut s: RepState) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Process,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_update(mut s, .Tick, mut cmds)
+    cmds.len()
+}
+
+fn rep_lfwd_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+/// Id of the newest toast (0 when none). The toast list is a 4-item ring, so "no new toast" is
+/// checked by comparing this id rather than the list length.
+fn rep_lfwd_last_toast_id(s: RepState) -> u64 {
+    if s.toasts.is_empty() {
+        0u64
+    } else {
+        s.toasts[s.toasts.len() - 1u64].id
+    }
+}
+
+/// Boots a live state on a fresh temp vault with one password host ("dev"/"devpass"), unlocks
+/// and reloads. Returns the host id.
+fn rep_lfwd_seed(mut s: RepState, dir: str, label: str, host: str, port: u16) -> str needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    rep_live_boot_at(mut s, dir)
+    let res = bloodterm.vault.create_vault(dir, "correct-horse-12345")?
+    s.vault_id = res.vault_id.clone()
+    s.dek = res.dek
+    res.close()
+    s.mode = .Unlocked
+    rep_live_reload(mut s)
+    let vs = rep_vault_session(s)
+    let h = bloodterm.vault.save_host(
+        vs,
+        "",
+        bloodterm.model.HostInput {
+            label: label.clone(),
+            hostname: host.clone(),
+            port,
+            username: "dev",
+            auth_method: .Password,
+        },
+        "devpass",
+        false,
+    )?
+    rep_live_reload(mut s)
+    h.id.clone()
+}
+
+/// Saves a local rule straight to the vault and reloads `s.forwards`; returns the rule id.
+fn rep_lfwd_seed_rule(
+    mut s: RepState,
+    host_id: str,
+    name: str,
+    bind_port: u16,
+    target_host: str,
+    target_port: u16,
+    auto_start: bool,
+) -> str needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    let vs = rep_vault_session(s)
+    let fw = bloodterm.vault.save_forward(
+        vs,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: host_id.clone(),
+            name: name.clone(),
+            kind: .Local,
+            bind_host: "127.0.0.1",
+            bind_port,
+            target_host: target_host.clone(),
+            target_port,
+            auto_start,
+        },
+    )?
+    rep_live_reload(mut s)
+    fw.id.clone()
+}
+
+/// Saves a dynamic rule straight to the vault and reloads `s.forwards`; returns the rule id.
+fn rep_lfwd_seed_dynamic(mut s: RepState, host_id: str, name: str, bind_port: u16) -> str needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    let vs = rep_vault_session(s)
+    let fw = bloodterm.vault.save_forward(
+        vs,
+        "",
+        bloodterm.model.PortForwardInput {
+            host_id: host_id.clone(),
+            name: name.clone(),
+            kind: .Dynamic,
+            bind_host: "127.0.0.1",
+            bind_port,
+            target_host: "",
+            target_port: 0u16,
+            auto_start: false,
+        },
+    )?
+    rep_live_reload(mut s)
+    fw.id.clone()
+}
+
+/// Marks a host connected without an SSH server: adds a live tab with a fake session
+/// (`SshConn { fd: -1, open: true }`) in `.Connected` status. Returns the tab id.
+fn rep_lfwd_connect_fake(mut s: RepState, host_id: str) -> u64 {
+    let hi = rep_host_index(s, host_id)
+    if hi < 0i64 {
+        return 0u64
+    }
+    let h = s.hosts[hi.to_u64()].clone()
+    let tid = s.next_tab_id
+    s.next_tab_id += 1u64
+    let tab = rep_live_tab_new(
+        tid,
+        h.id.clone(),
+        h.label.clone(),
+        h.hostname.clone(),
+        h.port,
+        h.username.clone(),
+    )
+    s.tabs.push(tab)
+    let ti = rep_tab_index(s, tid.to_i64())
+    if ti >= 0i64 {
+        s.tabs[ti.to_u64()].status = .Connected
+    }
+    s.live_sessions.push(RepLiveSession {
+        tab_id: tid,
+        conn: bloodterm.ssh.SshConn {
+            fd: -1i32,
+            open: true,
+        },
+        term: vt.Terminal.new(34u64, 120u64),
+    })
+    s.active_tab = tid.to_i64()
+    s.focused_terminal = tid
+    s.settings_snapshot = rep_settings_encode(s.settings)
+    s.workspace_snapshot = rep_workspace_encode(s)
+    tid
+}
+
+/// Drops every tab and live session (all hosts become disconnected).
+fn rep_lfwd_disconnect_all(mut s: RepState) {
+    s.tabs = []
+    s.live_sessions = []
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focused_terminal = 0u64
+    s.workspace_snapshot = rep_workspace_encode(s)
+}
+
+/// A currently free loopback TCP port (bind on port 0, read the port, close again).
+fn rep_lfwd_free_port() -> u16 needs { std.sys.Net, std.sys.Clock } fails {
+    bloodterm.ssh.SshFailure,
+} {
+    let l = bloodterm.ssh.tcp_listener_listen("127.0.0.1", 0u16)?
+    let p = bloodterm.ssh.tcp_listener_port(l)
+    bloodterm.ssh.raw_close(l)
+    p
+}
+
+/// True when `127.0.0.1:port` can be bound right now.
+fn rep_lfwd_port_free(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let l: i32 = try {
+        bloodterm.ssh.tcp_listener_listen("127.0.0.1", port)?
+    } catch {
+        _ => -1i32
+    }
+    if l >= 0i32 {
+        bloodterm.ssh.raw_close(l)
+        true
+    } else {
+        false
+    }
+}
+
+fn rep_lfwd_connect(port: u16) -> i32 needs { std.sys.Net } fails {
+    bloodterm.ssh.SshFailure,
+} {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec {
+        sec: 2i64,
+        nsec: 0i64,
+    }
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
+        .Ok(f) => f
+        .Err(_) => fail bloodterm.ssh.SshFailure.Network("test client couldn't connect on port ${port}")
+    }
+    std.os.into_raw(move fd)
+}
+
+fn rep_lfwd_nonblocking(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn rep_lfwd_send(raw: i32, data: [u8]) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// One non-blocking read: bytes read (>0), 0 on EOF, -1 WouldBlock, -2 error.
+fn rep_lfwd_recv_upto(raw: i32, mut into: std.bytes.Bytes, max: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res: i64 = try {
+        std.sys.Net.recv_upto(fd, mut into, max)?.to_i64()
+    } catch {
+        err => if bloodterm.ssh.tunnel_io_retry(err) {
+            -1i64
+        } else {
+            -2i64
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn rep_lfwd_recv_eof(raw: i32) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let tries = 0u64
+    while tries < 400u64 {
+        let r = rep_lfwd_recv_upto(raw, mut buf, 64u64)
+        if r == 0i64 {
+            return true
+        }
+        if r == -2i64 {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        tries += 1u64
+    }
+    false
+}
+
+fn rep_lfwd_rmtree(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start / stop / validation / bind conflict / snap guard
+// ---------------------------------------------------------------------------
+test "rep live forward start stop validation and bind conflict" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lfwd-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        let hid = rep_lfwd_seed(mut s, dir.clone(), "bastion", "127.0.0.1", 1u16)?
+        assert s.demo == false
+        assert s.live_forward.rules.len() == 0u64
+        assert s.live_forward.tunnels.len() == 0u64
+        assert s.live_forward.intents.len() == 0u64
+        assert !rep_live_fwd_host_connected(s, hid.clone())
+
+        let port_a = rep_lfwd_free_port()?
+        let fid = rep_lfwd_seed_rule(mut s, hid.clone(), "Web A", port_a, "10.0.0.9", 80u16, false)?
+        let did = rep_lfwd_seed_dynamic(mut s, hid.clone(), "Socks", 1080u16)?
+        s.settings_snapshot = rep_settings_encode(s.settings)
+        s.workspace_snapshot = rep_workspace_encode(s)
+
+        // Start without a connected host: info toast, nothing queued, no forward tick armed.
+        // First live update arms the 500 ms housekeeping timer (live unlocked), so n1 == 1.
+        let n1 = rep_lfwd_cmd(mut s, "fwd:start:${fid}")
+        assert n1 == 1u64
+        assert s.hk_armed
+        assert !s.live_tick_armed
+        assert rep_lfwd_last_toast(s) == "Connect to bastion first to start this forward."
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert s.live_forward.intents.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert s.live_forward.rules.len() == 0u64
+
+        // Non-local rule: info toast, not queued, never starts.
+        let n2 = rep_lfwd_cmd(mut s, "fwd:start:${did}")
+        assert n2 == 0u64
+        assert !s.live_tick_armed
+        assert rep_lfwd_last_toast(s) == "Only local (-L) forwarding is available in this build."
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert s.live_forward.intents.len() == 0u64
+
+        // Stop on a stopped rule is a no-op (no intent, no toast, no tick).
+        let n3 = rep_lfwd_cmd(mut s, "fwd:stop:${fid}")
+        assert n3 == 0u64
+        assert s.live_forward.intents.len() == 0u64
+        assert !s.live_tick_armed
+
+        // Connect the fake host session.
+        let tid = rep_lfwd_connect_fake(mut s, hid.clone())
+        assert tid != 0u64
+        assert rep_live_fwd_host_connected(s, hid.clone())
+
+        // Start queues an intent and arms the shared tick; nothing is bound yet.
+        let n4 = rep_lfwd_cmd(mut s, "fwd:start:${fid}")
+        assert n4 == 1u64
+        assert s.live_tick_armed
+        assert s.live_forward.intents.len() == 1u64
+        assert s.live_forward.intents[0u64].kind == REP_LFWD_INTENT_START
+        assert s.live_forward.rules.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+
+        // Tick drains the intent: listener bound, id in fwd_running, success toast, re-armed.
+        let n5 = rep_lfwd_tick(mut s)
+        assert n5 == 1u64
+        assert s.live_tick_armed
+        assert s.live_forward.rules.len() == 1u64
+        assert s.live_forward.rules[0u64].id == fid
+        assert s.live_forward.rules[0u64].listener >= 0i32
+        assert s.live_forward.rules[0u64].bind_host == "127.0.0.1"
+        assert s.live_forward.rules[0u64].bind_port == port_a
+        assert s.live_forward.rules[0u64].target_host == "10.0.0.9"
+        assert s.live_forward.rules[0u64].target_port == 80u16
+        assert rep_list_has(s.fwd_running, fid.clone())
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lfwd_last_toast(s) == "Forward started: 127.0.0.1:${port_a}  →  10.0.0.9:80"
+        // The port really is bound.
+        assert !rep_lfwd_port_free(port_a)
+
+        // Second rule on the same port: bind conflict -> danger toast, not running, latched.
+        let fid2 = rep_lfwd_seed_rule(mut s, hid.clone(), "Web A copy", port_a, "10.0.0.10", 81u16, false)?
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fid2}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fid2.clone())
+        assert s.live_forward.rules.len() == 1u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lfwd_last_toast(s).starts_with("Couldn't start Web A copy: ")
+        assert rep_lfwd_last_toast(s).contains("127.0.0.1:${port_a}")
+        assert rep_list_has(s.live_forward.auto_failed, fid2.clone())
+        // No retry / no new toast on the next tick.
+        let nt_fail = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_lfwd_last_toast_id(s) == nt_fail
+        assert s.live_forward.rules.len() == 1u64
+
+        // Toggle on the running rule queues a STOP; the tick closes the listener, prunes the id,
+        // toasts "Forward stopped" and latches the rule as user-stopped.
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fid}")
+        assert s.live_forward.intents.len() == 1u64
+        assert s.live_forward.intents[0u64].kind == REP_LFWD_INTENT_STOP
+        assert rep_list_has(s.fwd_running, fid.clone())
+        let _ = rep_lfwd_tick(mut s)
+        assert s.live_forward.rules.len() == 0u64
+        assert !rep_list_has(s.fwd_running, fid.clone())
+        assert s.fwd_running.len() == 0u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_lfwd_last_toast(s) == "Forward stopped: 127.0.0.1:${port_a}  →  10.0.0.9:80"
+        assert rep_list_has(s.live_forward.auto_blocked, fid.clone())
+        assert !rep_live_forward_wants_tick(s)
+        // The port is free again: the earlier failed rule starts on an explicit click (latch
+        // cleared) and binds it.
+        assert rep_lfwd_port_free(port_a)
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fid2}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fid2.clone())
+        assert s.live_forward.rules.len() == 1u64
+        assert s.live_forward.rules[0u64].id == fid2
+        assert !rep_list_has(s.live_forward.auto_failed, fid2.clone())
+
+        // Snap runs never pump or arm: a queued intent stays queued.
+        s.live_forward.intents.push(RepLiveFwdIntent {
+            kind: REP_LFWD_INTENT_START,
+            rule_id: "never-drained".clone(),
+        })
+        s.live_tick_armed = false
+        s.snap = true
+        let c_snap = ui.Cmds.new<RepMsg>()
+        rep_live_forward_pump(mut s, true)
+        rep_live_forward_arm_tick(mut s, mut c_snap)
+        assert c_snap.len() == 0u64
+        assert !s.live_tick_armed
+        assert s.live_forward.intents.len() == 1u64
+        assert s.live_forward.rules.len() == 1u64
+        s.snap = false
+        s.live_forward.intents = []
+
+        // Lock hook + tick closes the listener, clears fwd_running, no extra toast.
+        let nt_lock = rep_lfwd_last_toast_id(s)
+        rep_live_forward_on_lock(mut s)
+        assert s.live_forward.closing
+        let _ = rep_lfwd_tick(mut s)
+        assert !s.live_forward.closing
+        assert s.live_forward.rules.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert rep_lfwd_last_toast_id(s) == nt_lock
+        assert rep_lfwd_port_free(port_a)
+
+        rep_lfwd_rmtree(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-start, host disconnect, user-stop latch, auto-fail latch, auto toggle
+// ---------------------------------------------------------------------------
+test "rep live forward auto start disconnect and user stop latches" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lfwd-auto-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        let hid = rep_lfwd_seed(mut s, dir.clone(), "bastion", "127.0.0.1", 1u16)?
+        let port_e = rep_lfwd_free_port()?
+        let port_d = rep_lfwd_free_port()?
+        let fe = rep_lfwd_seed_rule(mut s, hid.clone(), "Auto E", port_e, "10.0.0.7", 443u16, true)?
+        let fd_ = rep_lfwd_seed_rule(mut s, hid.clone(), "Manual D", port_d, "10.0.0.8", 80u16, false)?
+        s.settings_snapshot = rep_settings_encode(s.settings)
+        s.workspace_snapshot = rep_workspace_encode(s)
+
+        // No connected host: a tick does nothing, arms no forward tick, starts nothing. The first
+        // live update arms the 500 ms housekeeping timer (live unlocked), so the count is 1.
+        assert !rep_live_forward_wants_tick(s)
+        assert rep_lfwd_tick(mut s) == 1u64
+        assert !s.live_tick_armed
+        assert s.hk_armed
+        assert s.live_forward.rules.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+
+        // Host connects: the next tick auto-starts the auto rule only (manual rule stays off).
+        let _ = rep_lfwd_connect_fake(mut s, hid.clone())
+        assert rep_live_forward_wants_tick(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fe.clone())
+        assert !rep_list_has(s.fwd_running, fd_.clone())
+        assert s.live_forward.rules.len() == 1u64
+        assert s.live_forward.rules[0u64].id == fe
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rep_lfwd_last_toast(s) == "Forward started: 127.0.0.1:${port_e}  →  10.0.0.7:443"
+        assert !rep_lfwd_port_free(port_e)
+        // A second tick does not restart or re-toast the already running auto rule.
+        let nt_e = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_lfwd_last_toast_id(s) == nt_e
+        assert s.live_forward.rules.len() == 1u64
+
+        // Manual start D: both running.
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fd_}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fd_.clone())
+        assert s.live_forward.rules.len() == 2u64
+
+        // User stops auto rule E: stop toast, user-stop latch, auto does not restart it.
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fe}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fe.clone())
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_lfwd_last_toast(s) == "Forward stopped: 127.0.0.1:${port_e}  →  10.0.0.7:443"
+        assert rep_list_has(s.live_forward.auto_blocked, fe.clone())
+        let nt_stop = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fe.clone())
+        assert rep_list_has(s.fwd_running, fd_.clone())
+        assert rep_list_has(s.live_forward.auto_blocked, fe.clone())
+        assert rep_lfwd_last_toast_id(s) == nt_stop
+        assert rep_lfwd_port_free(port_e)
+
+        // Auto rule whose bind port is taken by D: auto-start fails once, latches, no retries.
+        let fg = rep_lfwd_seed_rule(mut s, hid.clone(), "Auto G", port_d, "10.0.0.10", 9000u16, true)?
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fg.clone())
+        assert rep_list_has(s.live_forward.auto_failed, fg.clone())
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rep_lfwd_last_toast(s).starts_with("Couldn't start Auto G: ")
+        assert s.live_forward.rules.len() == 1u64
+        let nt_g = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_lfwd_last_toast_id(s) == nt_g
+        assert s.live_forward.rules.len() == 1u64
+
+        // Host disconnects: manual D stops with an info toast; all latches reset.
+        rep_lfwd_disconnect_all(mut s)
+        let _ = rep_lfwd_tick(mut s)
+        assert s.fwd_running.len() == 0u64
+        assert s.live_forward.rules.len() == 0u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_lfwd_last_toast(s) == "Forward stopped: 127.0.0.1:${port_d}  →  10.0.0.8:80"
+        assert s.live_forward.auto_blocked.len() == 0u64
+        assert s.live_forward.auto_failed.len() == 0u64
+        assert !s.live_tick_armed
+        assert rep_lfwd_port_free(port_e)
+        assert rep_lfwd_port_free(port_d)
+
+        // Reconnect: auto rules E and G start again (G's port is free now); manual D stays off.
+        let _ = rep_lfwd_connect_fake(mut s, hid.clone())
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fe.clone())
+        assert rep_list_has(s.fwd_running, fg.clone())
+        assert !rep_list_has(s.fwd_running, fd_.clone())
+        assert s.live_forward.rules.len() == 2u64
+
+        // Auto toggle clears the user-stop latch: stop E, toggle auto off, tick (stays off),
+        // toggle auto on, tick -> auto starts it again.
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fe}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fe.clone())
+        assert rep_list_has(s.live_forward.auto_blocked, fe.clone())
+        let _ = rep_lfwd_cmd(mut s, "fwd:auto:${fe}")
+        assert !rep_list_has(s.live_forward.auto_blocked, fe.clone())
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fe.clone())
+        let _ = rep_lfwd_cmd(mut s, "fwd:auto:${fe}")
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fe.clone())
+        assert rep_list_has(s.fwd_running, fg.clone())
+
+        // Toggling auto off on a running rule keeps its listener running.
+        let _ = rep_lfwd_cmd(mut s, "fwd:auto:${fg}")
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fg.clone())
+        assert s.live_forward.rules.len() == 2u64
+
+        rep_live_forward_on_lock(mut s)
+        rep_lfwd_disconnect_all(mut s)
+        let _ = rep_lfwd_tick(mut s)
+        assert s.live_forward.rules.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+
+        rep_lfwd_rmtree(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit/reconcile, delete hook, lock hook, boot hook
+// ---------------------------------------------------------------------------
+test "rep live forward edit reconcile delete lock and boot" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lfwd-edit-${bloodterm.model.now_millis()}"
+        let s = new_rep_state()
+        let hid = rep_lfwd_seed(mut s, dir.clone(), "bastion", "127.0.0.1", 1u16)?
+        let port_d = rep_lfwd_free_port()?
+        let port_j = rep_lfwd_free_port()?
+        let fd_ = rep_lfwd_seed_rule(mut s, hid.clone(), "Rule D", port_d, "10.0.0.8", 80u16, false)?
+        let fj = rep_lfwd_seed_rule(mut s, hid.clone(), "Rule J", port_j, "10.0.0.12", 8080u16, false)?
+        s.settings_snapshot = rep_settings_encode(s.settings)
+        s.workspace_snapshot = rep_workspace_encode(s)
+        let _ = rep_lfwd_connect_fake(mut s, hid.clone())
+
+        // Start both rules. The first live update carries the forward intent tick plus the
+        // 500 ms housekeeping timer (live unlocked).
+        assert rep_lfwd_cmd(mut s, "fwd:start:${fd_}") == 2u64
+        let _ = rep_lfwd_tick(mut s)
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fj}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fd_.clone())
+        assert rep_list_has(s.fwd_running, fj.clone())
+        assert s.live_forward.rules.len() == 2u64
+        assert !rep_lfwd_port_free(port_d)
+        assert !rep_lfwd_port_free(port_j)
+
+        // Edit J's target while running: save writes the vault, resets the form and queues a
+        // reconcile intent; the old snapshot stays live until the tick restarts the listener.
+        let _ = rep_lfwd_cmd(mut s, "fwd:edit:${fj}")
+        rep_edit(mut s, "fwd:name", "Rule J2")
+        rep_edit(mut s, "fwd:target-host", "10.0.0.99")
+        rep_edit(mut s, "fwd:target-port", "9090")
+        let _ = rep_lfwd_cmd(mut s, "fwd:save")
+        assert rep_lfwd_last_toast(s) == "Forward rule saved"
+        assert s.fwd.form_open == false
+        assert s.live_forward.intents.len() == 1u64
+        assert s.live_forward.intents[0u64].kind == REP_LFWD_INTENT_RECONCILE
+        assert s.live_tick_armed
+        let ji_before = rep_live_forward_rule_index(s, fj.clone()).to_u64()
+        assert s.live_forward.rules[ji_before].target_port == 8080u16
+        assert s.live_forward.rules[ji_before].target_host == "10.0.0.12"
+        let _ = rep_lfwd_tick(mut s)
+        assert s.live_forward.rules.len() == 2u64
+        let ji = rep_live_forward_rule_index(s, fj.clone()).to_u64()
+        assert s.live_forward.rules[ji].target_host == "10.0.0.99"
+        assert s.live_forward.rules[ji].target_port == 9090u16
+        assert s.live_forward.rules[ji].bind_port == port_j
+        assert s.live_forward.rules[ji].listener >= 0i32
+        assert rep_list_has(s.fwd_running, fj.clone())
+        assert rep_lfwd_last_toast(s) == "Forward started: 127.0.0.1:${port_j}  →  10.0.0.99:9090"
+        assert !rep_lfwd_port_free(port_j)
+
+        // Save with only a name change: reconcile sees the same snapshot -> no restart/toast.
+        let _ = rep_lfwd_cmd(mut s, "fwd:edit:${fj}")
+        rep_edit(mut s, "fwd:name", "Rule J3")
+        let _ = rep_lfwd_cmd(mut s, "fwd:save")
+        let nt_noop = rep_lfwd_last_toast_id(s)
+        assert rep_lfwd_last_toast(s) == "Forward rule saved"
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_lfwd_last_toast_id(s) == nt_noop
+        assert rep_lfwd_last_toast(s) == "Forward rule saved"
+        assert s.live_forward.rules.len() == 2u64
+        assert rep_list_has(s.fwd_running, fj.clone())
+
+        // Change J to a dynamic rule while running: reconcile stops it with the info toast.
+        let _ = rep_lfwd_cmd(mut s, "fwd:edit:${fj}")
+        let _ = rep_lfwd_cmd(mut s, "fwd:kind:2")
+        let _ = rep_lfwd_cmd(mut s, "fwd:save")
+        let _ = rep_lfwd_tick(mut s)
+        assert !rep_list_has(s.fwd_running, fj.clone())
+        assert rep_live_forward_rule_index(s, fj.clone()) == -1i64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rep_lfwd_last_toast(s) == "Only local (-L) forwarding is available in this build."
+        assert s.live_forward.rules.len() == 1u64
+        assert rep_list_has(s.fwd_running, fd_.clone())
+        assert rep_lfwd_port_free(port_j)
+        // Editing the (stopped, dynamic) rule again is a quiet reconcile no-op.
+        let _ = rep_lfwd_cmd(mut s, "fwd:edit:${fj}")
+        rep_edit(mut s, "fwd:name", "Socks J")
+        let _ = rep_lfwd_cmd(mut s, "fwd:save")
+        let nt_dyn = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_lfwd_last_toast_id(s) == nt_dyn
+        assert s.live_forward.rules.len() == 1u64
+
+        // Delete the running rule D: vault row gone, fwd_running pruned immediately, a quiet STOP
+        // intent closes the listener on the tick without a "Forward stopped" toast.
+        let _ = rep_lfwd_cmd(mut s, "fwd:edit:${fd_}")
+        let _ = rep_lfwd_cmd(mut s, "fwd:delete-ask")
+        let _ = rep_lfwd_cmd(mut s, "fwd:delete-confirm")
+        assert rep_lfwd_last_toast(s) == "Forward rule deleted"
+        assert !rep_list_has(s.fwd_running, fd_.clone())
+        assert s.live_forward.rules.len() == 1u64
+        assert s.live_forward.intents.len() == 1u64
+        assert s.live_forward.intents[0u64].kind == REP_LFWD_INTENT_STOP
+        assert s.live_forward.intents[0u64].quiet
+        let nt_del = rep_lfwd_last_toast_id(s)
+        let _ = rep_lfwd_tick(mut s)
+        assert s.live_forward.rules.len() == 0u64
+        assert s.live_forward.tunnels.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert !rep_list_has(s.live_forward.auto_blocked, fd_.clone())
+        assert rep_lfwd_last_toast_id(s) == nt_del
+        assert !rep_live_forward_wants_tick(s)
+        assert rep_lfwd_port_free(port_d)
+
+        // Lock hook: a running listener is closed by the next tick (deferred, no toast) and the
+        // lock clears fwd_running immediately.
+        let fl = rep_lfwd_seed_rule(mut s, hid.clone(), "Rule L", port_j, "10.0.0.13", 443u16, false)?
+        let _ = rep_lfwd_cmd(mut s, "fwd:start:${fl}")
+        assert s.live_forward.intents.len() == 1u64
+        let _ = rep_lfwd_tick(mut s)
+        assert rep_list_has(s.fwd_running, fl.clone())
+        assert !rep_lfwd_port_free(port_j)
+        let nt_lock = rep_lfwd_last_toast_id(s)
+        rep_live_lock_vault(mut s)
+        assert s.mode is .Locked
+        assert s.live_forward.closing
+        assert s.live_forward.rules.len() == 1u64
+        assert s.fwd_running.len() == 0u64
+        let _ = rep_lfwd_tick(mut s)
+        assert !s.live_forward.closing
+        assert s.live_forward.rules.len() == 0u64
+        assert s.live_forward.tunnels.len() == 0u64
+        assert s.fwd_running.len() == 0u64
+        assert rep_lfwd_last_toast_id(s) == nt_lock
+        assert !s.live_tick_armed
+        assert rep_lfwd_port_free(port_j)
+
+        // Boot hook: with sockets still open, boot keeps them and flags `closing`; the next
+        // command arms the tick and the pump closes the leftover listener (no Net in boot).
+        let port_b = rep_lfwd_free_port()?
+        let lb = bloodterm.ssh.tcp_listener_listen("127.0.0.1", port_b)?
+        assert !rep_lfwd_port_free(port_b)
+        s.live_forward.rules.push(RepLiveFwdRule {
+            id: "orphan".clone(),
+            host_id: hid.clone(),
+            bind_host: "127.0.0.1".clone(),
+            bind_port: port_b,
+            target_host: "10.0.0.1".clone(),
+            target_port: 80u16,
+            listener: lb,
+        })
+        rep_live_boot_at(mut s, dir.clone())
+        assert s.demo == false
+        assert s.live_forward.closing
+        assert s.live_forward.rules.len() == 1u64
+        assert s.live_forward.rules[0u64].listener == lb
+        assert !s.live_tick_armed
+        let nb = rep_lfwd_cmd(mut s, "fwd:dialog")
+        assert nb == 1u64
+        assert s.live_tick_armed
+        let _ = rep_lfwd_tick(mut s)
+        assert s.live_forward.rules.len() == 0u64
+        assert !s.live_forward.closing
+        assert s.fwd_running.len() == 0u64
+        assert !s.live_tick_armed
+        assert rep_lfwd_port_free(port_b)
+
+        rep_lfwd_rmtree(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional: real direct-tcpip round trip through the synthetic dev_server
+// ---------------------------------------------------------------------------
+test "rep live forward direct-tcpip round trip through dev_server" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        // Banner written by scripts\dev-server.ps1; absent -> the test is a no-op.
+        let info = bloodterm.ssh.devserver_info()
+        if info[0u64].len() > 0u64 && info[1u64].len() > 0u64 {
+            let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-lfwd-dev-${bloodterm.model.now_millis()}"
+            let s = new_rep_state()
+            let hid = rep_lfwd_seed(mut s, dir.clone(), "devbox", "127.0.0.1", 2222u16)?
+            // Trust the dev server's banner host key.
+            let vs = rep_vault_session(s)
+            let _ = bloodterm.vault.remember_host_key(
+                vs,
+                bloodterm.model.HostKeyInfo {
+                    hostname: "127.0.0.1",
+                    port: 2222u16,
+                    key_type: "ssh-ed25519",
+                    public_key: info[1u64].clone(),
+                    fingerprint_sha256: info[0u64].clone(),
+                },
+            )?
+            rep_live_reload(mut s)
+            assert s.known.len() == 1u64
+
+            // Local echo server the dev server is asked to connect to.
+            let echo_l = bloodterm.ssh.tcp_listener_listen("127.0.0.1", 0u16)?
+            let echo_port = bloodterm.ssh.tcp_listener_port(echo_l)
+            assert echo_port != 0u16
+
+            let bind_port = rep_lfwd_free_port()?
+            let fid = rep_lfwd_seed_rule(
+                mut s,
+                hid.clone(),
+                "Echo",
+                bind_port,
+                "127.0.0.1",
+                echo_port,
+                false,
+            )?
+            s.settings_snapshot = rep_settings_encode(s.settings)
+            let _ = rep_lfwd_connect_fake(mut s, hid.clone())
+            // Forward intent tick + the first 500 ms housekeeping timer (live unlocked).
+            assert rep_lfwd_cmd(mut s, "fwd:start:${fid}") == 2u64
+            let _ = rep_lfwd_tick(mut s)
+            assert rep_list_has(s.fwd_running, fid.clone())
+            assert s.live_forward.rules.len() == 1u64
+
+            // Local client connects to the forwarded port and sends a payload.
+            let client = rep_lfwd_connect(bind_port)?
+            rep_lfwd_send(client, b"hello-tunnel")
+            rep_lfwd_nonblocking(client)
+
+            let echo_conn = -1i32
+            let echo_buf = std.bytes.Bytes.with_capacity(1024u64)
+            let client_buf = std.bytes.Bytes.with_capacity(1024u64)
+            let tries = 0u64
+            while tries < 2500u64 && client_buf.len() < 12u64 {
+                // Pump: first call accepts the client (blocking SSH handshake + direct-tcpip)
+                // and relays its bytes; later calls move the echo back to the client.
+                rep_live_forward_pump(mut s, true)
+                if echo_conn < 0i32 {
+                    match bloodterm.ssh.tcp_listener_accept(echo_l) {
+                        .Some(fd) => echo_conn = fd
+                        .None => ()
+                    }
+                }
+                if echo_conn >= 0i32 {
+                    let r = rep_lfwd_recv_upto(echo_conn, mut echo_buf, 256u64)
+                    if r > 0i64 {
+                        let tx = std.bytes.Bytes.with_capacity(r.to_u64())
+                        tx.push_bytes(echo_buf.view_of()[0u64..r.to_u64()])
+                        echo_buf.clear()
+                        let sent = 0u64
+                        let guard = 0u64
+                        while sent < tx.len() && guard < 50u64 {
+                            let fd = std.os.from_raw(echo_conn)
+                            let step: i64 = try {
+                                std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+                            } catch {
+                                err => if bloodterm.ssh.tunnel_io_retry(err) {
+                                    0i64
+                                } else {
+                                    -1i64
+                                }
+                            }
+                            let _ = std.os.into_raw(move fd)
+                            if step < 0i64 {
+                                break
+                            }
+                            if step == 0i64 {
+                                std.sys.Clock.sleep(std.time.millis(1i64))
+                            } else {
+                                sent += step.to_u64()
+                            }
+                            guard += 1u64
+                        }
+                    }
+                }
+                let _ = rep_lfwd_recv_upto(client, mut client_buf, 256u64)
+                if client_buf.len() < 12u64 {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+                tries += 1u64
+            }
+            let reply = client_buf.to_str() ?? ""
+            assert reply == "hello-tunnel"
+            assert s.live_forward.tunnels.len() == 1u64
+            assert s.live_forward.tunnels[0u64].rule_id == fid
+
+            // Stop the rule: listener and tunnel close, the local client sees EOF.
+            let _ = rep_lfwd_cmd(mut s, "fwd:start:${fid}")
+            let _ = rep_lfwd_tick(mut s)
+            assert s.live_forward.rules.len() == 0u64
+            assert s.live_forward.tunnels.len() == 0u64
+            assert s.fwd_running.len() == 0u64
+            assert rep_lfwd_recv_eof(client)
+            assert rep_lfwd_port_free(bind_port)
+
+            bloodterm.ssh.raw_close(client)
+            if echo_conn >= 0i32 {
+                bloodterm.ssh.raw_close(echo_conn)
+            }
+            bloodterm.ssh.raw_close(echo_l)
+            rep_lfwd_rmtree(dir)
+        }
+    }
+}

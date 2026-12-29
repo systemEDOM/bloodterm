@@ -1,0 +1,82 @@
+/// BloodTerm self-updater core: release contract constants and limits.
+///
+/// Release contract (repo `systemEDOM/bloodterm`, see docs):
+/// - current version: [`APP_VERSION`] (`0.2.1`); update candidates are only stable
+///   `vMAJOR.MINOR.PATCH` GitHub releases newer than it (drafts/prereleases are ignored).
+/// - API: `GET https://api.github.com/repos/systemEDOM/bloodterm/releases/latest`
+///   (`Accept: application/vnd.github+json`, response capped at [`API_MAX_BYTES`]).
+/// - payload asset: `bloodterm-<version>-windows-x64-updater-payload.bin` (raw `bloodterm.exe` bytes).
+/// - manual download: `BloodTerm-<version>-x64.exe` (same exe; listed in `SHA256SUMS.txt`, not fetched by the updater).
+/// - checksums: `SHA256SUMS.txt`, LF lines of `<64 lowercase hex>  <filename>`.
+/// - signature: `SHA256SUMS.txt.sig`, exactly 64 raw Ed25519 bytes over the exact `SHA256SUMS.txt` bytes.
+/// - verification order: manifest + signature -> Ed25519 verify with the embedded key BEFORE parsing
+///   the manifest or fetching the payload -> checksum entry for the exact payload asset name ->
+///   payload download (capped) + size + SHA-256 (constant-time).
+///
+/// All modules below live in namespace `bloodterm.updater`.
+namespace bloodterm.updater
+
+/// Running application version (`package.blood` version); also the update baseline.
+pub const APP_VERSION: str = "0.2.1"
+/// `owner/name` of the public GitHub repository that publishes releases.
+pub const REPO_SLUG: str = "systemEDOM/bloodterm"
+/// GitHub "latest release" API endpoint.
+pub const API_URL: str = "https://api.github.com/repos/systemEDOM/bloodterm/releases/latest"
+/// Prefix every release asset download URL must start with (after HTTPS host validation).
+pub const RELEASE_DOWNLOAD_PREFIX: str = "https://github.com/systemEDOM/bloodterm/releases/download/"
+/// Prefix every release HTML page URL must start with (after HTTPS host validation).
+pub const RELEASE_HTML_PREFIX: str = "https://github.com/systemEDOM/bloodterm/releases/"
+/// Fallback release page opened when a candidate carries no validated `html_url`.
+pub const FALLBACK_RELEASE_URL: str = "https://github.com/systemEDOM/bloodterm/releases/latest"
+/// Checksum manifest asset name.
+pub const CHECKSUMS_ASSET: str = "SHA256SUMS.txt"
+/// Detached signature asset name (64 raw Ed25519 bytes).
+pub const CHECKSUMS_SIGNATURE_ASSET: str = "SHA256SUMS.txt.sig"
+/// Payload asset name prefix.
+pub const PAYLOAD_PREFIX: str = "bloodterm-"
+/// Payload asset name suffix (`<version>` sits between prefix and suffix).
+pub const PAYLOAD_SUFFIX: str = "windows-x64-updater-payload.bin"
+/// Manual-download single-file asset prefix (`BloodTerm-<version>-x64.exe`).
+pub const MANUAL_PREFIX: str = "BloodTerm-"
+/// Manual-download single-file asset suffix.
+pub const MANUAL_SUFFIX: str = "-x64.exe"
+/// Embedded Ed25519 release signing public key (32 bytes as 64 lowercase hex).
+pub const RELEASE_SIGNING_PUBKEY_HEX: str = "fb339d19fbad297339624e654d4126921ba8ae0e5862e906b2730ee52ef87f3d"
+/// `Accept` header for the GitHub release API.
+pub const GITHUB_ACCEPT: str = "application/vnd.github+json"
+/// `Accept` header for manifest/signature/payload asset downloads.
+pub const BINARY_ACCEPT: str = "application/octet-stream"
+/// File name of the persistent updater state inside the app data directory.
+pub const STATE_FILE_NAME: str = "updater-state.json"
+
+/// Automatic update checks run at most once per this interval (`last_checked_unix` throttle).
+pub const CHECK_INTERVAL_SECS: i64 = 86_400i64
+/// Cap for the GitHub API response body.
+pub const API_MAX_BYTES: u64 = 2_097_152u64
+/// Cap for cleaned release notes (`body`).
+pub const NOTES_MAX_BYTES: u64 = 4_096u64
+/// Cap for the `SHA256SUMS.txt` manifest body.
+pub const CHECKSUMS_MAX_BYTES: u64 = 262_144u64
+/// Exact signature length: 64 raw Ed25519 bytes.
+pub const SIGNATURE_BYTES: u64 = 64u64
+/// Cap for the updater payload (256 MiB).
+pub const ASSET_MAX_BYTES: u64 = 268_435_456u64
+/// Cap for `updater-state.json`.
+pub const STATE_MAX_BYTES: u64 = 65_536u64
+/// Cap for `<exe>.new.meta`.
+pub const META_MAX_BYTES: u64 = 4_096u64
+/// curl `--connect-timeout` seconds.
+pub const CONNECT_TIMEOUT_SECS: u64 = 10u64
+/// Transfer timeout (seconds) for metadata requests (API, manifest, signature).
+pub const METADATA_TIMEOUT_SECS: u64 = 60u64
+/// Transfer timeout (seconds) for the payload download; also enables curl's low-speed guard.
+pub const ASSET_TIMEOUT_SECS: u64 = 600u64
+/// curl `--max-redirs`.
+pub const MAX_REDIRECTS: u64 = 5u64
+/// After an applied update, this many further starts may pass without a healthy confirm before rollback.
+pub const UNCONFIRMED_LAUNCH_LIMIT: i64 = 2i64
+
+/// `User-Agent` sent on every updater request (`BloodTerm/<APP_VERSION>`).
+pub fn user_agent() -> str {
+    "BloodTerm/${APP_VERSION}"
+}

@@ -1,0 +1,508 @@
+/// Replica overlay command handlers: host editor (add group / validate / save / delete / cmd).
+/// Ported from CppTerm `src/app/host_editor.cpp` (791-888 + 101-115, 210-383).
+namespace bloodterm
+
+// ===========================================================================
+// 1. HOST EDITOR (host_editor.cpp:791-888 + 101-115, 210-383)
+// ===========================================================================
+fn rep_add_group(mut s: RepState) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    s.host_form.group_error = ""
+    let name = s.host_form.new_group.trim().clone()
+    if name.is_empty() {
+        s.host_form.group_error = "Enter a group name."
+        return
+    }
+    let key = rep_ascii_lower(name.clone())
+    let i = 0u64
+    while i < s.groups.len() {
+        if rep_ascii_lower(s.groups[i].name.trim().clone()) == key {
+            s.host_form.group_error = "A group named \"${name}\" already exists."
+            return
+        }
+        i += 1u64
+    }
+    if bloodterm.model.char_count(name.clone()) > 200u64 {
+        s.host_form.group_error = "Group names can be at most 200 characters."
+        return
+    }
+    if rep_has_control_chars(name.clone()) {
+        s.host_form.group_error = "Group names can't contain control characters."
+        return
+    }
+    let sort_order = 0i64
+    let g = 0u64
+    while g < s.groups.len() {
+        let cand = s.groups[g].sort_order + 1i64
+        if cand > sort_order {
+            sort_order = cand
+        }
+        g += 1u64
+    }
+    if !s.demo {
+        // Live (`live.cpp` persistAfterDispatch groups): create through the vault, then reload
+        // so `s.groups` carries the stored row (id/sort_order/timestamps).
+        let vs = rep_vault_session(s)
+        let saved = match (try bloodterm.vault.save_group(vs, "", name.clone(), sort_order)) {
+            .Ok(v) => v,
+            .Err(e) => {
+                s.host_form.group_error = rep_vault_error_text(e)
+                return
+            }
+        }
+        rep_live_reload(mut s)
+        s.host_form.group_id = saved.id.clone()
+        s.host_form.new_group = ""
+        s.host_form.group_error = ""
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Group added and selected")
+        return
+    }
+    let stamp = rep_now_ms()
+    let gid = rep_new_id()
+    s.groups.push(bloodterm.model.Group {
+        id: gid.clone(),
+        name: name.clone(),
+        sort_order,
+        created_at: stamp,
+        updated_at: stamp,
+    })
+    s.host_form.group_id = gid
+    s.host_form.new_group = ""
+    s.host_form.group_error = ""
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Group added and selected")
+}
+
+/// `validateHost` (host_editor.cpp:250-276): writes `host_form.err_*` and returns all-clear.
+fn rep_validate_host(mut s: RepState) -> bool {
+    s.host_form.err_label = ""
+    s.host_form.err_hostname = ""
+    s.host_form.err_port = ""
+    s.host_form.err_username = ""
+    s.host_form.err_key = ""
+    let label = s.host_form.label.trim().clone()
+    let hostname = s.host_form.hostname.trim().clone()
+    let username = s.host_form.username.trim().clone()
+    if label.is_empty() {
+        s.host_form.err_label = "Give this host a label."
+    }
+    if hostname.is_empty() {
+        s.host_form.err_hostname = "Enter a hostname or IP address."
+    } else if rep_has_ws(hostname.clone()) {
+        s.host_form.err_hostname = "Hostnames can't contain spaces."
+    }
+    if rep_parse_port(s.host_form.port.clone()) < 0i64 {
+        s.host_form.err_port = "Use a port between 1 and 65535."
+    }
+    if username.is_empty() {
+        s.host_form.err_username = "Enter the SSH username."
+    }
+    if rep_auth_index(s.host_form.auth.clone()) == 1i64 && s.host_form.key_id.is_empty() {
+        s.host_form.err_key = "Choose a key, or generate one in the keychain."
+    }
+    s.host_form.err_label.is_empty()
+        && s.host_form.err_hostname.is_empty()
+        && s.host_form.err_port.is_empty()
+        && s.host_form.err_username.is_empty()
+        && s.host_form.err_key.is_empty()
+}
+
+/// `saveHost` (host_editor.cpp:278-347): validate, duplicate natural-key check, upsert demo host,
+/// close overlay, toast "Host saved"; `connect` also opens the host (save-connect). Live
+/// (`liveSaveHost`, live.cpp:1789-1896) writes through the vault, reloads and then connects.
+fn rep_save_host(mut s: RepState, connect: bool) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    s.host_form.action_error = ""
+    if !rep_validate_host(mut s) {
+        return
+    }
+    let label = s.host_form.label.trim().clone()
+    let hostname = s.host_form.hostname.trim().clone()
+    let port_i = rep_parse_port(s.host_form.port.clone())
+    let port: u16 = if port_i > 0i64 {
+        port_i.to_u16()
+    } else {
+        22u16
+    }
+    let username = s.host_form.username.trim().clone()
+    let notes = s.host_form.notes.trim().clone()
+    let tags = rep_parse_tags(s.host_form.tags.clone())
+    let ai = rep_auth_index(s.host_form.auth.clone())
+    let auth = rep_auth_method_for_index(ai)
+    let key_id = if ai == 1i64 {
+        s.host_form.key_id.clone()
+    } else {
+        ""
+    }
+    let group_id = s.host_form.group_id.clone()
+    let favorite = s.host_form.favorite
+    let editing = s.host_form.editing_id.clone()
+    // Duplicate natural key against every other host.
+    let natural = rep_host_natural_key(hostname.clone(), port, username.clone())
+    let i = 0u64
+    while i < s.hosts.len() {
+        let is_self = !editing.is_empty() && s.hosts[i].id == editing
+        if !is_self {
+            let other = rep_host_natural_key(s.hosts[i].hostname.clone(), s.hosts[i].port, s.hosts[i].username.clone())
+            if other == natural {
+                s.host_form.action_error = "A host with ${hostname}:${port} and user ${username} already exists (${s.hosts[i].label})."
+                return
+            }
+        }
+        i += 1u64
+    }
+    if !s.demo {
+        // Live (`liveSaveHost`): keep the group only when it still exists, pass a password only
+        // for password auth (empty keeps the stored secret; non-password auth clears it).
+        let group_ok = false
+        let gi = 0u64
+        while gi < s.groups.len() {
+            if s.groups[gi].id == group_id {
+                group_ok = true
+            }
+            gi += 1u64
+        }
+        let saved_group = if group_ok {
+            group_id.clone()
+        } else {
+            ""
+        }
+        let input = bloodterm.model.HostInput {
+            label: label.clone(),
+            hostname: hostname.clone(),
+            port,
+            username: username.clone(),
+            auth_method: bloodterm.model.AuthMethod.from_str(auth.clone()),
+            key_id: key_id.clone(),
+            group_id: saved_group,
+            tags: tags.clone(),
+            favorite,
+            notes: notes.clone(),
+        }
+        let pw = if auth == "password" {
+            s.host_form.password.clone()
+        } else {
+            ""
+        }
+        let keep_password = auth == "password"
+        let vs = rep_vault_session(s)
+        // Validate before any write so the password-clear workaround below can't half-apply.
+        match (try bloodterm.model.normalize_host_input(input.clone())) {
+            .Ok(_) => ()
+            .Err(e) => {
+                s.host_form.action_error = bloodterm.vault.core_text(e)
+                return
+            }
+        }
+        // Vault limitation workaround: `save_host` writes `auth_method` first and clears
+        // `password_sealed` in a follow-up statement, which trips the `hosts` CHECK
+        // (`password_sealed IS NULL OR auth_method = 'password'`) when switching away from
+        // password auth. Clear the sealed password with the old password-auth row first.
+        let prev = rep_host_index(s, editing.clone())
+        if prev >= 0i64 {
+            let old = s.hosts[prev.to_u64()].clone()
+            if old.auth_method is .Password && !(input.auth_method is .Password) {
+                let old_group_ok = false
+                let og = 0u64
+                while og < s.groups.len() {
+                    if s.groups[og].id == old.group_id {
+                        old_group_ok = true
+                    }
+                    og += 1u64
+                }
+                let old_input = bloodterm.model.HostInput {
+                    label: old.label.clone(),
+                    hostname: old.hostname.clone(),
+                    port: old.port,
+                    username: old.username.clone(),
+                    auth_method: .Password,
+                    key_id: "",
+                    group_id: if old_group_ok {
+                        old.group_id.clone()
+                    } else {
+                        ""
+                    },
+                    tags: old.tags.clone(),
+                    favorite: old.favorite,
+                    notes: old.notes.clone(),
+                }
+                match (try bloodterm.vault.save_host(vs, editing.clone(), old_input, "", false)) {
+                    .Ok(_) => ()
+                    .Err(e) => {
+                        s.host_form.action_error = rep_vault_error_text(e)
+                        return
+                    }
+                }
+            }
+        }
+        let saved = match (try bloodterm.vault.save_host(vs, editing.clone(), input, pw, keep_password)) {
+            .Ok(h) => h,
+            .Err(e) => {
+                s.host_form.action_error = rep_vault_error_text(e)
+                return
+            }
+        }
+        let saved_id = saved.id.clone()
+        rep_live_reload(mut s)
+        rep_close_overlay(mut s)
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Host saved")
+        if connect {
+            rep_open_host(mut s, saved_id)
+        }
+        return
+    }
+    let stamp = rep_now_ms()
+    let existing = rep_host_index(s, editing.clone())
+    let host_id = ""
+    if existing >= 0i64 {
+        let ix = existing.to_u64()
+        s.hosts[ix].label = label.clone()
+        s.hosts[ix].hostname = hostname.clone()
+        s.hosts[ix].port = port
+        s.hosts[ix].username = username.clone()
+        s.hosts[ix].auth_method = bloodterm.model.AuthMethod.from_str(auth.clone())
+        s.hosts[ix].key_id = key_id.clone()
+        s.hosts[ix].group_id = group_id.clone()
+        s.hosts[ix].tags = tags
+        s.hosts[ix].favorite = favorite
+        s.hosts[ix].notes = notes.clone()
+        s.hosts[ix].updated_at = stamp
+        host_id = s.hosts[ix].id.clone()
+    } else {
+        let hid = rep_new_id()
+        s.hosts.push(bloodterm.model.Host {
+            id: hid.clone(),
+            label: label.clone(),
+            hostname: hostname.clone(),
+            port,
+            username: username.clone(),
+            auth_method: bloodterm.model.AuthMethod.from_str(auth.clone()),
+            key_id: key_id.clone(),
+            group_id: group_id.clone(),
+            tags,
+            favorite,
+            notes: notes.clone(),
+            created_at: stamp,
+            updated_at: stamp,
+        })
+        host_id = hid
+    }
+    rep_close_overlay(mut s)
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Host saved")
+    if connect {
+        rep_open_host(mut s, host_id)
+    }
+}
+
+/// `deleteHost` (host_editor.cpp:349-383): remove host, its forward rules and running entries,
+/// close every session bound to it, close overlay, toast "Host deleted". Live (`liveDeleteHost`,
+/// live.cpp:1898-1917) deletes the vault host, its bound forwards and reloads the lists.
+fn rep_delete_host(mut s: RepState) needs { std.sys.Fs } {
+    let id = s.host_form.editing_id.clone()
+    if id.is_empty() {
+        return
+    }
+    if !s.demo {
+        let vs = rep_vault_session(s)
+        match (try bloodterm.vault.delete_host(vs, id.clone())) {
+            .Ok(_) => ()
+            .Err(e) => {
+                s.host_form.action_error = rep_vault_error_text(e)
+                return
+            }
+        }
+        // Forwards bound to the host (the vault schema also cascades the delete; explicit
+        // delete_forward matches the vault API contract and tolerates an already-gone row).
+        let fwd_ids: Vec<str> = []
+        let fi = 0u64
+        while fi < s.forwards.len() {
+            if s.forwards[fi].host_id == id {
+                fwd_ids.push(s.forwards[fi].id.clone())
+            }
+            fi += 1u64
+        }
+        let fc = 0u64
+        while fc < fwd_ids.len() {
+            let _ = try {
+                bloodterm.vault.delete_forward(vs, fwd_ids[fc].clone())?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+            fc += 1u64
+        }
+        // Close every session bound to the deleted host (collect ids first; rep_close_tab also
+        // forgets live pending/queued connects for the tab).
+        let tab_ids: Vec<i64> = []
+        let t = 0u64
+        while t < s.tabs.len() {
+            if !s.tabs[t].host_id.is_empty() && s.tabs[t].host_id == id {
+                tab_ids.push(s.tabs[t].id.to_i64())
+            }
+            t += 1u64
+        }
+        let c = 0u64
+        while c < tab_ids.len() {
+            rep_close_tab(mut s, tab_ids[c])
+            c += 1u64
+        }
+        rep_live_reload(mut s)
+        // Drop running-rule ids whose rule no longer exists.
+        let keep_running: Vec<str> = []
+        let r = 0u64
+        while r < s.fwd_running.len() {
+            let rid = s.fwd_running[r].clone()
+            if rep_fwd_index(s, rid.clone()) >= 0i64 {
+                keep_running.push(rid)
+            }
+            r += 1u64
+        }
+        s.fwd_running = keep_running
+        s.host_form.confirm_delete = false
+        rep_close_overlay(mut s)
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Host deleted")
+        return
+    }
+    let keep_hosts: Vec<bloodterm.model.Host> = []
+    let i = 0u64
+    while i < s.hosts.len() {
+        if s.hosts[i].id != id {
+            keep_hosts.push(s.hosts[i].clone())
+        }
+        i += 1u64
+    }
+    s.hosts = keep_hosts
+    let keep_fwds: Vec<bloodterm.model.PortForward> = []
+    let f = 0u64
+    while f < s.forwards.len() {
+        if s.forwards[f].host_id != id {
+            keep_fwds.push(s.forwards[f].clone())
+        }
+        f += 1u64
+    }
+    s.forwards = keep_fwds
+    // Drop running-rule ids whose rule no longer exists.
+    let keep_running: Vec<str> = []
+    let r = 0u64
+    while r < s.fwd_running.len() {
+        let rid = s.fwd_running[r].clone()
+        if rep_fwd_index(s, rid.clone()) >= 0i64 {
+            keep_running.push(rid)
+        }
+        r += 1u64
+    }
+    s.fwd_running = keep_running
+    // Close every session bound to the deleted host.
+    let tab_ids: Vec<i64> = []
+    let t = 0u64
+    while t < s.tabs.len() {
+        if !s.tabs[t].host_id.is_empty() && s.tabs[t].host_id == id {
+            tab_ids.push(s.tabs[t].id.to_i64())
+        }
+        t += 1u64
+    }
+    let c = 0u64
+    while c < tab_ids.len() {
+        rep_close_tab(mut s, tab_ids[c])
+        c += 1u64
+    }
+    s.host_form.confirm_delete = false
+    rep_close_overlay(mut s)
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Host deleted")
+}
+
+fn rep_cmd_host_editor(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "host-editor:sheet" {
+        return true
+    }
+    if id == "host-editor:show-pw" {
+        s.host_form.show_password = !s.host_form.show_password
+        return true
+    }
+    if id == "host-editor:favorite" {
+        s.host_form.favorite = !s.host_form.favorite
+        return true
+    }
+    if id == "host-editor:manage-keys" {
+        let current = s.host_form.key_id.clone()
+        rep_open_keychain(mut s, "host-editor")
+        s.keychain.return_to_editor = true
+        if rep_key_index(s, current.clone()) >= 0i64 {
+            s.keychain.selected = current
+        }
+        return true
+    }
+    if id.starts_with("host-editor-auth:") {
+        let idx = rep_parse_index(id[17u64..].clone())
+        if idx >= 0i64 && idx <= 2i64 {
+            s.host_form.auth = rep_auth_method_for_index(idx)
+            s.host_form.err_key = ""
+            if idx == 1i64 && rep_key_index(s, s.host_form.key_id.clone()) < 0i64 && !s.keys.is_empty() {
+                s.host_form.key_id = s.keys[0u64].id.clone()
+            }
+        }
+        return true
+    }
+    if id.starts_with("host-editor:key:") {
+        let idx = rep_parse_index(id[16u64..].clone())
+        if idx >= 0i64 && idx.to_u64() < s.keys.len() {
+            let kix = idx.to_u64()
+            s.host_form.key_id = s.keys[kix].id.clone()
+            s.host_form.err_key = ""
+        }
+        return true
+    }
+    if id == "host-editor:group:none" {
+        s.host_form.group_id = ""
+        return true
+    }
+    if id.starts_with("host-editor:group:") {
+        let idx = rep_parse_index(id[18u64..].clone())
+        if idx >= 0i64 && idx.to_u64() < s.groups.len() {
+            let gix = idx.to_u64()
+            s.host_form.group_id = s.groups[gix].id.clone()
+        }
+        return true
+    }
+    if id == "host-editor:add-group" || id == "submit:host-editor:new-group" {
+        rep_add_group(mut s)
+        return true
+    }
+    if id == "host-editor:delete-ask" {
+        if !s.host_form.editing_id.is_empty() {
+            s.host_form.confirm_delete = true
+        }
+        return true
+    }
+    if id == "host-editor:delete-cancel" {
+        s.host_form.confirm_delete = false
+        return true
+    }
+    if id == "host-editor:delete-confirm" {
+        rep_delete_host(mut s)
+        return true
+    }
+    if id == "host-editor:save" {
+        rep_save_host(mut s, false)
+        return true
+    }
+    if id == "host-editor:save-connect" {
+        rep_save_host(mut s, true)
+        return true
+    }
+    if id == "submit:host-editor:notes" {
+        s.host_form.notes.push("\n")
+        return true
+    }
+    if id.starts_with("submit:host-editor:") {
+        rep_save_host(mut s, true)
+        return true
+    }
+    false
+}

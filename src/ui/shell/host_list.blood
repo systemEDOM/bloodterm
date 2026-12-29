@@ -1,0 +1,611 @@
+/// Replica sidebar host list (split from `shell.blood`; mirrors CppTerm `src/ui/shell.cpp:188-315`):
+/// grouped/flat item list (`RepSbItem`), scrollable rows (group header, 52 px host row with the
+/// `MOTION_TOUCH` selection tint and fading accent bar, status dot, star/edit buttons), empty
+/// hosts and filter-empty states, and the tools footer (`rep_sb_footer`, `rep_footer_tool`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Sidebar host list (`shell.cpp:188-315`)
+// ---------------------------------------------------------------------------
+
+struct RepSbItem {
+    is_host: bool = false,
+    host_ix: u64 = 0u64,
+    text: str = "",
+    count: u64 = 0u64,
+}
+
+fn rep_sb_host_matches(s: RepState, h: bloodterm.model.Host) -> bool {
+    if s.sidebar_filter == 1u8 {
+        h.favorite
+    } else if s.sidebar_filter == 2u8 {
+        !h.group_id.is_empty() && h.group_id == s.sidebar_filter_group
+    } else {
+        true
+    }
+}
+
+/// Flat item list: each non-empty group in data order (`{name, count}` + its hosts), then the
+/// "Ungrouped" section. `shown` counts host rows.
+fn rep_sb_items(s: RepState, start_shown: u64) -> (Vec<RepSbItem>, u64) {
+    let items: Vec<RepSbItem> = []
+    let shown = start_shown
+    for gi in 0..s.groups.len() {
+        let gr = s.groups[gi]
+        let hs: Vec<u64> = []
+        for hi in 0..s.hosts.len() {
+            if s.hosts[hi].group_id == gr.id && rep_sb_host_matches(s, s.hosts[hi]) {
+                hs.push(hi)
+            }
+        }
+        if !hs.is_empty() {
+            items.push(RepSbItem {
+                text: gr.name.clone(),
+                count: hs.len(),
+            })
+            for k in 0..hs.len() {
+                items.push(RepSbItem {
+                    is_host: true,
+                    host_ix: hs[k],
+                })
+                shown += 1u64
+            }
+        }
+    }
+    let ungrouped: Vec<u64> = []
+    for hi in 0..s.hosts.len() {
+        if s.hosts[hi].group_id.is_empty() && rep_sb_host_matches(s, s.hosts[hi]) {
+            ungrouped.push(hi)
+        }
+    }
+    if !ungrouped.is_empty() {
+        items.push(RepSbItem {
+            text: "Ungrouped",
+            count: ungrouped.len(),
+        })
+        for k in 0..ungrouped.len() {
+            items.push(RepSbItem {
+                is_host: true,
+                host_ix: ungrouped[k],
+            })
+            shown += 1u64
+        }
+    }
+    (items, shown)
+}
+
+fn rep_sb_list(s: RepState, items: Vec<RepSbItem>, mut v: ui.View<RepMsg>) {
+    let fi = rep_shell_focused_tab(s)
+    let has_focus = fi >= 0i64
+    let focused_host = if has_focus {
+        s.tabs[fi.to_u64()].host_id.clone()
+    } else {
+        ""
+    }
+    v.scroll("sidebar-hosts", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 2.0,
+        pad: ui.Insets {
+            left: 8.0,
+            top: 8.0,
+            right: 8.0,
+            bottom: 8.0,
+        },
+    }) { mut v =>
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.is_host {
+                rep_sb_host_row(s, it.host_ix, has_focus, focused_host.clone(), mut v)
+            } else {
+                rep_sb_group_header("grp-${i}", it, mut v)
+            }
+        }
+    }
+}
+
+// Group header (31 high): name SMALL_MEDIUM muted at (+2, +10), count MONO_MICRO faint right
+// aligned in the 50 px ending at the inner right edge.
+fn rep_sb_group_header(key: str, item: RepSbItem, mut v: ui.View<RepMsg>) {
+    let tsb = theme.sidebar()
+    v.stack(key, ui.Box {
+        w: .Fill,
+        h: .Fixed(31.0),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("name-slot", ui.Box {
+            w: .Fixed(275.0),
+            h: .Fixed(27.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 2.0,
+                top: 10.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "name", item.text, theme.small_medium(), tsb.muted, .Left, 235.0)
+        }
+        v.row("cnt-slot", ui.Box {
+            w: .Fixed(275.0),
+            h: .Fixed(27.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 225.0,
+                top: 11.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "cnt", "${item.count}", theme.mono_micro(), tsb.faint, .Right, 50.0)
+        }
+    }
+}
+
+// Host row (52 high, radius 8): focused state (accent_soft fill + accent_line border + 2 px left
+// accent bar), open state (raised fill), status dot, title/target, star and edit buttons.
+fn rep_sb_host_row(s: RepState, hix: u64, has_focus: bool, focused_host: str, mut v: ui.View<RepMsg>) {
+    let tsb = theme.sidebar()
+    let host = s.hosts[hix]
+    let open = false
+    let connected = false
+    let connecting = false
+    for i in 0..s.tabs.len() {
+        let tb = s.tabs[i]
+        if tb.host_id == host.id {
+            open = true
+            if tb.status is .Connected {
+                connected = true
+            }
+            if tb.status is .Connecting || tb.status is .WaitingHostKey {
+                connecting = true
+            }
+        }
+    }
+    let focused_here = has_focus && host.id == focused_host
+    // Idle rows keep an explicit transparent fill so the selected tint crossfades on
+    // `MOTION_TOUCH` instead of popping; the 2 px accent bar fades in via `bar-slot`.
+    let bg: Option<ui.Color> = .Some(ui.Color.clear())
+    let hover: Option<ui.Color> = .None
+    let border: Option<ui.Color> = .None
+    let row_back = tsb.bg
+    if focused_here {
+        let soft = rep_flat(tsb.accent_soft, tsb.bg)
+        bg = .Some(soft)
+        hover = .Some(rep_over(tsb.accent, tsb.bg, 0.18))
+        border = .Some(rep_flat(tsb.accent_line, soft))
+        row_back = soft
+    } else if open {
+        bg = .Some(tsb.raised)
+        hover = .Some(rep_flat(tsb.hover, tsb.bg))
+        row_back = tsb.raised
+    } else {
+        hover = .Some(rep_flat(tsb.hover, tsb.bg))
+    }
+    let bw = if border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    v.stack("host-${host.id}", ui.Box {
+        w: .Fill,
+        h: .Fixed(52.0),
+        gap: 0.0,
+        style: v.style(ui.Style {
+            bg,
+            hover_bg: hover,
+            border_w: bw,
+            border,
+            radius: theme.R_MD,
+            transition: .Curve(MOTION_TOUCH.enter),
+        }),
+    }) { mut v =>
+        v.on_click(.Cmd("host-row:${host.id}"))
+        if focused_here {
+            let bar_slot_st = v.style(ui.Style {
+                fade_enter: true,
+                transition: .Curve(MOTION_TOUCH.enter),
+            })
+            v.row("bar-slot", ui.Box {
+                w: .Fill,
+                h: .Fixed(43.0),
+                gap: 0.0,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 0.0,
+                    top: 9.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+                style: bar_slot_st,
+            }) { mut v =>
+                v.rect("bar", ui.Box {
+                    w: .Fixed(2.0),
+                    h: .Fixed(34.0),
+                    style: v.style(ui.Style {
+                        bg: .Some(tsb.accent),
+                        radius: 1.0,
+                    }),
+                })
+            }
+        }
+        v.row("dot-slot", ui.Box {
+            w: .Fill,
+            h: .Fixed(30.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 8.0,
+                top: 22.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_host_dot(mut v, "dot", connected, connecting, tsb)
+        }
+        v.row("title-slot", ui.Box {
+            w: .Fill,
+            h: .Fixed(27.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 26.0,
+                top: 8.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "title", host.label, theme.body_medium(), tsb.text, .Left, 189.0)
+        }
+        v.row("target-slot", ui.Box {
+            w: .Fill,
+            h: .Fixed(43.5),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 26.0,
+                top: 27.5,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "target",
+                rep_host_target(host.hostname, host.port, host.username),
+                theme.mono_micro(),
+                tsb.muted,
+                .Left,
+                189.0,
+            )
+        }
+        v.row("star-slot", ui.Box {
+            w: .Fill,
+            h: .Fixed(39.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 219.0,
+                top: 13.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.stack("star", ui.Box {
+                w: .Fixed(26.0),
+                h: .Fixed(26.0),
+                gap: 0.0,
+            }) { mut v =>
+                let star_icon: RepIcon = if host.favorite {
+                    .StarFill
+                } else {
+                    .Star
+                }
+                rep_icon_btn(
+                    mut v,
+                    "star-btn",
+                    star_icon,
+                    26.0,
+                    26.0,
+                    .Ghost,
+                    tsb,
+                    15.0,
+                    row_back,
+                    .Some(.Cmd("host-star:${host.id}")),
+                )
+                if host.favorite {
+                    v.row("star-ink", ui.Box {
+                        w: .Fixed(26.0),
+                        h: .Fixed(26.0),
+                        gap: 0.0,
+                        align: .Center,
+                        justify: .Center,
+                    }) { mut v =>
+                        rep_icon(mut v, "ink", .StarFill, 15.0, tsb.accent_text)
+                    }
+                }
+            }
+        }
+        v.row("edit-slot", ui.Box {
+            w: .Fill,
+            h: .Fixed(39.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 245.0,
+                top: 13.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_icon_btn(
+                mut v,
+                "edit-btn",
+                .Pencil,
+                26.0,
+                26.0,
+                .Ghost,
+                tsb,
+                13.0,
+                row_back,
+                .Some(.Cmd("host-edit:${host.id}")),
+            )
+        }
+    }
+}
+
+// Sidebar empty-hosts state (shell.cpp:165-186).
+fn rep_sb_empty_hosts(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    v.col("sb-view", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+    }) { mut v =>
+        rep_gap_h(mut v, "sb-v0", 28.0)
+        v.row("sb-tile-row", ui.Box {
+            w: .Fill,
+            h: .Fixed(44.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 124.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.col("sb-tile", ui.Box {
+                w: .Fixed(44.0),
+                h: .Fixed(44.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(tsb.raised),
+                    radius: theme.R_LG,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(tsb.hairline, tsb.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "sb-tile-ico", .Server, 22.0, tsb.muted)
+            }
+        }
+        rep_gap_h(mut v, "sb-v1", 8.0)
+        v.row("sb-empty-title", ui.Box {
+            w: .Fill,
+            h: .Fixed(19.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "et", "No hosts yet", theme.body_medium(), tsb.text_soft, .Center, 264.0)
+        }
+        rep_gap_h(mut v, "sb-v2", 8.0)
+        let sb_body_h = rep_wrap_h(mut v, REP_SB_EMPTY_BODY, theme.small(), 264.0)
+        v.row("sb-empty-body", ui.Box {
+            w: .Fill,
+            h: .Fixed(sb_body_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            let lines = rep_wrap_split(mut v, REP_SB_EMPTY_BODY, theme.small(), 264.0)
+            rep_text_lines(mut v, "eb", lines, theme.small(), tsb.muted, .Center, 264.0)
+        }
+        rep_gap_h(mut v, "sb-v3", 10.0)
+        let bw = rep_btn_w(mut v, "Add host", true, true)
+        v.row("sb-empty-action", ui.Box {
+            w: .Fill,
+            h: .Fixed(28.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 146.0 - bw * 0.5,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "empty-add-host",
+                "Add host",
+                .Primary,
+                tsb,
+                true,
+                true,
+                .Some(.Plus),
+                14.0,
+                .Center,
+                tsb.bg,
+                bw,
+                move .Some(.Cmd("empty-add-host")),
+            )
+        }
+    }
+}
+
+// Filter-empty state (shell.cpp:223-235): hosts exist but nothing matches the active filter.
+fn rep_sb_filter_empty(tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    v.col("sb-view", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+    }) { mut v =>
+        rep_gap_h(mut v, "sb-fe0", 26.0)
+        v.row("sb-fe-title", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fixed(19.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "t",
+                REP_SB_FILTER_EMPTY_TITLE,
+                theme.body_medium(),
+                tsb.text_soft,
+                .Center,
+                264.0,
+            )
+        }
+        rep_gap_h(mut v, "sb-fe1", 8.0)
+        v.row("sb-fe-body", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fixed(17.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 14.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(
+                mut v,
+                "b",
+                REP_SB_FILTER_EMPTY_BODY,
+                theme.small(),
+                tsb.muted,
+                .Center,
+                264.0,
+            )
+        }
+        rep_gap_h(mut v, "sb-fe2", 8.0)
+        let bw = rep_btn_w(mut v, "Show all hosts", true, false)
+        v.row("sb-fe-btn-row", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fixed(28.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: (292.0 - bw) * 0.5,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "show-all",
+                "Show all hosts",
+                .Subtle,
+                tsb,
+                true,
+                true,
+                .None,
+                14.0,
+                .Center,
+                tsb.bg,
+                bw,
+                move .Some(.Cmd("filter:all")),
+            )
+        }
+    }
+}
+
+// Tools footer (bottom 45): 1px hairline at top; six icon-only 30x30 Ghost buttons, icons 17,
+// x_i = 10 + i * 48.4, y = h - 38. The buttons exist only when the host list rendered rows
+// (hosts exist and the filter matched something); the open overlay's tool is `Active`.
+fn rep_sb_footer(show_tools: bool, overlay: RepOverlay, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let active_ix: i64 = if overlay is .Keychain {
+        0i64
+    } else if overlay is .KnownHosts {
+        1i64
+    } else if overlay is .Snippets {
+        2i64
+    } else if overlay is .Forwarding {
+        3i64
+    } else if overlay is .ImportExport {
+        4i64
+    } else if overlay is .Settings {
+        5i64
+    } else {
+        -1i64
+    }
+    v.col("sb-foot", ui.Box {
+        w: .Fixed(291.0),
+        h: .Fixed(45.0),
+        gap: 0.0,
+    }) { mut v =>
+        v.rect("sb-foot-line", ui.Box {
+            w: .Fixed(291.0),
+            h: .Fixed(1.0),
+            style: v.style(ui.Style { bg: .Some(rep_flat(tsb.hairline, tsb.bg)) }),
+        })
+        if show_tools {
+            rep_gap_h(mut v, "sb-foot-gap", 6.0)
+            v.row("sb-foot-row", ui.Box {
+                w: .Fixed(291.0),
+                h: .Fixed(30.0),
+                gap: 18.4,
+                align: .Start,
+                justify: .Start,
+                pad: ui.Insets {
+                    left: 10.0,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_footer_tool(0i64, active_ix, "tool-keys", .Key, tsb, mut v)
+                rep_footer_tool(1i64, active_ix, "tool-known-hosts", .ShieldCheck, tsb, mut v)
+                rep_footer_tool(2i64, active_ix, "tool-snippets", .Snippets, tsb, mut v)
+                rep_footer_tool(3i64, active_ix, "tool-forwards", .Forward, tsb, mut v)
+                rep_footer_tool(4i64, active_ix, "tool-transfer", .Transfer, tsb, mut v)
+                rep_footer_tool(5i64, active_ix, "tool-settings", .Sliders, tsb, mut v)
+            }
+        }
+    }
+}
+
+fn rep_footer_tool(ix: i64, active_ix: i64, key: str, icon: RepIcon, tsb: theme.Palette, mut v: ui.View<RepMsg>) {
+    let kind: RepIconBtnKind = if ix == active_ix {
+        .Active
+    } else {
+        .Ghost
+    }
+    rep_icon_btn(mut v, key, icon, 30.0, 30.0, kind, tsb, 17.0, tsb.bg, .Some(.Cmd(key.clone())))
+}

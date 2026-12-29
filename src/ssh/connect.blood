@@ -1,0 +1,225 @@
+/// Connect flow: handshake, auth, session/SFTP channels, PTY shell.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Connect: full handshake + auth + open PTY shell channel
+// ---------------------------------------------------------------------------
+pub fn connect_shell(
+    target: SshTarget,
+    known: Vec<bloodterm.model.KnownHost>,
+    cols: u16,
+    rows: u16,
+) -> SshConn needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let c = connect_auth(target, known)?
+    open_session_channel(mut c)?
+    pty_and_shell(mut c, cols, rows)?
+    c.kind = 1u8
+    c.handshake_deadline_ns = 0u64
+    c.timed_out = false
+    let _ = raw_set_nonblocking(c.fd, true)
+    c
+}
+
+/// Handshake + host-key verification + user authentication (no channel yet).
+pub fn connect_auth(
+    target: SshTarget,
+    known: Vec<bloodterm.model.KnownHost>,
+) -> SshConn needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let fd = tcp_connect(target.hostname, target.port)?
+    let c = SshConn {
+        fd,
+        open: true,
+    }
+    // Whole handshake budget: 2.8 s after the TCP dial (bounded UI freeze; the dial itself is
+    // capped at 2 s in tcp_connect).
+    c.handshake_deadline_ns = std.perf.now_ns() + 2_800_000_000u64
+    let _ = raw_set_nonblocking(fd, true)
+    let ok = false
+    defer { if !ok {
+        raw_close(fd)
+    } }
+
+    c.v_c = CLIENT_VERSION.clone()
+    if !raw_send_all(c.fd, "${CLIENT_VERSION}\r\n") {
+        fail SshFailure.Network("Connection lost while sending banner.")
+    }
+    let vs = read_version_line(mut c)?
+    c.v_s = std.text.from_utf8(vs) ?? fail SshFailure.Protocol("invalid server version")
+
+    // KEXINIT exchange.
+    let i_c = build_kexinit()?
+    c.i_c = bytes_copy(i_c)
+    send_packet_impl(mut c, i_c)?
+
+    // Read server KEXINIT (ignoring other messages).
+    let i_s = recv_packet(mut c)?
+    if i_s.len() == 0u64 || i_s[0] != 20u8 {
+        fail SshFailure.Protocol("expected KEXINIT")
+    }
+    let info = inspect_server_kexinit(i_s)?
+    c.i_s = bytes_copy(i_s)
+    if info.wrong_guess {
+        let _ = recv_packet(mut c)?
+    }
+
+    // KEXECDH_INIT
+    let eph_priv_vec = random_bytes(32u64)?
+    let eph_priv = fixed32(eph_priv_vec, 0u64)
+    let q_c = std.crypto.x25519_public(eph_priv)
+    let init = std.bytes.Bytes.with_capacity(40u64)
+    init.push_byte(30u8)
+    put_str(mut init, q_c)
+    send_packet_impl(mut c, init.view_of())?
+
+    // KEXECDH_REPLY (31): K_S, Q_S, signature
+    let reply = wait_for_msg(mut c, 31u8)?
+    let rr = std.bytes.Reader.new(reply)
+    let _ = rr.u8()
+    let k_s = r_str(mut rr) ?? fail SshFailure.Protocol("bad KEXECDH_REPLY")
+    let q_s = r_str(mut rr) ?? fail SshFailure.Protocol("bad KEXECDH_REPLY")
+    let sig_blob = r_str(mut rr) ?? fail SshFailure.Protocol("bad KEXECDH_REPLY")
+    if q_s.len() != 32u64 {
+        fail SshFailure.Protocol("bad server ephemeral key")
+    }
+    let q_s32 = fixed32(q_s, 0u64)
+    // Host key check BEFORE any auth.
+    let _hki = check_host_key(target, k_s, known)?
+    c.host_key_b64 = std.enc.base64_str(k_s, std.enc.Base64.Standard)
+
+    // Shared secret + exchange hash.
+    let shared = match (try std.crypto.x25519_shared(eph_priv, q_s32)) {
+        .Ok(v) => v
+        .Err(_) => fail SshFailure.Protocol("curve25519 key exchange failed"),
+    }
+    let k_mpint = mpint_chunk(shared)
+    let h_parts: Vec<Vec<u8>> = [
+        str_chunk(c.v_c), str_chunk(c.v_s), raw_chunk(c.i_c), raw_chunk(c.i_s),
+        raw_chunk(k_s), raw_chunk(q_c), raw_chunk(q_s), k_mpint.clone(),
+    ]
+    let h = sha256_concat(h_parts)
+    // Verify server signature (ssh-ed25519 over H).
+    let sr = std.bytes.Reader.new(sig_blob)
+    let sig_alg_b = r_str(mut sr) ?? fail SshFailure.Protocol("bad host key signature")
+    let sig_b = r_str(mut sr) ?? fail SshFailure.Protocol("bad host key signature")
+    let sig_alg = std.text.from_utf8(bytes_copy(sig_alg_b)) ?? ""
+    if sig_alg != "ssh-ed25519" {
+        fail SshFailure.Unsupported("host key signature ${sig_alg} is not supported")
+    }
+    let hk = parse_ed25519_host_key(k_s)?
+    let check = std.crypto.ed25519_verify_bytes(hk.0, h, sig_b)
+    if !(check is .Valid) {
+        fail SshFailure.Protocol("server host key signature is invalid")
+    }
+    c.session_id = bytes_copy(h)
+
+    // NEWKEYS: send ours (switch outgoing), then read server's (switch incoming).
+    let nk = [21u8]
+    send_packet_impl(mut c, nk)?
+    // Derive keys before enabling encryption.
+    let c2s = derive_key_chunks(k_mpint, h, 67u8, c.session_id) // 'C'
+    let s2c = derive_key_chunks(k_mpint, h, 68u8, c.session_id) // 'D'
+    c.k1_out = fixed32(c2s, 0u64)
+    c.k2_out = fixed32(c2s, 32u64)
+    c.k1_in = fixed32(s2c, 0u64)
+    c.k2_in = fixed32(s2c, 32u64)
+    c.enc_out = true
+    // Wait for server NEWKEYS (still plaintext inbound).
+    let srv_nk = recv_packet(mut c)?
+    if srv_nk.len() == 0u64 || srv_nk[0] != 21u8 {
+        fail SshFailure.Protocol("expected SSH_MSG_NEWKEYS")
+    }
+    c.enc_in = true
+
+    // Authenticate.
+    auth_after_service(mut c, target)?
+    ok = true
+    c
+}
+
+/// Opens the single session channel on an authenticated connection.
+pub fn open_session_channel(
+    mut c: SshConn,
+)-> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let ch = std.bytes.Bytes.with_capacity(96u64)
+    ch.push_byte(90u8)
+    put_str_s(mut ch, "session")
+    ch.push_u32_be(0u32)
+    ch.push_u32_be(LOCAL_WINDOW)
+    ch.push_u32_be(LOCAL_MAX_PACKET)
+    send_packet_impl(mut c, ch.view_of())?
+    let conf = wait_for_msg(mut c, 91u8)?
+    let cr = std.bytes.Reader.new(conf)
+    let _ = cr.u8()
+    let _recipient = r_u32(mut cr) ?? 0u32
+    let remote = r_u32(mut cr) ?? 0u32
+    let rwin = r_u32(mut cr) ?? 0u32
+    let rmax = r_u32(mut cr) ?? 32768u32
+    c.local_ch = 0u32
+    c.remote_ch = remote
+    c.remote_window = rwin.to_u64()
+    c.remote_maxpkt = rmax.to_u64()
+    if c.remote_maxpkt == 0u64 {
+        c.remote_maxpkt = 32768u64
+    }
+    c.local_window = LOCAL_WINDOW.to_u64()
+}
+
+fn pty_and_shell(
+    mut c: SshConn,
+    cols: u16,
+    rows: u16,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let ccols = if cols == 0u16 {
+        120u16
+    } else {
+        cols
+    }
+    let crows = if rows == 0u16 {
+        34u16
+    } else {
+        rows
+    }
+    let pty = std.bytes.Bytes.with_capacity(64u64)
+    pty.push_byte(98u8)
+    pty.push_u32_be(c.remote_ch)
+    put_str_s(mut pty, "pty-req")
+    put_bool(mut pty, true)
+    put_str_s(mut pty, "xterm-256color")
+    pty.push_u32_be(ccols.to_u32())
+    pty.push_u32_be(crows.to_u32())
+    pty.push_u32_be(0u32)
+    pty.push_u32_be(0u32)
+    pty.push_u32_be(1u32)
+    pty.push_byte(0u8)
+    send_packet_impl(mut c, pty.view_of())?
+    request_success(mut c, "pty-req")?
+
+    let sh = std.bytes.Bytes.with_capacity(32u64)
+    sh.push_byte(98u8)
+    sh.push_u32_be(c.remote_ch)
+    put_str_s(mut sh, "shell")
+    put_bool(mut sh, true)
+    send_packet_impl(mut c, sh.view_of())?
+    request_success(mut c, "shell")?
+}
+
+/// Opens an SFTP subsystem channel on an authenticated connection.
+pub fn start_sftp_channel(
+    mut c: SshConn,
+)-> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    open_session_channel(mut c)?
+    let req = std.bytes.Bytes.with_capacity(48u64)
+    req.push_byte(98u8)
+    req.push_u32_be(c.remote_ch)
+    put_str_s(mut req, "subsystem")
+    put_bool(mut req, true)
+    put_str_s(mut req, "sftp")
+    send_packet_impl(mut c, req.view_of())?
+    request_success(mut c, "subsystem sftp")?
+    c.kind = 2u8
+}
+
+/// Replaces the non-blocking socket mode with blocking (SFTP request/response helpers).
+fn set_blocking_raw(raw: i32, on: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    raw_set_nonblocking(raw, !on)
+}

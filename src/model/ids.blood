@@ -1,0 +1,78 @@
+/// Time helpers and UUIDv7 identifiers.
+namespace bloodterm.model
+
+// ---------------------------------------------------------------------------
+// IDs and time
+// ---------------------------------------------------------------------------
+pub fn now_millis() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let ns = t.ns
+    if ns <= 0i64 {
+        0i64
+    } else {
+        ns / 1_000_000i64
+    }
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+/// RFC 9562 UUID v7 as lowercase hyphenated text.
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(16u64)?
+    let ms = now_millis()
+    let b = std.bytes.Bytes.with_capacity(36)
+    // 48-bit big-endian timestamp.
+    let t0 = ((ms >> 40i64) & 255i64).to_u8()
+    let t1 = ((ms >> 32i64) & 255i64).to_u8()
+    let t2 = ((ms >> 24i64) & 255i64).to_u8()
+    let t3 = ((ms >> 16i64) & 255i64).to_u8()
+    let t4 = ((ms >> 8i64) & 255i64).to_u8()
+    let t5 = (ms & 255i64).to_u8()
+    let bytes: [u8; 16] = [
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        r[6],
+        r[7],
+        r[8],
+        r[9],
+        r[10],
+        r[11],
+        r[12],
+        r[13],
+        r[14],
+        r[15],
+    ]
+    for i in 0..16u64 {
+        let v = bytes[i]
+        if i == 6u64 {
+            v = (v & 0x0Fu8) | 0x70u8
+        }
+        if i == 8u64 {
+            v = (v & 0x3Fu8) | 0x80u8
+        }
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            b.push_byte(45u8)
+        }
+        b.push_byte(hex_digit(v >> 4u8))
+        b.push_byte(hex_digit(v & 0x0Fu8))
+    }
+    b.to_str() ?? ""
+}
+
+pub fn is_uuid_like(s: str) -> bool {
+    (s.len() == 36u64
+        && s.byte(8u64) == 45u8
+        && s.byte(13u64) == 45u8
+        && s.byte(18u64) == 45u8
+        && s.byte(23u64) == 45u8)
+}

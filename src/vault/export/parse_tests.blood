@@ -1,0 +1,399 @@
+/// Export v1 parse tests: plain envelope ordering/fields + parse roundtrip (re-serialization
+/// equality, password ignored) and malformed envelope/record rejection via `rep_export_read`.
+/// Shared fixture helpers (`ex_test_seed`, `ex_test_dir`, `ex_test_read_result`, ...) live in
+/// `build_tests.blood`; encrypted/empty roundtrips live in `roundtrip_tests.blood`.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+/// Option<str> for assertions: absent/null becomes the sentinel "<null>".
+fn ex_test_opt(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone()
+        .None => "<null>".clone()
+    }
+}
+
+/// Option<u16> for assertions: absent/null becomes -1.
+fn ex_test_opt_port(v: Option<u16>) -> i64 {
+    match v {
+        .Some(n) => n.to_i64()
+        .None => -1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "export v1 plain build, ordering, fields and parse roundtrip" {
+  provide { std.sys.Host } {
+    let dir = ex_test_dir("plain")
+    defer ex_test_cleanup(dir.clone())
+    let s = create_vault(dir.clone(), EX_TEST_VAULT_PW)?
+    let fx = ex_test_seed(s, dir.clone())?
+    let vid = s.vault_id.clone()
+    let dek = s.dek
+
+    let plain = rep_export_build(dir.clone(), vid.clone(), dek, true, "")?
+
+    // ---- envelope: compact, sorted top-level keys (QJsonDocument order) ----
+    let collected = rep_export_collect(dir.clone(), vid.clone(), dek)?
+    let data_json = rep_export_data_json(collected)
+    assert plain == "{\"data\":${data_json},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert plain.starts_with("{\"data\":{\"groups\":[")
+    assert !plain.contains("\"ciphertext\"")
+    assert !plain.contains("\"kdf\"")
+    assert !plain.contains("\"nonce\"")
+
+    // Plain export is deterministic and ignores the password; the session helper agrees.
+    assert rep_export_build(dir.clone(), vid.clone(), dek, true, "ignored-password")? == plain
+    assert rep_export_build_session(s, true, "ignored-password")? == plain
+
+    // ---- static sections: exact ordering and field presence ----
+    assert plain.contains(r#""groups":[{"name":"alpha","sort_order":0},{"name":"Beta","sort_order":1},{"name":"gamma","sort_order":1}]"#)
+    assert plain.contains(r#""known_hosts":[{"fingerprint_sha256":"SHA256:kh1","hostname":"[::1]","key_type":"ssh-ed25519","port":22,"public_key":"ssh-ed25519 AAAA1"},{"fingerprint_sha256":"SHA256:kh4","hostname":"api.example.com","key_type":"ssh-ed25519","port":2222,"public_key":"ssh-ed25519 AAAA4"},{"fingerprint_sha256":"SHA256:kh5","hostname":"api.example.com","key_type":"ecdsa-sha2-nistp256","port":22,"public_key":"ecdsa-sha2-nistp256 AAAA5"},{"fingerprint_sha256":"SHA256:kh2","hostname":"web.example.com","key_type":"ssh-ed25519","port":22,"public_key":"ssh-ed25519 AAAA2"},{"fingerprint_sha256":"SHA256:kh3","hostname":"web.example.com","key_type":"ssh-rsa","port":22,"public_key":"ssh-rsa AAAA3"}]"#)
+    assert plain.contains(r#""snippets":[{"command":"echo \"alpha\"\n\tdone","description":"first","name":"Alpha"},{"command":"uptime","description":"","name":"beta"},{"command":"echo zeta","description":"last","name":"zeta"}]"#)
+    assert plain.contains(r#""port_forwards":[{"auto_start":false,"bind_host":"127.0.0.1","bind_port":9000,"host":{"hostname":"a.example.com","port":2222,"username":"bob"},"kind":"remote","name":"remote-db","target_host":"localhost","target_port":5000},{"auto_start":false,"bind_host":"127.0.0.1","bind_port":1080,"host":{"hostname":"A.Example.COM.","port":22,"username":"Amy"},"kind":"dynamic","name":"socks","target_host":null,"target_port":null},{"auto_start":true,"bind_host":"LOCALHOST","bind_port":5000,"host":{"hostname":"A.Example.COM.","port":22,"username":"Amy"},"kind":"local","name":"local-http","target_host":"target.internal","target_port":80},{"auto_start":false,"bind_host":"127.0.0.1","bind_port":8080,"host":{"hostname":"b.example.com","port":22,"username":"dev"},"kind":"local","name":"web-dash","target_host":"10.0.0.5","target_port":8080}]"#)
+
+    // ---- hosts: JSON escaping + key order fragments, plaintext secrets included ----
+    assert plain.contains(r#""notes":"Line1\nLine2 \"quoted\" \\ backslash""#)
+    assert plain.contains(r#""notes":"multi\nline\twith\ttabs""#)
+    assert plain.contains(r#""password":"p@ss \"word\" 123""#)
+    // password sits between notes and port, and only on password-auth hosts with a sealed secret.
+    assert plain.contains(r#""label":"a-2222","notes":"","password":"p@ss \"word\" 123","port":2222,"#)
+    assert plain.contains(r#""label":"a-22","notes":"multi\nline\twith\ttabs","port":22,"#)
+    assert plain.contains(r#""label":"agent-host","notes":"","port":22,"#)
+    assert plain.contains(r#""tags":["prod","web"],"username":"dev""#)
+    assert plain.contains(r#""tags":["fav","ops"]"#)
+    assert plain.contains("\"fingerprint_sha256\":\"${fx.k1_fp}\"")
+
+    // ---- parse the plain envelope back (password ignored) ----
+    let got = rep_export_read(plain.clone(), "")?
+    assert got.groups.len() == 3u64
+    assert got.hosts.len() == 5u64
+    assert got.ssh_keys.len() == 5u64
+    assert got.known_hosts.len() == 5u64
+    assert got.snippets.len() == 3u64
+    assert got.port_forwards.len() == 4u64
+
+    // groups
+    assert got.groups[0u64].name == "alpha"
+    assert got.groups[0u64].sort_order == 0i64
+    assert got.groups[1u64].name == "Beta"
+    assert got.groups[1u64].sort_order == 1i64
+    assert got.groups[2u64].name == "gamma"
+    assert got.groups[2u64].sort_order == 1i64
+
+    // hosts: natural-key order (port 2222 sorts before port 22 as a string)
+    let h0 = got.hosts[0u64].clone()
+    assert h0.label == "a-2222"
+    assert h0.hostname == "a.example.com"
+    assert h0.port == 2222u16
+    assert h0.username == "bob"
+    assert h0.auth_method == "password"
+    assert ex_test_opt(h0.key_fingerprint) == "<null>"
+    assert ex_test_opt(h0.group) == "alpha"
+    assert h0.tags.len() == 0u64
+    assert !h0.favorite
+    assert h0.notes == ""
+    assert ex_test_opt(h0.password) == "p@ss \"word\" 123"
+
+    let h1 = got.hosts[1u64].clone()
+    assert h1.label == "a-22"
+    assert h1.hostname == "A.Example.COM."
+    assert h1.port == 22u16
+    assert h1.username == "Amy"
+    assert h1.auth_method == "password"
+    assert ex_test_opt(h1.key_fingerprint) == "<null>"
+    assert ex_test_opt(h1.group) == "<null>"
+    assert h1.tags.len() == 2u64
+    assert h1.tags[0u64] == "fav"
+    assert h1.tags[1u64] == "ops"
+    assert h1.favorite
+    assert h1.notes == "multi\nline\twith\ttabs"
+    // Password-auth host without a sealed password: no "password" key at all (notes -> port).
+    assert ex_test_opt(h1.password) == "<null>"
+    assert plain.contains(r#""label":"a-22","notes":"multi\nline\twith\ttabs","port":22,"#)
+    assert !plain.contains(r#""label":"a-22","notes":"multi\nline\twith\ttabs","password""#)
+
+    let h2 = got.hosts[2u64].clone()
+    assert h2.label == "agent-host"
+    assert h2.hostname == "agent.example.com"
+    assert h2.username == "agentuser"
+    assert h2.auth_method == "agent"
+    assert ex_test_opt(h2.key_fingerprint) == "<null>"
+    assert ex_test_opt(h2.group) == "gamma"
+    assert ex_test_opt(h2.password) == "<null>"
+
+    let h3 = got.hosts[3u64].clone()
+    assert h3.label == "b-host"
+    assert h3.hostname == "b.example.com"
+    assert h3.port == 22u16
+    assert h3.username == "dev"
+    assert h3.auth_method == "key"
+    assert ex_test_opt(h3.key_fingerprint) == fx.k1_fp
+    assert ex_test_opt(h3.group) == "Beta"
+    assert h3.tags.len() == 2u64
+    assert h3.tags[0u64] == "prod"
+    assert h3.tags[1u64] == "web"
+    assert h3.favorite
+    assert h3.notes == "Line1\nLine2 \"quoted\" \\ backslash"
+    assert ex_test_opt(h3.password) == "<null>"
+
+    let h4 = got.hosts[4u64].clone()
+    assert h4.label == "pass-key-host"
+    assert h4.hostname == "z.example.com"
+    assert h4.port == 2200u16
+    assert h4.username == "zed"
+    assert h4.auth_method == "key"
+    assert ex_test_opt(h4.key_fingerprint) == fx.k4_fp
+    assert ex_test_opt(h4.group) == "<null>"
+    assert ex_test_opt(h4.password) == "<null>"
+
+    // keys: sorted by fingerprint_sha256; armor decrypted; passphrase only when readable.
+    let expected_fps: Vec<str> = []
+    expected_fps.push(fx.k1_fp.clone())
+    expected_fps.push(fx.k2_fp.clone())
+    expected_fps.push(fx.k3_fp.clone())
+    expected_fps.push(fx.k4_fp.clone())
+    expected_fps.push(fx.k5_fp.clone())
+    expected_fps.sort()
+    let ki: u64 = 0u64
+    while ki < expected_fps.len() {
+        assert got.ssh_keys[ki].fingerprint_sha256 == expected_fps[ki]
+        ki += 1u64
+    }
+    let (pem1, pass1) = key_private_material(s, fx.k1_id.clone())?
+    assert pass1 == ""
+    let saw_k1 = false
+    let saw_k4 = false
+    let saw_k5 = false
+    let kj: u64 = 0u64
+    while kj < got.ssh_keys.len() {
+        let k = got.ssh_keys[kj].clone()
+        assert k.key_type == "ssh-ed25519"
+        if k.fingerprint_sha256 == fx.k1_fp {
+            saw_k1 = true
+            assert k.name == "key-one"
+            assert k.private_key_openssh == pem1
+            assert k.private_key_openssh.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            assert ex_test_opt(k.passphrase) == "<null>"
+        } else if k.fingerprint_sha256 == fx.k4_fp {
+            saw_k4 = true
+            assert k.name == "pass-key"
+            assert k.private_key_openssh == fx.k4_armor
+            assert ex_test_opt(k.passphrase) == "key-secret-pass"
+        } else if k.fingerprint_sha256 == fx.k5_fp {
+            saw_k5 = true
+            assert k.name == "broken-pass"
+            assert k.private_key_openssh.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            // Corrupt sealed passphrase -> field omitted, export still succeeds.
+            assert ex_test_opt(k.passphrase) == "<null>"
+        } else {
+            assert k.private_key_openssh.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            assert k.private_key_openssh.ends_with("-----END OPENSSH PRIVATE KEY-----\n")
+            assert ex_test_opt(k.passphrase) == "<null>"
+        }
+        // Sorted keys: fingerprint_sha256, key_type, name, [passphrase], private_key_openssh, public_key.
+        assert k.public_key.starts_with("ssh-ed25519 ")
+        kj += 1u64
+    }
+    assert saw_k1 && saw_k4 && saw_k5
+    // Secret material and key presence/absence in the raw JSON.
+    assert plain.contains(r#""name":"pass-key","passphrase":"key-secret-pass","private_key_openssh":"-----BEGIN OPENSSH PRIVATE KEY-----\n"#)
+    assert plain.contains(r#""key_type":"ssh-ed25519","name":"key-one","private_key_openssh":"-----BEGIN OPENSSH PRIVATE KEY-----\n"#)
+    assert plain.contains(r#""key_type":"ssh-ed25519","name":"broken-pass","private_key_openssh":"-----BEGIN OPENSSH PRIVATE KEY-----\n"#)
+
+    // known hosts: order, raw stored values, field set.
+    let kh0 = got.known_hosts[0u64].clone()
+    assert kh0.hostname == "[::1]"
+    assert kh0.port == 22u16
+    assert kh0.key_type == "ssh-ed25519"
+    assert kh0.public_key == "ssh-ed25519 AAAA1"
+    assert kh0.fingerprint_sha256 == "SHA256:kh1"
+    let kh1 = got.known_hosts[1u64].clone()
+    assert kh1.hostname == "api.example.com"
+    assert kh1.port == 2222u16
+    assert kh1.key_type == "ssh-ed25519"
+    assert kh1.fingerprint_sha256 == "SHA256:kh4"
+    let kh2 = got.known_hosts[2u64].clone()
+    assert kh2.hostname == "api.example.com"
+    assert kh2.port == 22u16
+    assert kh2.key_type == "ecdsa-sha2-nistp256"
+    assert kh2.fingerprint_sha256 == "SHA256:kh5"
+    assert got.known_hosts[3u64].fingerprint_sha256 == "SHA256:kh2"
+    assert got.known_hosts[4u64].fingerprint_sha256 == "SHA256:kh3"
+
+    // snippets: lower_ascii(name) order and field set.
+    assert got.snippets[0u64].name == "Alpha"
+    assert got.snippets[0u64].command == "echo \"alpha\"\n\tdone"
+    assert got.snippets[0u64].description == "first"
+    assert got.snippets[1u64].name == "beta"
+    assert got.snippets[1u64].command == "uptime"
+    assert got.snippets[1u64].description == ""
+    assert got.snippets[2u64].name == "zeta"
+    assert got.snippets[2u64].description == "last"
+
+    // forwards: host natural key, kind, lower(bind_host), bind_port; dynamic targets null.
+    let f0 = got.port_forwards[0u64].clone()
+    assert f0.name == "remote-db"
+    assert f0.kind == "remote"
+    assert f0.bind_host == "127.0.0.1"
+    assert f0.bind_port == 9000u16
+    assert f0.host.hostname == "a.example.com"
+    assert f0.host.port == 2222u16
+    assert f0.host.username == "bob"
+    assert ex_test_opt(f0.target_host) == "localhost"
+    assert ex_test_opt_port(f0.target_port) == 5000i64
+    assert !f0.auto_start
+
+    let f1 = got.port_forwards[1u64].clone()
+    assert f1.name == "socks"
+    assert f1.kind == "dynamic"
+    assert f1.bind_host == "127.0.0.1"
+    assert f1.bind_port == 1080u16
+    assert f1.host.hostname == "A.Example.COM."
+    assert f1.host.port == 22u16
+    assert f1.host.username == "Amy"
+    assert ex_test_opt(f1.target_host) == "<null>"
+    assert ex_test_opt_port(f1.target_port) == -1i64
+    assert !f1.auto_start
+
+    let f2 = got.port_forwards[2u64].clone()
+    assert f2.name == "local-http"
+    assert f2.kind == "local"
+    assert f2.bind_host == "LOCALHOST"
+    assert f2.bind_port == 5000u16
+    assert ex_test_opt(f2.target_host) == "target.internal"
+    assert ex_test_opt_port(f2.target_port) == 80i64
+    assert f2.auto_start
+
+    let f3 = got.port_forwards[3u64].clone()
+    assert f3.name == "web-dash"
+    assert f3.kind == "local"
+    assert f3.host.hostname == "b.example.com"
+    assert f3.host.username == "dev"
+    assert ex_test_opt(f3.target_host) == "10.0.0.5"
+    assert ex_test_opt_port(f3.target_port) == 8080i64
+    assert !f3.auto_start
+
+    // Parsed data re-serializes to the exact same `data` JSON.
+    assert rep_export_data_json(got) == data_json
+
+    // Plain parse ignores the password.
+    let got_other_pw = rep_export_read(plain.clone(), "not-the-password")?
+    assert rep_export_data_json(got_other_pw) == data_json
+    assert ex_test_read_result(plain.clone(), "anything") == "ok"
+  }
+}
+
+test "export v1 read rejects malformed envelopes" {
+    // Builders with valid-shaped base64 fields to reach the specific validation branches.
+    let zeros4: [u8; 4] = [0u8; 4]
+    let zeros8: [u8; 8] = [0u8; 8]
+    let zeros16: [u8; 16] = [0u8; 16]
+    let zeros24: [u8; 24] = [0u8; 24]
+    let salt16 = bloodterm.crypto.b64_encode(zeros16)
+    let nonce24 = bloodterm.crypto.b64_encode(zeros24)
+    let short_ct = bloodterm.crypto.b64_encode(zeros4)
+    let short_salt = bloodterm.crypto.b64_encode(zeros8)
+    let ct16 = salt16.clone()
+
+    // ---- not JSON / wrong top-level type ----
+    assert ex_test_read_result("", "") == "export"
+    assert ex_test_read_result("   ", "") == "export"
+    assert ex_test_read_result("not json", "") == "export"
+    assert ex_test_read_result("[]", "") == "export"
+    assert ex_test_read_result("null", "") == "export"
+    assert ex_test_read_result("\"text\"", "") == "export"
+    assert ex_test_read_result("{}", "") == "export"
+
+    // ---- format / version / encrypted ----
+    assert ex_test_read_result("{\"format\":\"bloodterm-export\",\"version\":1,\"encrypted\":false,\"data\":{}}", "") == "export"
+    assert ex_test_read_result("{\"format\":\"rustyterm-export\",\"version\":2,\"encrypted\":false,\"data\":{}}", "") == "export"
+    assert ex_test_read_result("{\"format\":\"rustyterm-export\",\"version\":\"1\",\"encrypted\":false,\"data\":{}}", "") == "export"
+    assert ex_test_read_result("{\"format\":\"rustyterm-export\",\"version\":1,\"encrypted\":\"no\",\"data\":{}}", "") == "export"
+    assert ex_test_read_result("{\"format\":\"rustyterm-export\",\"version\":1,\"data\":{}}", "") == "export"
+
+    // ---- plain: data section / record validation ----
+    let empty_data = "{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]}"
+    assert ex_test_read_result("{\"data\":${empty_data},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "ok"
+    assert ex_test_read_result("{\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":[],\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    // Missing any one of the six arrays is malformed.
+    assert ex_test_read_result("{\"data\":{\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[],\"hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    // Non-array section.
+    assert ex_test_read_result("{\"data\":{\"groups\":{},\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    // Malformed records.
+    assert ex_test_read_result("{\"data\":{\"groups\":[{\"name\":\"g\",\"sort_order\":\"x\"}],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"data\":{\"groups\":[{\"name\":\"g\"}],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}", "") == "export"
+    let bad_host_port = "{\"data\":{\"groups\":[],\"hosts\":[{\"auth_method\":\"password\",\"favorite\":false,\"group\":null,\"hostname\":\"h\",\"key_fingerprint\":null,\"label\":\"l\",\"notes\":\"\",\"port\":\"22\",\"tags\":[],\"username\":\"u\"}],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_host_port, "") == "export"
+    let bad_host_auth = "{\"data\":{\"groups\":[],\"hosts\":[{\"auth_method\":\"telnet\",\"favorite\":false,\"group\":null,\"hostname\":\"h\",\"key_fingerprint\":null,\"label\":\"l\",\"notes\":\"\",\"port\":22,\"tags\":[],\"username\":\"u\"}],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_host_auth, "") == "export"
+    let bad_host_tags = "{\"data\":{\"groups\":[],\"hosts\":[{\"auth_method\":\"agent\",\"favorite\":false,\"group\":null,\"hostname\":\"h\",\"key_fingerprint\":null,\"label\":\"l\",\"notes\":\"\",\"port\":22,\"tags\":[1],\"username\":\"u\"}],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_host_tags, "") == "export"
+    let bad_host_port_range = "{\"data\":{\"groups\":[],\"hosts\":[{\"auth_method\":\"agent\",\"favorite\":false,\"group\":null,\"hostname\":\"h\",\"key_fingerprint\":null,\"label\":\"l\",\"notes\":\"\",\"port\":70000,\"tags\":[],\"username\":\"u\"}],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_host_port_range, "") == "export"
+    let bad_key = "{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[{\"name\":\"k\",\"key_type\":\"ssh-ed25519\",\"fingerprint_sha256\":\"SHA256:x\",\"public_key\":\"p\"}]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_key, "") == "export"
+    let bad_kh = "{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[{\"hostname\":\"h\",\"port\":22,\"key_type\":\"ssh-ed25519\",\"public_key\":\"p\"}],\"port_forwards\":[],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_kh, "") == "export"
+    let bad_snippet = "{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[],\"snippets\":[{\"name\":\"s\",\"command\":\"c\"}],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_snippet, "") == "export"
+    let bad_forward_kind = "{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[{\"auto_start\":false,\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"host\":{\"hostname\":\"h\",\"port\":22,\"username\":\"u\"},\"kind\":\"bogus\",\"name\":\"f\",\"target_host\":null,\"target_port\":null}],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_forward_kind, "") == "export"
+    let bad_forward_kind2 = "{\"data\":{\"groups\":[],\"hosts\":[],\"known_hosts\":[],\"port_forwards\":[{\"auto_start\":false,\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"host\":{\"hostname\":\"h\",\"port\":22,\"username\":\"u\"},\"kind\":\"local\",\"name\":\"f\",\"target_host\":\"t\",\"target_port\":0}],\"snippets\":[],\"ssh_keys\":[]},\"encrypted\":false,\"format\":\"rustyterm-export\",\"version\":1}"
+    assert ex_test_read_result(bad_forward_kind2, "") == "export"
+
+    // ---- encrypted: kdf / cipher / salt / nonce / ciphertext validation ----
+    let kdf_ok = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt16}\"}"
+    let cipher_ok = "{\"algorithm\":\"xchacha20poly1305\"}"
+    // missing kdf / cipher / nonce / ciphertext
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"version\":1}", "") == "export"
+    // unsupported algorithms
+    let kdf_scrypt = "{\"algorithm\":\"scrypt\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt16}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_scrypt},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    let cipher_aes = "{\"algorithm\":\"aes-256-gcm\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_aes},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    // out-of-range KDF parameters (validate_kdf_params)
+    let kdf_bad_mem = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":1,\"parallelism\":1,\"salt\":\"${salt16}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_bad_mem},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    let kdf_bad_iter = "{\"algorithm\":\"argon2id\",\"iterations\":0,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${salt16}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_bad_iter},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    let kdf_bad_par = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":0,\"salt\":\"${salt16}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_bad_par},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    let kdf_bad_par_mem = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":16,\"parallelism\":4,\"salt\":\"${salt16}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_bad_par_mem},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    // salt: bad base64, wrong length
+    let kdf_bad_salt_b64 = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"not-base64!!\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_bad_salt_b64},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    let kdf_short_salt = "{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory_kib\":65536,\"parallelism\":1,\"salt\":\"${short_salt}\"}"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_short_salt},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    // nonce: bad base64, wrong length
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"not-base64!!\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"AAAA\",\"version\":1}", "") == "export"
+    // ciphertext: bad base64, too short for the 16-byte tag
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"not-base64!!\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${short_ct}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    // non-object kdf / cipher
+    assert ex_test_read_result("{\"cipher\":${cipher_ok},\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":\"argon2id\",\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+    assert ex_test_read_result("{\"cipher\":\"xchacha20poly1305\",\"ciphertext\":\"${ct16}\",\"encrypted\":true,\"format\":\"rustyterm-export\",\"kdf\":${kdf_ok},\"nonce\":\"${nonce24}\",\"version\":1}", "") == "export"
+
+    // ---- reader accepts reordered keys and whitespace ----
+    let spaced = "\n{\n  \"version\": 1,\n  \"format\": \"rustyterm-export\",\n  \"encrypted\": false,\n  \"data\": {\n    \"hosts\": [],\n    \"groups\": [],\n    \"ssh_keys\": [],\n    \"known_hosts\": [],\n    \"snippets\": [],\n    \"port_forwards\": []\n  }\n}\n"
+    assert ex_test_read_result(spaced.clone(), "ignored") == "ok"
+    let parsed_spaced = rep_export_read(spaced, "ignored")?
+    assert parsed_spaced.groups.len() == 0u64
+    assert parsed_spaced.hosts.len() == 0u64
+    assert rep_export_data_json(parsed_spaced) == empty_data
+}

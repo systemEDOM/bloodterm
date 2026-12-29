@@ -1,0 +1,244 @@
+/// Host CRUD and sealed host passwords.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Hosts (with sealed passwords)
+// ---------------------------------------------------------------------------
+pub fn decrypt_host_password(
+    s: VaultSession,
+    host_id: str,
+    blob: [u8],
+) -> str needs { std.sys.Fs } fails { VaultError } {
+    match (try bloodterm.crypto.open_record_string(
+        s.dek,
+        s.vault_id,
+        "hosts",
+        host_id,
+        "password",
+        blob,
+    )) {
+        .Ok(p) => p
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+}
+
+pub fn list_hosts_full(
+    s: VaultSession,
+)-> Vec<bloodterm.model.Host> needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery0(
+        mut db,
+        "SELECT id, label, hostname, port, username, auth_method, key_id, group_id, tags, favorite, notes, created_at, updated_at FROM hosts ORDER BY label COLLATE NOCASE, id",
+    )?
+    let out: Vec<bloodterm.model.Host> = []
+    for r in 0..rows.len() {
+        let key_id = cstr(rows, r, 6u64)
+        let group_id = cstr(rows, r, 7u64)
+        out.push(bloodterm.model.Host {
+            id: cstr(rows, r, 0u64),
+            label: cstr(rows, r, 1u64),
+            hostname: cstr(rows, r, 2u64),
+            port: ci64(rows, r, 3u64).to_u16(),
+            username: cstr(rows, r, 4u64),
+            auth_method: bloodterm.model.AuthMethod.from_str(cstr(rows, r, 5u64)),
+            key_id,
+            group_id,
+            tags: parse_tag_json(cstr(rows, r, 8u64)),
+            favorite: ci64(rows, r, 9u64) != 0i64,
+            notes: cstr(rows, r, 10u64),
+            created_at: ci64(rows, r, 11u64),
+            updated_at: ci64(rows, r, 12u64),
+        })
+    }
+    out
+}
+
+/// Creates or updates a host. `id == ""` creates. `password` is sealed when non-empty or
+/// `clear_password` is false; `keep_password` preserves an existing sealed password.
+pub fn save_host(
+    s: VaultSession,
+    id: str,
+    input: bloodterm.model.HostInput,
+    password: str,
+    keep_password: bool,
+) -> bloodterm.model.Host needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { VaultError } {
+    let norm = match (try bloodterm.model.normalize_host_input(input)) {
+        .Ok(v) => v
+        .Err(e) => fail VaultError.InvalidInput(core_text(e))
+    }
+    if norm.auth_method is .Key && norm.key_id.is_empty() {
+        fail VaultError.InvalidInput("SSH key is required for key authentication")
+    }
+    if !(norm.auth_method is .Key) && !norm.key_id.is_empty() {
+        fail VaultError.InvalidInput("key must be empty for this auth method")
+    }
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let natural = bloodterm.model.host_natural_key(norm.hostname, norm.port, norm.username)
+    let now = bloodterm.model.now_millis()
+    let is_new = id.is_empty()
+    let host_id = if is_new {
+        match (try bloodterm.model.new_id()) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Io
+        }
+    } else {
+        id.clone()
+    }
+    xeq(mut db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed {
+        let _ = try {
+            db.exec("ROLLBACK")?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+    } }
+    if is_new {
+        let _ = xrun(
+            mut db,
+            "INSERT INTO hosts (id, label, hostname, port, username, auth_method, key_id, group_id, tags, favorite, notes, password_sealed, natural_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(host_id),
+                bsqlite.OwnedVal.text(norm.label),
+                bsqlite.OwnedVal.text(norm.hostname),
+                bsqlite.OwnedVal.Int(norm.port.to_i64()), bsqlite.OwnedVal.text(norm.username),
+                bsqlite.OwnedVal.text(norm.auth_method.as_str()),
+                if norm.key_id.is_empty() {
+                    bsqlite.OwnedVal.Null
+                } else {
+                    bsqlite.OwnedVal.text(norm.key_id)
+                },
+                if norm.group_id.is_empty() {
+                    bsqlite.OwnedVal.Null
+                } else {
+                    bsqlite.OwnedVal.text(norm.group_id)
+                },
+                bsqlite.OwnedVal.text(tag_json(norm.tags)), bsqlite.OwnedVal.bool(norm.favorite),
+                bsqlite.OwnedVal.text(norm.notes), bsqlite.OwnedVal.text(natural),
+                bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+    } else {
+        let exists = xquery(
+            mut db,
+            "SELECT id FROM hosts WHERE id = ?",
+            [bsqlite.OwnedVal.text(host_id)],
+        )?
+        if exists.len() == 0u64 {
+            fail VaultError.NotFound
+        }
+        let _ = xrun(
+            mut db,
+            "UPDATE hosts SET label = ?, hostname = ?, port = ?, username = ?, auth_method = ?, key_id = ?, group_id = ?, tags = ?, favorite = ?, notes = ?, natural_key = ?, updated_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(norm.label), bsqlite.OwnedVal.text(norm.hostname),
+                bsqlite.OwnedVal.Int(norm.port.to_i64()), bsqlite.OwnedVal.text(norm.username),
+                bsqlite.OwnedVal.text(norm.auth_method.as_str()),
+                if norm.key_id.is_empty() {
+                    bsqlite.OwnedVal.Null
+                } else {
+                    bsqlite.OwnedVal.text(norm.key_id)
+                },
+                if norm.group_id.is_empty() {
+                    bsqlite.OwnedVal.Null
+                } else {
+                    bsqlite.OwnedVal.text(norm.group_id)
+                },
+                bsqlite.OwnedVal.text(tag_json(norm.tags)), bsqlite.OwnedVal.bool(norm.favorite),
+                bsqlite.OwnedVal.text(norm.notes), bsqlite.OwnedVal.text(natural),
+                bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(host_id),
+            ],
+        )?
+    }
+    // Password sealing.
+    if !(norm.auth_method is .Password) {
+        let _ = xrun(
+            mut db,
+            "UPDATE hosts SET password_sealed = NULL WHERE id = ?",
+            [bsqlite.OwnedVal.text(host_id)],
+        )?
+    } else if password.len() > 0u64 {
+        let sealed = match (try bloodterm.crypto.seal_record(
+            s.dek,
+            s.vault_id,
+            "hosts",
+            host_id,
+            "password",
+            password,
+        )) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+        }
+        let _ = xrun(
+            mut db,
+            "UPDATE hosts SET password_sealed = ? WHERE id = ?",
+            [bsqlite.OwnedVal.blob(sealed), bsqlite.OwnedVal.text(host_id)],
+        )?
+    } else if !keep_password && !is_new {
+        let _ = xrun(
+            mut db,
+            "UPDATE hosts SET password_sealed = NULL WHERE id = ?",
+            [bsqlite.OwnedVal.text(host_id)],
+        )?
+    }
+    xeq(mut db, "COMMIT")?
+    committed = true
+    let rows = xquery(
+        mut db,
+        "SELECT id, label, hostname, port, username, auth_method, key_id, group_id, tags, favorite, notes, created_at, updated_at FROM hosts WHERE id = ?",
+        [bsqlite.OwnedVal.text(host_id)],
+    )?
+    if rows.len() == 0u64 {
+        fail VaultError.NotFound
+    }
+    let key_id = cstr(rows, 0u64, 6u64)
+    let group_id = cstr(rows, 0u64, 7u64)
+    bloodterm.model.Host {
+        id: host_id,
+        label: cstr(rows, 0u64, 1u64),
+        hostname: cstr(rows, 0u64, 2u64),
+        port: ci64(rows, 0u64, 3u64).to_u16(),
+        username: cstr(rows, 0u64, 4u64),
+        auth_method: bloodterm.model.AuthMethod.from_str(cstr(rows, 0u64, 5u64)),
+        key_id,
+        group_id,
+        tags: parse_tag_json(cstr(rows, 0u64, 8u64)),
+        favorite: ci64(rows, 0u64, 9u64) != 0i64,
+        notes: cstr(rows, 0u64, 10u64),
+        created_at: ci64(rows, 0u64, 11u64),
+        updated_at: ci64(rows, 0u64, 12u64),
+    }
+}
+
+pub fn delete_host(s: VaultSession, host_id: str) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(mut db, "DELETE FROM hosts WHERE id = ?", [bsqlite.OwnedVal.text(host_id)])?
+}
+
+/// Decrypts the host's sealed password (empty string when none). Caller must zeroize.
+pub fn host_password(
+    s: VaultSession,
+    host_id: str,
+) -> str needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery(
+        mut db,
+        "SELECT password_sealed FROM hosts WHERE id = ?",
+        [bsqlite.OwnedVal.text(host_id)],
+    )?
+    if rows.len() == 0u64 {
+        fail VaultError.NotFound
+    }
+    let blob = cblob(rows, 0u64, 0u64)
+    if blob.len() < 41u64 {
+        return ""
+    }
+    decrypt_host_password(s, host_id, blob)?
+}

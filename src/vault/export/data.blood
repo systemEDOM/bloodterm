@@ -1,0 +1,176 @@
+/// Live export v1: envelope build (plain + encrypted), parse/decrypt, and the exact `data`
+/// serialization shared by both (reference `live.cpp:1116-1403`, `buildExportData` /
+/// `liveDoExport`; RustyTerm-compatible `rustyterm-export` envelope id and AAD).
+///
+/// Output is compact JSON with every object's keys in sorted (QJsonObject / QJsonDocument
+/// `Compact`) order: the reference writes through `json::dumpString` (`QJsonDocument::toJson`),
+/// which sorts keys in every object, including `format`/`version`/`encrypted`/`data` at the top
+/// level and the `data` payload sealed inside the ciphertext:
+///
+/// - plain:
+///   `{"data":{...},"encrypted":false,"format":"rustyterm-export","version":1}`
+/// - encrypted:
+///   `{"cipher":{"algorithm":"xchacha20poly1305"},"ciphertext":"<b64 ct||tag>","encrypted":true,`
+///   `"format":"rustyterm-export","kdf":{"algorithm":"argon2id","iterations":3,`
+///   `"memory_kib":65536,"parallelism":1,"salt":"<b64 16>"},"nonce":"<b64 24>","version":1}`
+///
+/// `data` (all six arrays are always present, even when empty):
+/// - `groups`: `name`, `sort_order`; sorted by `sort_order`, then `lower_ascii(name)`
+/// - `hosts`: `label`, `hostname`, `port`, `username`, `auth_method`, `key_fingerprint`
+///   (key auth: the referenced key's fingerprint, else null), `group` (group name or null),
+///   `tags`, `favorite`, `notes`, and `password` (plaintext) only for password-auth hosts that
+///   have a sealed password; sorted by `hostNaturalKey(hostname, port, username)`
+/// - `ssh_keys`: `name`, `key_type`, `fingerprint_sha256`, `public_key`,
+///   `private_key_openssh` (decrypted armor), and `passphrase` (plaintext) only when
+///   `has_passphrase` and the sealed passphrase decrypts; sorted by `fingerprint_sha256`
+/// - `known_hosts`: `hostname`, `port`, `key_type`, `public_key`, `fingerprint_sha256`; sorted by
+///   `normalizeHostname(hostname)|port|key_type`
+/// - `snippets`: `name`, `command`, `description`; sorted by `lower_ascii(name)`
+/// - `port_forwards`: embedded `host` {`hostname`,`port`,`username`}, `name`, `kind`,
+///   `bind_host`, `bind_port`, `target_host`/`target_port` (null for dynamic), `auto_start`;
+///   sorted by `hostNaturalKey|kind|lower_ascii(bind_host)|bind_port`; rules whose host row is
+///   missing are skipped
+///
+/// Encrypted envelope: random 16-byte salt + 24-byte nonce, Argon2id(pw, salt, 64 MiB, 3, 1),
+/// XChaCha20-Poly1305 over the UTF-8 `data` JSON with AAD
+/// `rustyterm-export|1|argon2id|<mem>|<iters>|<par>|<saltB64>|xchacha20poly1305|<nonceB64>`
+/// (see `rep_export_aad`). Plain exports ignore the password and contain plaintext secrets
+/// (the UI shows the plain-text warning; see `liveDoExport`).
+///
+/// Errors (`rep_export_build` / `rep_export_read`):
+/// - `VaultError.Export(msg)`: malformed export text / envelope / record
+///   (`"Invalid export file: ..."`), unsupported `format` / KDF / cipher algorithm, bad base64 or
+///   salt/nonce/ciphertext length, decrypted payload not UTF-8/JSON/object; from the builder:
+///   `"Couldn't decrypt a host password for export."` / `"Couldn't decrypt an SSH key for export."`
+/// - `VaultError.Crypto(CryptoError.DecryptionFailed)`: AEAD open failed — wrong password, or a
+///   tampered ciphertext / nonce / salt / KDF parameters (the tag covers the AAD).
+/// - `VaultError.Crypto(CryptoError.Kdf | Random | Seal)`: derivation / entropy / sealing failure.
+/// - `VaultError.Db | InUse | Io`: SQLite / filesystem failures from reading the vault.
+/// - `VaultError.Locked`: `rep_export_build_session` on a locked session.
+///
+/// Notes: secrets are handled as ordinary `str` values (Blood offers no zeroization); callers
+/// should keep the export text and plaintext secrets short-lived. The reference omits
+/// `passphrase` when `openSecretString` fails (the export still succeeds) — replicated here; a
+/// failed host-password or private-key decrypt aborts the export with `VaultError.Export`, as in
+/// `buildExportData`. The parser requires all six `data` arrays to be present; unknown envelope
+/// or record fields are ignored. Import/apply stays unsupported (as in the reference live UI);
+/// `ExportData` is the structured per-section record set the future import layer can consume.
+///
+/// File layout (`src/vault/export/`): `data.blood` (this file: constants, record structs, AAD,
+/// shared fixed-size nonce helper) · `collect.blood` (`rep_export_collect`, ordering helpers) ·
+/// `json.blood` (`rep_export_data_json`) · `build.blood` (`rep_export_build`,
+/// `rep_export_build_session`) · `parse.blood` (JSON readers, record parsers, `rep_export_read`).
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Constants (export envelope v1)
+// ---------------------------------------------------------------------------
+pub const EXPORT_FORMAT: str = "rustyterm-export"
+pub const EXPORT_VERSION: i64 = 1i64
+pub const EXPORT_KDF_ALGORITHM: str = "argon2id"
+pub const EXPORT_CIPHER_ALGORITHM: str = "xchacha20poly1305"
+pub const EXPORT_MEMORY_KIB: u32 = 65536u32
+pub const EXPORT_ITERATIONS: u32 = 3u32
+pub const EXPORT_PARALLELISM: u32 = 1u32
+pub const EXPORT_SALT_LEN: u64 = 16u64
+pub const EXPORT_NONCE_LEN: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Export data records (per-section; optional fields map to JSON null / absent)
+// ---------------------------------------------------------------------------
+pub struct ExportGroup {
+    pub name: str = ""
+    pub sort_order: i64 = 0
+}
+
+pub struct ExportHost {
+    pub label: str = ""
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub username: str = ""
+    pub auth_method: str = "password"
+    pub key_fingerprint: Option<str> = .None
+    pub group: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+    pub notes: str = ""
+    pub password: Option<str> = .None
+}
+
+pub struct ExportKey {
+    pub name: str = ""
+    pub key_type: str = ""
+    pub fingerprint_sha256: str = ""
+    pub public_key: str = ""
+    pub private_key_openssh: str = ""
+    pub passphrase: Option<str> = .None
+}
+
+pub struct ExportKnownHost {
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub key_type: str = ""
+    pub public_key: str = ""
+    pub fingerprint_sha256: str = ""
+}
+
+pub struct ExportSnippet {
+    pub name: str = ""
+    pub command: str = ""
+    pub description: str = ""
+}
+
+pub struct ExportForwardHost {
+    pub hostname: str = ""
+    pub port: u16 = 22
+    pub username: str = ""
+}
+
+pub struct ExportForward {
+    pub host: ExportForwardHost = ExportForwardHost {}
+    pub name: str = ""
+    pub kind: str = "local"
+    pub bind_host: str = "127.0.0.1"
+    pub bind_port: u16 = 0
+    pub target_host: Option<str> = .None
+    pub target_port: Option<u16> = .None
+    pub auto_start: bool = false
+}
+
+pub struct ExportData {
+    pub groups: Vec<ExportGroup> = []
+    pub hosts: Vec<ExportHost> = []
+    pub ssh_keys: Vec<ExportKey> = []
+    pub known_hosts: Vec<ExportKnownHost> = []
+    pub snippets: Vec<ExportSnippet> = []
+    pub port_forwards: Vec<ExportForward> = []
+}
+
+// ---------------------------------------------------------------------------
+// AAD
+// ---------------------------------------------------------------------------
+/// Export v1 AAD: `rustyterm-export|1|argon2id|<mem>|<iters>|<par>|<saltB64>|xchacha20poly1305|<nonceB64>`.
+/// `salt_b64` / `nonce_b64` are the exact base64 strings written in the envelope.
+pub fn rep_export_aad(
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    salt_b64: str,
+    nonce_b64: str,
+) -> str {
+    "${EXPORT_FORMAT}|${EXPORT_VERSION}|${EXPORT_KDF_ALGORITHM}|${memory_kib}|${iterations}|${parallelism}|${salt_b64}|${EXPORT_CIPHER_ALGORITHM}|${nonce_b64}"
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixed-size nonce helper (used by build + parse + tests)
+// ---------------------------------------------------------------------------
+/// Copies the first 24 bytes of `v` into a fixed `[u8; 24]` nonce array.
+fn ex_fixed24(v: Vec<u8>) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let i: u64 = 0u64
+    while i < 24u64 {
+        out[i] = v[i]
+        i += 1u64
+    }
+    out
+}

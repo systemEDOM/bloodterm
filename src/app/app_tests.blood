@@ -1,0 +1,621 @@
+/// Replica Phase 1.1 tests: CLI size parsing, synth helpers, demo seed fixtures, SFTP tree,
+/// formatters, and every scene's state invariants (33 scenes).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// CLI / arg helpers
+// ---------------------------------------------------------------------------
+test "rep cli size parsing" {
+    let s = new_rep_state()
+    assert s.width == 1280.0
+    assert s.height == 800.0
+    rep_apply_size(mut s, "1000x700")
+    assert s.width == 1000.0
+    assert s.height == 700.0
+    rep_apply_size(mut s, "garbage")
+    assert s.width == 1000.0
+    assert s.height == 700.0
+    rep_apply_size(mut s, "0x500")
+    assert s.width == 1000.0
+    rep_apply_size(mut s, "1280x800")
+    assert s.width == 1280.0
+    assert s.height == 800.0
+}
+
+// ---------------------------------------------------------------------------
+// Synth helpers / model helpers
+// ---------------------------------------------------------------------------
+test "rep synth fingerprint and public key helpers" {
+    let fp = rep_synth_fingerprint("10.24.30.5:22")
+    assert fp == "SHA256:BRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k"
+    assert fp.len() == 50u64
+    assert fp.starts_with("SHA256:")
+    assert rep_synth_fingerprint("10.24.30.5:22") == fp
+    assert rep_synth_fingerprint("10.24.8.60:22") == "SHA256:Z7mpCen1ou1JamUzlcQDWh1JHd44iTqhrw21B7ao5pV"
+    assert rep_synth_fingerprint("import-imported-cache") == "SHA256:p7ItHbYFyBAm7hL5SRW1riI1XKi8Z3Thu0eLkv6vkZC"
+    let tail = fp[7u64..]
+    assert tail.len() == 43u64
+    // All tail characters are base62.
+    let ok = true
+    let i = 0u64
+    while i < tail.len() {
+        let c = tail.byte(i)
+        let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let is_digit = c >= 48u8 && c <= 57u8
+        if !is_alpha && !is_digit {
+            ok = false
+        }
+        i += 1u64
+    }
+    assert ok
+    let pk = rep_synth_public_key("ssh-ed25519", "10.24.30.5:22", "10.24.30.5:22")
+    assert pk == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k 10.24.30.5:22"
+    assert rep_key_public("OMq7xR2mVk9sTb4tYw1sHd8jF3aGuE6iXoK2rM", "deploy@cppterm") == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMq7xR2mVk9sTb4tYw1sHd8jF3aGuE6iXoK2rM deploy@cppterm"
+    assert rep_legacy_rsa_public().len() == 909u64
+    assert rep_legacy_rsa_public().starts_with("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC7demoOnlySyntheticKeyMaterialForPrototype0")
+    assert rep_legacy_rsa_public().ends_with(" legacy@cppterm")
+    // Targets.
+    assert rep_host_target("10.24.8.11", 22u16, "deploy") == "deploy@10.24.8.11"
+    assert rep_host_target("10.24.9.20", 2222u16, "dba") == "dba@10.24.9.20:2222"
+    assert rep_host_target_full("10.24.8.11", 22u16, "deploy") == "deploy@10.24.8.11:22"
+    // Normalization / natural key.
+    assert rep_normalize_hostname("  [Example.COM.]  ") == "example.com"
+    assert rep_normalize_hostname("Host.Local.") == "host.local"
+    assert rep_host_natural_key("10.24.8.11", 22u16, " Deploy ") == "10.24.8.11|22|deploy"
+}
+
+test "rep model format helpers" {
+    assert rep_kind_for_name("deploy.sh") == REP_FILE_SCRIPT
+    assert rep_kind_for_name("docker-compose.yml") == REP_FILE_CONFIG
+    assert rep_kind_for_name("nginx.conf") == REP_FILE_CONFIG
+    assert rep_kind_for_name("notes.md") == REP_FILE_MARKDOWN
+    assert rep_kind_for_name("access.log") == REP_FILE_MARKDOWN
+    // No dot-suffix match: C++ kindForName only checks ".sums", so bare "SHA256SUMS" is File.
+    assert rep_kind_for_name("SHA256SUMS") == REP_FILE_FILE
+    assert rep_kind_for_name("backup-2026-12-24.tar.gz") == REP_FILE_ARCHIVE
+    assert rep_kind_for_name("logo-mark.svg") == REP_FILE_IMAGE
+    assert rep_kind_for_name("weird.bin") == REP_FILE_FILE
+    // Extension-less names (e.g. cppterm-api) fall back to File; the demo tree marks them Binary.
+    assert rep_kind_for_name("cppterm-api") == REP_FILE_FILE
+    assert rep_format_size(0u64) == "0 B"
+    assert rep_format_size(1023u64) == "1023 B"
+    assert rep_format_size(6246u64) == "6.1 KB"
+    assert rep_format_size(42800u64) == "41.8 KB"
+    assert rep_format_size(212336640u64) == "202.5 MB"
+    assert rep_format_size(48200000u64) == "46.0 MB"
+    assert rep_format_size(2000000000u64) == "1.9 GB"
+    assert rep_format_date(0i64) == "1 Jan 1970"
+    assert rep_format_date(REP_T_NOV_18) == "18 Nov 2026"
+    assert rep_format_date(REP_T_DEC_02) == "2 Dec 2026"
+    assert rep_format_date(REP_T_DEC_20) == "20 Dec 2026"
+    assert rep_format_date(1798156800000i64) == "25 Dec 2026"
+}
+
+// ---------------------------------------------------------------------------
+// Demo seed
+// ---------------------------------------------------------------------------
+test "rep demo seed counts and fixtures" {
+    let s = new_rep_state()
+    rep_init_demo(mut s)
+    assert s.demo
+    assert s.mode is .Unlocked
+    assert s.overlay is .None
+    assert s.view is .Terminal
+    assert s.sidebar_collapsed == false
+    assert s.sidebar_filter == 0u8
+    assert s.files_dock == false
+    assert s.groups.len() == 5u64
+    assert s.hosts.len() == 9u64
+    assert s.keys.len() == 4u64
+    assert s.known.len() == 6u64
+    assert s.snippets.len() == 5u64
+    assert s.forwards.len() == 5u64
+    assert s.fwd_running.len() == 3u64
+    assert s.fwd_running[0u64] == "f-grafana"
+    assert s.fwd_running[1u64] == "f-staging"
+    assert s.fwd_running[2u64] == "f-socks"
+    assert s.mismatch_hosts.len() == 1u64
+    assert s.mismatch_hosts[0u64] == "ci-runner-03"
+    // Groups.
+    assert s.groups[0u64].id == "g-prod"
+    assert s.groups[0u64].name == "Production"
+    assert s.groups[0u64].sort_order == 0i64
+    assert s.groups[0u64].created_at == REP_T_NOV_18
+    assert s.groups[4u64].id == "g-personal"
+    assert s.groups[4u64].name == "Personal"
+    assert s.groups[4u64].sort_order == 4i64
+    assert s.groups[4u64].created_at == REP_T_DEC_08
+    // Keys.
+    assert s.keys[0u64].id == "k-prod"
+    assert s.keys[0u64].name == "prod-deploy"
+    assert s.keys[0u64].fingerprint_sha256 == REP_FP_KEY_PROD_DEPLOY
+    assert s.keys[0u64].public_key == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMq7xR2mVk9sTb4tYw1sHd8jF3aGuE6iXoK2rM deploy@cppterm"
+    assert s.keys[0u64].has_passphrase
+    assert s.keys[1u64].has_passphrase == false
+    assert s.keys[1u64].public_key == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI8mWq3xNz6kTb1sYw9rHd4jF2aGuE7iXoK5rM3n ci@staging"
+    assert s.keys[2u64].public_key == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI5rVp8xQm2kTz4sNb7wHd9jF1aGuE3iXoK6rM8n ops@cppterm"
+    assert s.keys[3u64].id == "k-legacy"
+    assert s.keys[3u64].key_type == "ssh-rsa"
+    assert s.keys[3u64].fingerprint_sha256 == REP_FP_KEY_LEGACY_RSA
+    assert s.keys[3u64].public_key.len() == 909u64
+    // Hosts.
+    assert s.hosts[0u64].id == "h-prod-web-01"
+    assert s.hosts[0u64].hostname == "10.24.8.11"
+    assert s.hosts[0u64].port == 22u16
+    assert s.hosts[0u64].auth_method is .Key
+    assert s.hosts[0u64].key_id == "k-prod"
+    assert s.hosts[0u64].group_id == "g-prod"
+    assert s.hosts[0u64].tags.len() == 3u64
+    assert s.hosts[0u64].tags[2u64] == "eu-west"
+    assert s.hosts[0u64].favorite
+    assert s.hosts[0u64].notes == "Primary edge node behind the EU load balancer. nginx + api-blue/api-green containers."
+    assert s.hosts[2u64].id == "h-prod-db-primary"
+    assert s.hosts[2u64].port == 2222u16
+    assert s.hosts[2u64].username == "dba"
+    assert s.hosts[2u64].auth_method is .Password
+    let favorites = 0u64
+    for h in s.hosts {
+        if h.favorite {
+            favorites += 1u64
+        }
+    }
+    assert favorites == 4u64
+    // Known hosts.
+    assert s.known[0u64].id == "kh-prod-web-01"
+    assert s.known[0u64].fingerprint_sha256 == REP_FP_PROD_WEB_01
+    assert s.known[0u64].public_key == rep_synth_public_key("ssh-ed25519", REP_FP_PROD_WEB_01, "10.24.8.11")
+    assert s.known[2u64].key_type == "ecdsa-sha2-nistp256"
+    assert s.known[2u64].port == 2222u16
+    assert s.known[5u64].fingerprint_sha256 == REP_FP_CI_RUNNER
+    // Snippets.
+    assert s.snippets[0u64].id == "sn-du"
+    assert s.snippets[0u64].command == "du -xh --max-depth=1 / | sort -rh | head -20"
+    assert s.snippets[1u64].command == "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'"
+    assert s.snippets[1u64].command.len() == 62u64
+    assert s.snippets[4u64].id == "sn-restart"
+    assert s.snippets[4u64].command == "sudo systemctl restart cppterm-api && systemctl is-active cppterm-api"
+    // Forwards.
+    assert s.forwards[0u64].id == "f-grafana"
+    assert s.forwards[0u64].host_id == "h-bastion-eu"
+    assert s.forwards[0u64].kind is .Local
+    assert s.forwards[0u64].bind_port == 3000u16
+    assert s.forwards[0u64].target_host == "10.24.30.5"
+    assert s.forwards[0u64].target_port == 3000u16
+    assert s.forwards[0u64].auto_start
+    assert s.forwards[3u64].kind is .Remote
+    assert s.forwards[4u64].kind is .Dynamic
+    assert s.forwards[4u64].target_host == ""
+    assert s.forwards[4u64].target_port == 0u16
+    // Default workspace tab: prod-web-01, immediate Connected.
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].id == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[0u64].host_id == "h-prod-web-01"
+    assert s.tabs[0u64].status is .Connected
+    assert s.tabs[0u64].home == "/home/deploy"
+    assert s.tabs[0u64].cols == 120u16
+    assert s.tabs[0u64].rows == 34u16
+    assert s.tabs[0u64].lines.len() == 30u64
+    assert s.active_tab == 1i64
+    assert s.split_tab == -1i64
+    assert s.focused_terminal == 1u64
+    assert s.focus_pane == 0u8
+    assert s.next_tab_id == 2u64
+    assert s.settings.theme == "dark"
+    assert s.settings.term_px == 13.0
+    assert s.settings.scrollback_lines == 10000u64
+    assert s.settings.auto_lock_min == 15u64
+    assert s.settings.lock_disconnects
+    assert s.settings.reduce_motion == false
+    assert s.settings.confirm_snippet_run
+    assert s.settings.start_sftp_at_home
+    assert s.settings.restore_workspace
+    assert s.settings.check_updates_on_startup
+    assert s.settings.auto_download_updates
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: workspace / light / split / empty / sftp
+// ---------------------------------------------------------------------------
+test "rep scenes workspace split empty light" {
+    let s = new_rep_state()
+    apply_scene(mut s, "workspace")
+    assert s.scene == "workspace"
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[0u64].status is .Connected
+    assert s.active_tab == 1i64
+    assert s.fwd_running.len() == 3u64
+    assert s.settings.theme == "dark"
+
+    // Scene "light" is kept in the 33-scene harness list but renders Blood Charcoal dark.
+    apply_scene(mut s, "light")
+    assert s.settings.theme == "dark"
+    assert s.tabs.len() == 1u64
+
+    apply_scene(mut s, "split")
+    assert s.tabs.len() == 2u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.tabs[1u64].label == "prod-db-primary"
+    assert s.tabs[1u64].id == 2u64
+    assert s.tabs[1u64].status is .Connected
+    assert s.active_tab == 1i64
+    assert s.split_tab == 2i64
+    assert s.focus_pane == 1u8
+    assert s.focused_terminal == 2u64
+    assert s.view is .Terminal
+    assert s.overlay is .None
+
+    apply_scene(mut s, "empty-session")
+    assert s.tabs.len() == 0u64
+    assert s.active_tab == -1i64
+    assert s.split_tab == -1i64
+    assert s.focused_terminal == 0u64
+    assert s.focus_pane == 0u8
+    assert s.view is .Terminal
+    assert s.hosts.len() == 9u64
+    let favorites = 0u64
+    for h in s.hosts {
+        if h.favorite {
+            favorites += 1u64
+        }
+    }
+    assert favorites == 4u64
+
+    apply_scene(mut s, "empty-hosts")
+    assert s.tabs.len() == 0u64
+    assert s.hosts.len() == 0u64
+    assert s.forwards.len() == 0u64
+    assert s.known.len() == 0u64
+    assert s.fwd_running.len() == 0u64
+    assert s.sidebar_filter == 0u8
+    assert s.groups.len() == 5u64
+    assert s.snippets.len() == 5u64
+    assert s.keys.len() == 4u64
+}
+
+test "rep scenes sftp fixtures" {
+    let s = new_rep_state()
+    apply_scene(mut s, "sftp")
+    assert s.view is .Sftp
+    assert s.files_dock == false
+    assert s.sftp.connected
+    assert s.sftp.local_path.len() == 3u64
+    assert s.sftp.local_path[0u64] == "Users"
+    assert s.sftp.local_path[1u64] == "you"
+    assert s.sftp.local_path[2u64] == "Downloads"
+    assert s.sftp.remote_path.len() == 2u64
+    assert s.sftp.remote_path[0u64] == "home"
+    assert s.sftp.remote_path[1u64] == "deploy"
+    assert s.sftp.local_sel == "prod-backup-2026-12-20.tar.gz"
+    assert s.sftp.remote_sel == "deploy.sh"
+    assert s.sftp.active_side == REP_SIDE_REMOTE
+    assert s.sftp.next_transfer_id == 3u64
+    assert s.sftp.transfers.len() == 2u64
+    assert s.sftp.transfers[0u64].id == 1u64
+    assert s.sftp.transfers[0u64].name == "cppterm-release-notes.md"
+    assert s.sftp.transfers[0u64].dir == REP_XFER_UPLOAD
+    assert s.sftp.transfers[0u64].dest_side == REP_SIDE_REMOTE
+    assert s.sftp.transfers[0u64].dest_path == "/home/deploy"
+    assert s.sftp.transfers[0u64].total == 6246u64
+    assert s.sftp.transfers[0u64].done == 6246.0
+    assert s.sftp.transfers[0u64].speed == 2082.0
+    assert s.sftp.transfers[0u64].status == REP_XFER_DONE
+    assert s.sftp.transfers[1u64].name == "backup-2026-12-24.tar.gz"
+    assert s.sftp.transfers[1u64].dir == REP_XFER_DOWNLOAD
+    assert s.sftp.transfers[1u64].dest_side == REP_SIDE_LOCAL
+    assert s.sftp.transfers[1u64].dest_label == "Downloads"
+    assert s.sftp.transfers[1u64].total == 212336640u64
+    assert s.sftp.transfers[1u64].done == 131648716.8
+    assert s.sftp.transfers[1u64].speed == 6200000.0
+    assert s.sftp.transfers[1u64].status == REP_XFER_ACTIVE
+    // Trees.
+    assert s.sftp.local_dirs.len() == 6u64
+    assert s.sftp.remote_dirs.len() == 8u64
+    let downloads = s.sftp.local_dirs.get_cloned_str("/Users/you/Downloads") ?? []
+    assert downloads.len() == 5u64
+    assert downloads[0u64].name == "prod-backup-2026-12-20.tar.gz"
+    assert downloads[0u64].kind == REP_FILE_ARCHIVE
+    assert downloads[0u64].size == 48200000u64
+    assert downloads[4u64].name == "cppterm-release-notes.md"
+    assert downloads[4u64].size == 6246u64
+    let deploy = s.sftp.remote_dirs.get_cloned_str("/home/deploy") ?? []
+    assert deploy.len() == 9u64
+    assert deploy[0u64].kind == REP_FILE_DIR
+    assert deploy[0u64].name == "logs"
+    assert deploy[4u64].name == "backup-2026-12-24.tar.gz"
+    assert deploy[4u64].size == 212336640u64
+    let tmp = s.sftp.remote_dirs.get_cloned_str("/home/deploy/tmp") ?? []
+    assert tmp.len() == 0u64
+    let desktop = s.sftp.local_dirs.get_cloned_str("/Users/you/Desktop") ?? []
+    assert desktop.len() == 0u64
+    let missing = s.sftp.local_dirs.get_cloned_str("/nope") ?? []
+    assert missing.len() == 0u64
+
+    apply_scene(mut s, "sftp-empty")
+    assert s.view is .Sftp
+    assert s.sftp.active_side == REP_SIDE_REMOTE
+    assert s.sftp.remote_path.len() == 3u64
+    assert s.sftp.remote_path[2u64] == "tmp"
+    assert s.sftp.remote_sel == ""
+    assert s.sftp.local_sel == "prod-backup-2026-12-20.tar.gz"
+    let tmp2 = s.sftp.remote_dirs.get_cloned_str("/home/deploy/tmp") ?? []
+    assert tmp2.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: auth
+// ---------------------------------------------------------------------------
+test "rep scenes auth" {
+    let s = new_rep_state()
+    apply_scene(mut s, "onboarding")
+    assert s.mode is .Onboarding
+    assert s.overlay is .None
+    assert s.onb_pw == ""
+    assert s.onb_pw2 == ""
+    assert s.onb_remember
+    assert s.onb_show == false
+    assert s.onb_pw_err == ""
+    assert s.onb_confirm_err == ""
+
+    apply_scene(mut s, "onboarding-errors")
+    assert s.mode is .Onboarding
+    assert s.onb_pw == "short"
+    assert s.onb_pw2 == "shorter"
+    assert s.onb_pw_err == "Use at least 10 characters for your master password."
+    assert s.onb_confirm_err == "Passwords don't match."
+
+    apply_scene(mut s, "locked")
+    assert s.mode is .Locked
+    assert s.overlay is .None
+    assert s.locked_pw == ""
+    assert s.locked_err == ""
+    assert s.locked_show == false
+
+    apply_scene(mut s, "locked-error")
+    assert s.mode is .Locked
+    assert s.locked_pw == "wrong-guess"
+    assert s.locked_err == "That password doesn't match this vault. Check it and try again."
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: overlays and forms
+// ---------------------------------------------------------------------------
+test "rep scenes overlay forms" {
+    let s = new_rep_state()
+    apply_scene(mut s, "host-editor")
+    assert s.overlay is .HostEditor
+    assert s.overlay_return == "new-host"
+    assert s.host_form.editing_id == "h-prod-web-01"
+    assert s.host_form.label == "prod-web-01"
+    assert s.host_form.hostname == "10.24.8.11"
+    assert s.host_form.port == "22"
+    assert s.host_form.username == "deploy"
+    assert s.host_form.auth == "key"
+    assert s.host_form.key_id == "k-prod"
+    assert s.host_form.group_id == "g-prod"
+    assert s.host_form.favorite
+    assert s.host_form.tags == "web, nginx, eu-west"
+    assert s.host_form.notes == "Primary edge node behind the EU load balancer. nginx + api-blue/api-green containers."
+
+    apply_scene(mut s, "host-editor-new")
+    assert s.overlay is .HostEditor
+    assert s.overlay_return == "new-host"
+    assert s.host_form.editing_id == ""
+    assert s.host_form.label == ""
+    assert s.host_form.port == "22"
+    assert s.host_form.auth == "password"
+    assert s.host_form.key_id == "k-prod"
+
+    apply_scene(mut s, "host-editor-errors")
+    assert s.overlay is .HostEditor
+    assert s.host_form.err_label == "Give this host a label."
+    assert s.host_form.err_hostname == "Enter a hostname or IP address."
+    assert s.host_form.err_username == "Enter the SSH username."
+    assert s.host_form.err_port == ""
+    assert s.host_form.err_key == ""
+
+    apply_scene(mut s, "keychain")
+    assert s.overlay is .Keychain
+    assert s.overlay_return == "tool-keys"
+    assert s.keychain.selected == "k-prod"
+    assert s.keychain.form == 0u8
+
+    apply_scene(mut s, "keychain-generate")
+    assert s.overlay is .Keychain
+    assert s.keychain.form == 1u8
+    assert s.keychain.name == "release-signing"
+    assert s.keychain.selected == "k-prod"
+
+    apply_scene(mut s, "keychain-import")
+    assert s.overlay is .Keychain
+    assert s.keychain.form == 2u8
+    assert s.keychain.name == "work-laptop"
+    assert s.keychain.import_type == 0u8
+
+    apply_scene(mut s, "known-host")
+    assert s.overlay is .KnownHosts
+    assert s.overlay_return == "tool-known-hosts"
+    assert s.known_del_ask == ""
+    assert s.known.len() == 6u64
+
+    apply_scene(mut s, "known-host-confirm")
+    assert s.overlay is .KnownHosts
+    assert s.known_del_ask == "kh-prod-web-01"
+
+    apply_scene(mut s, "host-key")
+    assert s.overlay is .HostKey
+    assert s.host_key.active
+    assert s.host_key.host_id == "h-metrics-01"
+    assert s.host_key.host_label == "metrics-01"
+    assert s.host_key.target == "monitoring@10.24.30.5:22"
+    assert s.host_key.key_type == "ssh-ed25519"
+    assert s.host_key.fingerprint == "SHA256:BRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k"
+    assert s.host_key.mismatch == false
+    assert s.host_key.trusted_fp == ""
+    assert s.host_key.ack == false
+
+    apply_scene(mut s, "host-key-mismatch")
+    assert s.overlay is .HostKey
+    assert s.host_key.active
+    assert s.host_key.host_id == "h-ci-runner-03"
+    assert s.host_key.host_label == "ci-runner-03"
+    assert s.host_key.target == "runner@10.30.4.3:22"
+    assert s.host_key.key_type == "ssh-ed25519"
+    assert s.host_key.fingerprint == REP_FP_CI_RUNNER_CHANGED
+    assert s.host_key.mismatch
+    assert s.host_key.ack == false
+    assert s.host_key.trusted_fp == REP_FP_CI_RUNNER
+    assert s.host_key.trusted_type == "ssh-ed25519"
+
+    apply_scene(mut s, "snippets")
+    assert s.overlay is .Snippets
+    assert s.overlay_return == "tool-snippets"
+    assert s.snippet.editing_id == "sn-du"
+    assert s.snippet.name == "Disk usage by directory"
+    assert s.snippet.command == "du -xh --max-depth=1 / | sort -rh | head -20"
+    assert s.snippet.description == "Find the largest directories without leaving the filesystem."
+
+    apply_scene(mut s, "forwarding")
+    assert s.overlay is .Forwarding
+    assert s.overlay_return == "tool-forwards"
+    assert s.fwd.form_open == false
+    assert s.fwd.kind == "local"
+    assert s.fwd.bind_host == "127.0.0.1"
+    assert s.fwd.bind_port == "8080"
+    assert s.fwd.target_host == "localhost"
+    assert s.fwd.target_port == "80"
+
+    apply_scene(mut s, "forwarding-new")
+    assert s.overlay is .Forwarding
+    assert s.fwd.form_open
+    assert s.fwd.editing_id == ""
+    assert s.fwd.host_id == "h-prod-web-01"
+    assert s.fwd.name == "Prometheus"
+    assert s.fwd.bind_host == "127.0.0.1"
+    assert s.fwd.kind == "local"
+    assert s.fwd.bind_port == "9090"
+    assert s.fwd.target_host == "10.24.30.5"
+    assert s.fwd.target_port == "9090"
+    assert s.fwd.auto_start == false
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: import/export, settings, palette
+// ---------------------------------------------------------------------------
+test "rep scenes import export settings palette" {
+    let s = new_rep_state()
+    apply_scene(mut s, "import")
+    assert s.overlay is .ImportExport
+    assert s.overlay_return == "tool-transfer"
+    assert s.ie.tab == 0u8
+    assert s.ie.export_plain == false
+    assert s.ie.export_ack == false
+    assert s.ie.export_name == "cppterm-export-2026-12-25.bloodterm"
+    assert s.ie.export_pw == ""
+    assert s.ie.export_pw2 == ""
+    assert s.ie.export_done == false
+    assert s.ie.import_stage == 0u8
+    assert s.ie.import_file == 0u8
+    assert s.ie.import_has_done == false
+
+    apply_scene(mut s, "import-file")
+    assert s.ie.tab == 1u8
+    assert s.ie.import_stage == 0u8
+    assert s.ie.import_file == 0u8
+    assert s.ie.import_pw == ""
+
+    apply_scene(mut s, "import-preview")
+    assert s.ie.tab == 1u8
+    assert s.ie.import_pw == "demo"
+    assert s.ie.import_stage == 1u8
+    assert s.ie.import_conflict_keep == false
+    assert s.ie.import_error == ""
+    assert s.ie.import_has_done == false
+
+    apply_scene(mut s, "import-done")
+    assert s.ie.tab == 1u8
+    assert s.ie.import_pw == "demo"
+    assert s.ie.import_stage == 1u8
+    assert s.ie.import_conflict_keep
+    assert s.ie.import_has_done
+    assert s.ie.import_report.hosts_added == 3u64
+    assert s.ie.import_report.hosts_replaced == 1u64
+    assert s.ie.import_report.keys_added == 2u64
+    assert s.ie.import_report.known_added == 2u64
+    assert s.ie.import_report.known_conflict_skipped
+    assert s.ie.import_report.snippets_added == 1u64
+    assert s.ie.import_report.snippets_replaced == 1u64
+    assert s.ie.import_report.forwards_added == 1u64
+    assert s.ie.import_report.skipped == 4u64
+
+    apply_scene(mut s, "export-ready")
+    assert s.ie.tab == 0u8
+    assert s.ie.export_pw == "correct-horse-battery"
+    assert s.ie.export_pw2 == "correct-horse-battery"
+    assert s.ie.export_done
+    assert s.ie.export_plain == false
+
+    apply_scene(mut s, "export-plain")
+    assert s.ie.tab == 0u8
+    assert s.ie.export_plain
+    assert s.ie.export_ack == false
+    assert s.ie.export_done == false
+
+    apply_scene(mut s, "settings")
+    assert s.overlay is .Settings
+    assert s.overlay_return == "tool-settings"
+    assert s.settings.theme == "dark"
+
+    apply_scene(mut s, "palette")
+    assert s.overlay is .Palette
+    assert s.overlay_return == "search-trigger"
+    assert s.palette.query == ""
+    assert s.palette.selected == 0i64
+
+    apply_scene(mut s, "palette-connect")
+    assert s.overlay is .Palette
+    assert s.palette.query == "deploy@10.24.8.11"
+    assert s.palette.selected == 0i64
+
+    // Unknown scene keeps initDemo workspace defaults.
+    apply_scene(mut s, "does-not-exist")
+    assert s.mode is .Unlocked
+    assert s.overlay is .None
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0u64].label == "prod-web-01"
+    assert s.hosts.len() == 9u64
+    assert s.settings.theme == "dark"
+}
+
+// ---------------------------------------------------------------------------
+// Scene list (33, reference order)
+// ---------------------------------------------------------------------------
+test "rep scene names 33" {
+    let names = rep_scene_names()
+    assert names.len() == 33u64
+    let expected: Vec<str> = [
+        "onboarding", "onboarding-errors", "locked", "locked-error", "workspace", "empty-session",
+        "empty-hosts", "split", "sftp", "sftp-empty", "host-editor", "host-editor-new",
+        "host-editor-errors", "keychain", "keychain-generate", "known-host", "known-host-confirm",
+        "host-key", "host-key-mismatch", "snippets", "forwarding", "import", "import-file",
+        "import-preview", "import-done", "export-ready", "export-plain", "settings", "forwarding-new",
+        "keychain-import", "palette", "palette-connect", "light",
+    ]
+    assert expected.len() == 33u64
+    let i = 0u64
+    while i < names.len() {
+        assert names[i] == expected[i]
+        i += 1u64
+    }
+    // Every name is unique.
+    let j = 0u64
+    while j < names.len() {
+        let k = j + 1u64
+        while k < names.len() {
+            assert names[j] != names[k]
+            k += 1u64
+        }
+        j += 1u64
+    }
+}

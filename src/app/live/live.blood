@@ -1,0 +1,421 @@
+/// Replica live vault layer (Phase 1.2): live boot (CppTerm `live.cpp:795-842`), vault-backed
+/// auth actions (`liveCreateVault` / `liveDispatch` locked-unlock / `liveUnlockWithDevice` /
+/// `enterLocked` explicit) and the vault data reload helper. Uses the real BloodTerm vault
+/// (`bloodterm.vault`); demo mode (`s.demo`) never calls into this file's vault operations.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Vault error copy (mirrors the legacy `vault_error_text` mapping, BloodTerm branded)
+// ---------------------------------------------------------------------------
+fn rep_vault_error_text(e: bloodterm.vault.VaultError) -> str {
+    match e {
+        .WrongPassword => "That password didn't unlock the vault. Check Caps Lock and try again."
+        .NotAVault => "This vault file is damaged and can't be opened. Restore a backup or export."
+        .SchemaTooNew => "This vault was created by a newer version of BloodTerm."
+        .InvalidInput(m) => m.clone()
+        .Conflict(m) => m.clone()
+        .Crypto(_) => "The vault file is damaged and can't be opened. Restore a backup or export."
+        .Db => "Couldn't read or write the vault file."
+        .InUse => "The vault is open in another program (close BloodTerm) and try again."
+        .Io => "Couldn't access the vault folder."
+        .Locked => "The vault is locked."
+        .NotFound => "That item no longer exists."
+        .Json => "Invalid JSON in the vault."
+        .Export(m) => m.clone()
+    }
+}
+
+/// Session view of the unlocked vault held by the replica state (legacy `session_of` analog).
+fn rep_vault_session(s: RepState) -> bloodterm.vault.VaultSession {
+    bloodterm.vault.VaultSession {
+        data_dir: s.data_dir.clone(),
+        vault_id: s.vault_id.clone(),
+        dek: s.dek,
+        unlocked: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live boot (`live.cpp:795-842`)
+// ---------------------------------------------------------------------------
+/// `App::liveBoot`: clears workspace/demo state, applies live settings defaults (theme "dark"
+/// — Blood Charcoal is the only appearance — term 13.5), then Onboarding when no vault exists or
+/// Locked with `keychain_available` from vault metadata. Data dir comes from
+/// `bloodterm.vault.data_dir()` (`BLOODTERM_DATA_DIR` wins).
+fn rep_live_boot(mut s: RepState) needs { std.sys.Env, std.sys.Fs } {
+    let dir = bloodterm.vault.data_dir()
+    rep_live_boot_at(mut s, dir)
+}
+
+/// `liveBoot` for an explicit data directory (used by tests without touching env vars).
+fn rep_live_boot_at(mut s: RepState, dir: str) needs { std.sys.Fs } {
+    s.demo = false
+    s.scene = ""
+    s.now_ms = 0i64
+    s.overlay = .None
+    s.view = .Terminal
+    s.sidebar_collapsed = false
+    s.sidebar_filter = 0u8
+    s.sidebar_filter_group = ""
+    s.files_dock = false
+    s.tabs = []
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focused_terminal = 0u64
+    s.focus_pane = 0u8
+    s.next_tab_id = 1u64
+    s.live_sessions = []
+    s.live_opens = []
+    s.live_pending = []
+    s.live_closing = []
+    s.live_tick_armed = false
+    s.live_sftp = RepLiveSftp {}
+    // Live forwarding runtime reset (sockets still open, if any, are closed by the next pump).
+    rep_live_forward_on_boot(mut s)
+    s.hosts = []
+    s.groups = []
+    s.keys = []
+    s.known = []
+    s.snippets = []
+    s.forwards = []
+    s.mismatch_hosts = []
+    s.host_key = RepHostKeyState {}
+    s.host_form = RepHostForm {}
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    s.keychain = RepKeychainState {}
+    s.known_del_ask = ""
+    s.snippet = RepSnippetState {}
+    s.fwd = RepForwardState {}
+    s.ie = RepImportExportState {}
+    s.palette = RepPaletteState {}
+    s.sftp = RepSftpState {}
+    // Live SFTP starts disconnected until the pump attaches to a focused tab.
+    s.sftp.connected = false
+    // Updater UI/runtime starts idle (`liveBoot`: `updater = LiveUpdaterUi{}`).
+    s.updater = RepUpdaterState {}
+    s.fwd_running = []
+    s.toasts = []
+    // `next_toast_id` is deliberately not reset: toast ids stay monotonic across lock/boot so
+    // fading exit ghosts keyed `toast-<id>` never collide with a fresh toast after re-unlock.
+    s.overlay_return = "search-trigger"
+    s.open_menu = ""
+    // liveBoot clears the settings/workspace persistence snapshots (live.cpp:822-823).
+    s.settings_snapshot = ""
+    s.workspace_snapshot = ""
+    // Live settings defaults (state.h:44-56 + liveBoot: theme dark, term 13.5).
+    s.settings = RepSettings {}
+    s.settings.term_px = 13.5
+    // Vault paths/session.
+    s.data_dir = dir.clone()
+    s.vault_id = ""
+    s.dek = [0u8; 32]
+    s.keychain_available = false
+    if !bloodterm.vault.vault_exists(s.data_dir.clone()) {
+        s.mode = .Onboarding
+        return
+    }
+    s.mode = .Locked
+    match (try bloodterm.vault.read_meta(s.data_dir.clone())) {
+        .Ok(meta) => {
+            s.keychain_available = meta.keychain_enabled
+        }
+        .Err(e) => {
+            // C++: "CppTerm couldn't open the local vault: <err>" (brand swapped to BloodTerm).
+            s.locked_err = "BloodTerm couldn't open the local vault: ${rep_vault_error_text(e)}"
+            s.keychain_available = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reload + enter unlocked (`live.cpp:586-602`)
+// ---------------------------------------------------------------------------
+/// Reads the vault's public domain lists into `s` (no secrets). Used after create/unlock.
+fn rep_live_reload(mut s: RepState) needs { std.sys.Fs } {
+    let vs = rep_vault_session(s)
+    let hosts = try {
+        bloodterm.vault.list_hosts_full(vs)?
+    } catch {
+        _ => []
+    }
+    let groups = try {
+        bloodterm.vault.list_groups(vs)?
+    } catch {
+        _ => []
+    }
+    let keys = try {
+        bloodterm.vault.list_keys(vs)?
+    } catch {
+        _ => []
+    }
+    let known = try {
+        bloodterm.vault.list_known_hosts(vs)?
+    } catch {
+        _ => []
+    }
+    let snippets = try {
+        bloodterm.vault.list_snippets(vs)?
+    } catch {
+        _ => []
+    }
+    let forwards = try {
+        bloodterm.vault.list_forwards(vs)?
+    } catch {
+        _ => []
+    }
+    s.hosts = hosts
+    s.groups = groups
+    s.keys = keys
+    s.known = known
+    s.snippets = snippets
+    s.forwards = forwards
+}
+
+/// `afterEnterUnlocked` (`live.cpp:576-592`) for the replica: load stored settings
+/// (`app.settings.v1`, before anything reads them), reload vault data, sync `keychain_available`
+/// from vault metadata, enter Unlocked at the Terminal view, then restore the saved workspace
+/// (`workspace.json`; Disconnected tabs, never auto-connects) now that hosts are loaded.
+fn rep_live_enter_unlocked(mut s: RepState) needs { std.sys.Fs } {
+    let dir = s.data_dir.clone()
+    rep_settings_load(mut s, dir.clone())
+    rep_live_reload(mut s)
+    match (try bloodterm.vault.read_meta(dir.clone())) {
+        .Ok(meta) => {
+            s.keychain_available = meta.keychain_enabled
+        }
+        .Err(_) => ()
+    }
+    s.mode = .Unlocked
+    s.overlay = .None
+    s.view = .Terminal
+    s.sidebar_collapsed = false
+    s.files_dock = false
+    rep_workspace_restore(mut s, dir)
+    // Updater `afterEnterUnlocked` hook (live.cpp:589-593): the next `rep_update` pump runs
+    // confirm-healthy once and arms the throttled automatic check.
+    s.updater.unlock_pending = true
+    s.updater.auto_check_armed = false
+}
+
+// ---------------------------------------------------------------------------
+// Auth actions (`live.cpp:850-930`)
+// ---------------------------------------------------------------------------
+/// Onboarding submit on the live backend (`liveCreateVault`): caller already validated >= 10
+/// codepoints and matching confirm. Creates the vault, optionally enables Windows device unlock
+/// (`onb_remember`), reloads data, enters Unlocked and toasts. Exact copy:
+/// - create failure → `onb_pw_err = "Couldn't create the vault: <mapped error>"`
+/// - device-unlock failure → Info toast
+///   `"Vault created, but Windows unlock couldn't be enabled: <mapped error>"`
+/// - success → Success toast `"Local vault created — welcome to BloodTerm"`.
+fn rep_live_submit_onboarding(mut s: RepState) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let dir = s.data_dir.clone()
+    let pw = s.onb_pw.clone()
+    match (try bloodterm.vault.create_vault(dir.clone(), pw.clone())) {
+        .Ok(res) => {
+            s.vault_id = res.vault_id.clone()
+            s.dek = res.dek
+            res.close()
+        }
+        .Err(e) => {
+            s.onb_pw_err = "Couldn't create the vault: ${rep_vault_error_text(e)}"
+            return
+        }
+    }
+    if s.onb_remember {
+        match (try bloodterm.vault.enable_keychain(dir.clone(), pw.clone())) {
+            .Ok(_) => {
+                s.keychain_available = true
+            }
+            .Err(e) => {
+                rep_push_toast(
+                    mut s,
+                    REP_TOAST_INFO,
+                    "Vault created, but Windows unlock couldn't be enabled: ${rep_vault_error_text(e)}",
+                )
+            }
+        }
+    }
+    // onboarding = OnboardingState{}
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    rep_live_enter_unlocked(mut s)
+    // Persist live default settings + workspace (`liveCreateVault`, live.cpp:902-906: clear the
+    // settings snapshot, then save both).
+    s.settings_snapshot = ""
+    let dir = s.data_dir.clone()
+    rep_settings_save(mut s, dir.clone())
+    rep_workspace_save(mut s, dir)
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Local vault created — welcome to BloodTerm")
+}
+
+/// Locked unlock with the master password (`liveDispatch` "locked-unlock"): empty password →
+/// "Enter your master password."; wrong password → "That password doesn't match this vault. Check
+/// it and try again." and clears the field; success → reload data, enter Unlocked, toast
+/// "Vault unlocked".
+fn rep_live_submit_unlock(mut s: RepState) needs { std.sys.Fs } {
+    if s.locked_pw.is_empty() {
+        s.locked_err = "Enter your master password."
+        return
+    }
+    let dir = s.data_dir.clone()
+    let pw = s.locked_pw.clone()
+    match (try bloodterm.vault.unlock_vault(dir, pw)) {
+        .Ok(res) => {
+            s.vault_id = res.vault_id.clone()
+            s.dek = res.dek
+            res.close()
+        }
+        .Err(_) => {
+            s.locked_err = "That password doesn't match this vault. Check it and try again."
+            s.locked_pw = ""
+            return
+        }
+    }
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    rep_live_enter_unlocked(mut s)
+    rep_push_toast(mut s, REP_TOAST_SUCCESS, "Vault unlocked")
+}
+
+/// Device unlock (`liveUnlockWithDevice`): `unlock_with_device(dir)`; failure → "Windows couldn't
+/// unlock the vault. Enter your master password."; success → reload data, enter Unlocked, toast
+/// "Vault unlocked".
+fn rep_live_unlock_device(mut s: RepState) needs { std.sys.Fs, bloodterm.WinSys } {
+    match (try bloodterm.vault.unlock_with_device(s.data_dir.clone())) {
+        .Ok(res) => {
+            s.vault_id = res.vault_id.clone()
+            s.dek = res.dek
+            res.close()
+            s.keychain_available = true
+            s.locked_pw = ""
+            s.locked_err = ""
+            s.locked_show = false
+            rep_live_enter_unlocked(mut s)
+            rep_push_toast(mut s, REP_TOAST_SUCCESS, "Vault unlocked")
+        }
+        .Err(_) => {
+            s.locked_err = "Windows couldn't unlock the vault. Enter your master password."
+        }
+    }
+}
+
+/// Explicit lock (`liveLock` → `enterLocked(explicit=true)`): removes the Windows device-unlock
+/// credential/metadata (`disable_keychain`; only needed when it was enabled), clears sessions,
+/// overlays, forward runs, SFTP and auth state, wipes the vault session and enters Locked with
+/// `locked_err = ""`. Live always disconnects tabs regardless of `settings.lock_disconnects`.
+fn rep_live_lock_vault(mut s: RepState) needs { std.sys.Clock, std.sys.Fs, bloodterm.WinSys } {
+    rep_live_enter_locked(mut s, true)
+}
+
+/// Auto-lock used by the updater restart path (`beginUpdaterRestart` → `enterLocked(app, false,
+/// "")`): identical cleanup to an explicit lock, but the Windows device-unlock credential is
+/// kept (`disable_keychain` is not called and `keychain_available` stays true) so the locked
+/// screen can still unlock with the device after a failed restart.
+fn rep_live_lock_for_restart(mut s: RepState) needs { std.sys.Clock, std.sys.Fs, bloodterm.WinSys } {
+    rep_live_enter_locked(mut s, false)
+}
+
+fn rep_live_enter_locked(mut s: RepState, explicit_lock: bool) needs { std.sys.Clock, std.sys.Fs, bloodterm.WinSys } {
+    if explicit_lock {
+        if s.keychain_available {
+            let dir = s.data_dir.clone()
+            let vid = s.vault_id.clone()
+            let _ = try {
+                bloodterm.vault.disable_keychain(dir, vid)?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        }
+        s.keychain_available = false
+    }
+    s.vault_id = ""
+    s.dek = [0u8; 32]
+    // Drop live SSH sessions/connects: sessions move to the deferred-close queue (closed by
+    // `rep_live_reap` right after this command) and queued connects are cancelled.
+    rep_live_shutdown(mut s)
+    s.overlay = .None
+    s.mode = .Locked
+    s.locked_pw = ""
+    s.locked_err = ""
+    s.locked_show = false
+    s.onb_pw = ""
+    s.onb_pw2 = ""
+    s.onb_remember = true
+    s.onb_show = false
+    s.onb_pw_err = ""
+    s.onb_confirm_err = ""
+    s.host_key = RepHostKeyState {}
+    s.host_form = RepHostForm {}
+    s.keychain = RepKeychainState {}
+    s.snippet = RepSnippetState {}
+    s.fwd = RepForwardState {}
+    s.ie = RepImportExportState {}
+    s.palette = RepPaletteState {}
+    s.known_del_ask = ""
+    s.tabs = []
+    s.active_tab = -1i64
+    s.split_tab = -1i64
+    s.focused_terminal = 0u64
+    s.focus_pane = 0u8
+    s.files_dock = false
+    s.view = .Terminal
+    s.fwd_running = []
+    s.sftp = RepSftpState {}
+    s.sftp.connected = false
+    // Detach the live SFTP session; the pump closes its socket on the next tick (no Net here).
+    rep_live_sftp_on_lock(mut s)
+    // Flag live forward listeners/tunnels for cleanup by the next pump (no Net here).
+    rep_live_forward_on_lock(mut s)
+    // Updater (`enterLocked`, live.cpp:623-634): drop transient work on lock and keep a
+    // Ready/Available result for the next unlock.
+    s.updater.running = false
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.open_url_pending = false
+    s.updater.unlock_pending = false
+    s.updater.auto_check_armed = false
+    if s.updater.phase == REP_UPD_CHECKING || s.updater.phase == REP_UPD_DOWNLOADING {
+        s.updater.phase = REP_UPD_IDLE
+        s.updater.message = ""
+        s.updater.detail = ""
+    }
+    if s.updater.phase != REP_UPD_AVAILABLE {
+        s.updater.candidate = Option.None
+    }
+    s.updater.restart_confirm = false
+    s.updater.pending_sessions = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Persistence after dispatch (`persistAfterDispatch` subset, live.cpp:2701-2704)
+// ---------------------------------------------------------------------------
+/// After every live command while Unlocked: save settings when their encoded JSON differs from
+/// `s.settings_snapshot`, then persist the workspace when its JSON differs from
+/// `s.workspace_snapshot` (`live.cpp:506-514, 566-574`). Skipped in demo and while locked/on
+/// boarding so a lock never overwrites the stored workspace with empty tabs.
+fn rep_live_persist(mut s: RepState) needs { std.sys.Clock, std.sys.Fs } {
+    if s.demo || !(s.mode is .Unlocked) {
+        return
+    }
+    let dir = s.data_dir.clone()
+    rep_settings_save(mut s, dir.clone())
+    rep_workspace_save(mut s, dir)
+}

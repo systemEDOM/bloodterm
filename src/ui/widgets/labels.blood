@@ -1,0 +1,84 @@
+/// Replica shared widgets — labels (split from `widgets.blood`; mirrors CppTerm `src/ui/ui.cpp`):
+/// single-line text boxes (natural or fixed width, engine ellipsis) and per-line wrapped text
+/// composed from separately aligned line nodes.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Labels (single-line fixed width / natural width, wrapped fixed width)
+// ---------------------------------------------------------------------------
+
+/// Single-line text with natural width (hug); parent row/col centring handles middle alignment.
+pub fn rep_label_hug<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, color: ui.Color, align: ui.TextAlign) {
+    v.text_box(
+        key,
+        text,
+        ui.Sizing.Hug,
+        ui.Sizing.Hug,
+        v.style(rep_text_style(font, color, align)),
+    )
+}
+
+/// Single-line text in a fixed-width box (left / center / right aligned inside it; ellipsis when
+/// the engine finds the text wider than the box).
+pub fn rep_label_w<M>(
+    mut v: ui.View<M>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+) {
+    v.text_box(
+        key,
+        text,
+        ui.Sizing.Fixed { pt: w },
+        ui.Sizing.Hug,
+        v.style(rep_text_style(font, color, align)),
+    )
+}
+
+/// Fixed-width word-wrapped text (height hugs the wrapped line count; centre lines via `align`).
+pub fn rep_label_wrap<M>(
+    mut v: ui.View<M>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+) {
+    v.text_box(
+        key,
+        text,
+        ui.Sizing.Fixed { pt: w },
+        ui.Sizing.Hug,
+        v.style(rep_text_style(font, color, align)),
+    )
+}
+
+/// Wrapped text emitted as one single-line box per wrapped line (`lines` from
+/// `rep_wrap_split`), each aligned on its own. The engine's wrapped single-run path draws every
+/// line left-aligned regardless of `text_align`, so centred wrapped copy is composed from
+/// separately aligned line nodes.
+pub fn rep_text_lines<M>(
+    mut v: ui.View<M>,
+    key: str,
+    lines: Vec<str>,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+) {
+    let st = v.style(rep_text_style(font, color, align))
+    let total_h = lines.len().to_f32() * rep_line_pitch(font)
+    v.col(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(total_h),
+        gap: 0.0,
+    }) { mut v =>
+        for i in 0..lines.len() {
+            v.text_box("ln${i}", lines[i].clone(), ui.Sizing.Fixed { pt: w }, ui.Sizing.Hug, st)
+        }
+    }
+}

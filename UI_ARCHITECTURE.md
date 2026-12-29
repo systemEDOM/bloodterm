@@ -1,0 +1,484 @@
+# BloodTerm UI architecture
+
+BloodTerm is a **single app**: the CppTerm-style replica, ported to Blood in `src/app/` + `src/ui/`
+on top of the official Blood `ui` / `ui.app` Runner. `src/main.blood` always calls `run_rep(args)` —
+there is no second app path and the old `src/legacy/` tree has been deleted.
+
+The app has one `ui.View<M>` tree per frame. There is one UI thread, no worker threads, and no
+virtual DOM: `Runner.next(state, shell, draw, update)` calls `draw_rep_main(w, s, mut v)` to build
+the tree from the current state, then routes events back as `RepMsg`. All live networking
+(SSH/SFTP/tunnels/updater) runs synchronously inside `rep_update`, driven by `.Cmd`, `.Tick` and
+`.Housekeep` timers; views never do I/O.
+
+## Layers
+
+```text
+src/main.blood  win_prepare_env(); register_fonts(); run_rep(args)
+  -> Runner<ui.app.Main, RepMsg>  ->  src/app + src/ui  (single app, live by default)
+
+src/app/  (application, namespace bloodterm)
+  args.blood     CLI flags, live/demo selection, rep_shell WindowSpec
+  window.blood   run_rep + rep_update (dispatch, live pumps, housekeeping, titlebar, persist)
+  state.blood    RepState, RepMsg, RepMode/RepOverlay/RepView, settings, forms, live runtime types
+  actions/       auth, tabs, commands (rep_cmd / rep_edit / rep_cmd_shortcut), shortcut tests
+  demo/          data, scenes (33), terminal_model
+  live/          live (vault boot/auth/lock), ssh, sftp, forward, updater, settings, workspace
+  overlays/      host_editor, keychain, known_hosts, host_key, snippets, forwarding,
+                 import_export (live .bloodterm export), palette, common
+  sftp/          paths, transfers, inline, drag, commands (demo + live hooks)
+  owns ALL mutation, I/O, vault calls, persistence, sockets, updater work
+
+        │ RepState (read-only in views)         ▲ RepMsg (Cmd / Edit / TermInput / Tick /
+        ▼                                       │        Housekeep / WinSize / Quit)
+
+src/ui/  (presentation, namespace bloodterm; theme.blood = bloodterm.theme)
+  root.blood      draw order: auth | shell, modal overlay wrapper rep-ov-host, toast layer rep-toast-layer
+  theme.blood     Blood Charcoal tokens + Blood Dark terminal palette
+  motion.blood    TOUCH / PRESENCE / RISE / GLIDE spring tokens (fade_exit ghosts)
+  gfx.blood       sRGB flattening, styles, spacers, text measure/wrap
+  icons.blood     44 CppTerm icons + brand mark (SVG path interpreter)
+  toasts.blood    bottom-right toast stack
+  widgets/        buttons, chips, dialog, fields, form, kbd, labels, note, progress,
+                  segmented, switches, textarea, toast
+  shell/          view (global shortcuts), sidebar, tab_strip, content, launcher, host_list,
+                  status_bar, helpers, update_strip, update_confirm
+  auth/           screens, blocks, brand, helpers
+  sftp/           view, pane, queue (incl. drag ghost), inline_bar, header_toolbar, common
+  terminal/       status (Connecting / live status / surface root), demo_surface,
+                  live_surface (vt grid + TermInput), helpers
+  overlays/       scrim, settings (incl. Updates card), palette, known_hosts, split_menu +
+                  host_editor/, keychain/, snippets/, forwarding/, import_export/, host_key/
+
+libraries + platform (no UI imports)
+  model/     bloodterm.model    domain types, ids, validation, settings
+  crypto/    bloodterm.crypto   HChaCha20, XChaCha20-Poly1305 seal, tests
+  vault/     bloodterm.vault    SQLite store, hosts/groups/keys/known_hosts/snippets/forwards,
+                                keychain, keygen (Ed25519), export/ (envelope, session build)
+  ssh/       bloodterm.ssh      SSH-2 + SFTP client, RFC 4254 direct-tcpip tunnel (tunnel.blood),
+                                module tests
+  updater/   bloodterm.updater  version, text, meta, verify, transport, state, stage, errors + tests
+  platform/  win.blood (WinSys FFI + wrappers), clipboard.blood
+```
+
+| Folder | `.blood` files | Lines | Role |
+|---|---:|---:|---|
+| `src/app/` | 56 | 24,245 | state, commands, demo/live/overlay/SFTP/live SSH/SFTP/forward/updater logic |
+| `src/ui/` | 73 | 20,071 | widgets, shell, auth, SFTP, terminal (demo + live), overlays, theme, motion |
+| `src/updater/` | 15 | 5,078 | self-updater core (version, text, meta, verify, transport, state, stage, errors) + 6 test files |
+| `src/vault/` | 22 | 4,839 | encrypted vault, keychain, keygen, export |
+| `src/ssh/` | 12 | 3,554 | SSH-2/SFTP client, `direct-tcpip` tunnel, module tests |
+| `src/crypto/` | 4 | 552 | seals, KDF wrappers, AAD, base64 |
+| `src/model/` | 4 | 512 | domain types/validation |
+| `src/platform/` | 2 | 785 | pure-Blood Win32 FFI + clipboard helpers |
+| `src/main.blood` | 1 | 35 | entry, fonts, `run_rep` |
+| **Total** | **189** | **59,671** | line counts include tests |
+
+Namespaces:
+
+- **flat `bloodterm`** — `src/main.blood`, all of `src/app/`, all of `src/ui/` except the theme
+  module, `src/platform/`.
+- **`bloodterm.theme`** — `src/ui/theme.blood` (the palette module).
+- **`bloodterm.model`**, **`bloodterm.crypto`**, **`bloodterm.vault`**, **`bloodterm.ssh`**,
+  **`bloodterm.updater`** — libraries. All are wired into the app: model/vault/crypto for storage
+  and auth, ssh for live SSH/SFTP/tunnels, updater for the release contract and staged updates.
+
+Tests are sibling `*_tests.blood` files inside the owning folder plus `src/ssh/tests.blood`,
+`src/ssh/sftp_tests.blood` and `src/ssh/tunnel_tests.blood` — **43 test files, 195 tests**
+(41 of them in `src/updater/`).
+
+## How the app renders and updates
+
+The replica follows CppTerm's immediate-mode structure rather than a separate view-model layer:
+
+```blood
+fn draw_rep_main(_w: ui.app.Main, s: RepState, mut v: ui.View<RepMsg>)   // src/ui/root.blood
+fn rep_shell_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>) // src/ui/shell/view.blood
+```
+
+1. **Views read state directly and emit messages.** A view is
+   `fn rep_x_view(s: RepState, t: theme.Palette, mut v: ui.View<RepMsg>)` (or a sub-part taking the
+   fields it needs). It must not mutate `RepState`, call vault/SSH/SFTP/FS/clock APIs, or add
+   `needs` clauses for I/O. It reports user intent through `RepMsg`:
+   - `.Cmd(id)` — a string command id attached to a node (`v.button("rep-x", id)` and friends);
+     handlers live in `src/app/`.
+   - `.Edit(field, value)` — text input changes (`rep_edit` in `src/app/actions/commands.blood`);
+     handlers in `src/app/` update the matching state field.
+   - `.TermInput(text)` — raw keyboard/IME text captured by the focused live terminal surface
+     (UTF-8 bytes as `str`), routed to the focused pane's live tab by `rep_live_send_input`.
+   - `.Tick` — 16 ms timer while live work, demo SFTP transfers or snapshots need ticking.
+   - `.Housekeep` — 500 ms live timer: toast TTL sweep + minimize poll (working-set trim) + re-arm.
+   - `.WinSize(w, h)`, `.Quit` — runtime messages handled in `src/app/window.blood`.
+2. **The app layer owns all mutation and I/O.** `rep_update` (`src/app/window.blood`) runs:
+   titlebar apply on first frame, live wall-clock update (`s.now_ms = rep_now_ms()` for live runs),
+   then the message dispatch; after `.Cmd` / `.Tick` / `.WinSize` on live non-snap runs it calls
+   the non-blocking pumps in order — `rep_live_prepare`, `rep_live_reap`, `rep_live_sync_sizes`,
+   `rep_live_sftp_pump(s, do_io)`, `rep_live_forward_pump(s, do_io)` — then arms the tick timers
+   (`rep_live_arm_tick`, `rep_live_sftp_arm_tick`, `rep_live_forward_arm_tick`) and the
+   housekeeping timer (`rep_hk_arm`). After every message it runs `rep_upd_pump` (when not
+   snapshotting) and `rep_live_persist` (settings + workspace snapshots while unlocked). `needs`
+   declarations for `std.sys.*` / `WinSys` belong here, not in `src/ui/`.
+3. **Demo vs live is a backend switch inside the app layer.** `RepState.demo` is chosen before the
+   window opens (`src/app/args.blood`): **live is the default** — no arguments, `--replica-live` /
+   `--live` (compatibility no-ops), and `--snap` / `--headless-render` without a demo flag all boot
+   the live vault (`rep_live_boot` in `src/app/live/live.blood`). Demo is selected only by
+   `--scene NAME` (applies that scene), `--demo`, or `--replica` (both default demo workspace); a
+   scene wins over the other demo flags. Demo scenes never arm live timers, pumps, sockets or the
+   updater. Views branch on backend only for the few copy/affordance differences the reference has
+   (e.g. subtitle text, live-only error strips). Live persistence (`rep_live_persist`) runs after
+   every update while unlocked and is skipped for demo.
+4. **Node ids are the UI contract.** Command strings (`host-editor:save`, `keychain:remove-confirm`,
+   `sftp:drag-end:1`, `settings-reduce-motion`, `settings-update-now`, `update:restart`, ...) are
+   shared between `src/ui/` and `src/app/`. `*_tests.blood` command tests call `rep_cmd`/`rep_edit`
+   on those ids, so a renamed id breaks a test instead of silently doing nothing. Unhandled ids are
+   ignored (e.g. the removed `settings-theme:*` / `toggle-theme`).
+5. **Overlay draw order** is fixed in `src/ui/root.blood`: auth screen or shell (sidebar, tab strip,
+   content, live update strip, status bar) → one active overlay inside the modal wrapper
+   `rep-ov-host` (`overlay: true, blocks_input: true`) → toast layer `rep-toast-layer` on top.
+   Overlay modules split into `scrim` (shared `rep_ov_scrim`), a view root, and per-panel files;
+   their app handlers live under `src/app/overlays/`.
+6. **Colours are pre-composited before they reach the engine.** Blood's renderer blends straight
+   alpha in linear RGB while the CppTerm snapshots were authored with sRGB compositing, so
+   translucent tokens are flattened over the known opaque backdrop with `gfx.blood`
+   (`rep_flat`/`rep_over`) instead of being passed raw. `src/ui/theme.blood` notes this at the top;
+   widgets take a `back` colour for that reason. Text values are already formatted/masked by the app
+   or by pure helpers before painting; no backend work in views.
+
+Rules for new UI work:
+
+- Keep views read-only over `RepState`; put any new state field in `src/app/state.blood`, any new
+  command/edit handler in `src/app/` (`actions/`, `overlays/`, `sftp/`, `live/`), and a sibling
+  `*_tests.blood` test for logic.
+- Put reusable controls in `src/ui/widgets/` (mirroring CppTerm paint tables) rather than
+  one-off styling; use `theme.blood` tokens, not raw hex in views. There is no `ui.kit` UI usage in
+  `src/`; the replica draws its own widgets on official `ui` primitives.
+- Icons go through `src/ui/icons.blood` (SVG path subset, 24x24 viewBox); don't add image assets for
+  glyphs.
+- New overlays need: `RepOverlay` variant + state struct (`state.blood`), handler file
+  (`app/overlays/<name>.blood`), view folder (`ui/overlays/<name>/` + scrim use), a scene fixture if
+  relevant (`app/demo/scenes.blood`/`data.blood`), and tests.
+- Motion: use `src/ui/motion.blood` tokens with engine-native `Style` fields (`fade_enter`,
+  `enter_dy`, `transition`, `fade_exit`, `View.spring`); never add app timer chains for animation.
+- Live work runs in the app layer from `.Cmd`/`.Tick` handlers with `needs` clauses; set up state in
+  the cheap `.Cmd` pass and do blocking work in the `.Tick` pump so the UI paints the pending state
+  first. Follow the `live_*` tick-guard pattern (`live_tick_armed`, `sftp_tick_armed`,
+  `live_sftp.pending_tab_id`, `live_forward.intents`) when adding runtime work.
+
+## Live runtime modules (`src/app/live/`)
+
+### SSH runtime — `ssh.blood` + `src/ui/terminal/live_surface.blood`
+
+State in `RepState` (`state.blood`):
+
+- `RepLiveSession { tab_id, conn: bloodterm.ssh.SshConn, term: vt.Terminal }` — one live SSH shell
+  + vt emulator per tab. Stored in `live_sessions`.
+- `RepLiveOpen { tab_id, new_tab }` — an open/quick-connect request queued by `rep_live_open_host` /
+  `rep_live_quick_connect` (handlers cannot read the vault directly: no `Fs` there); drained by
+  `rep_live_prepare` against the vault to resolve auth. Stored in `live_opens`.
+- `RepPendingConnect { tab_id, auth, password, private_key, passphrase }` — resolved auth waiting
+  for the next non-snap `.Tick` (`connect_shell`), in `live_pending`.
+- `live_closing` — sessions whose tabs closed/locked; their sockets are reaped by `rep_live_reap`.
+- `RepHostKeyState` gained live fields: `public_key`, `hostname`, `port`, `username`, `tab_id` for
+  TOFU/mismatch trust/replace and ephemeral quick connect.
+
+Functions: `rep_live_open_host`, `rep_live_reconnect_tab`, `rep_live_retry_tab`,
+`rep_live_quick_connect`, `rep_live_prepare` (vault auth resolution, `Fs`),
+`rep_live_hostkey_unknown` / `rep_live_hostkey_mismatch`, `rep_live_connect_failed`,
+`rep_live_remember_host_key` (persist via `vault.remember_host_key`), `rep_live_pump` (deferred
+connects + poll/feed vt + cleanup), `rep_live_sync_sizes`, `rep_live_reap`,
+`rep_live_send_input`, `rep_live_forget_tab`, `rep_live_shutdown`.
+
+- Connection: dial capped 2 s, handshake 2.8 s; vault auth supports password (`host_password`) and
+  unencrypted Ed25519 key (`key_private_material`); `.Agent` shows `"SSH agent authentication is not
+  available in this build yet."`. Missing password/key toasts.
+- View: `src/ui/terminal/live_surface.blood` (`rep_live_surface`) paints the `vt` grid (colors, bold,
+  cursor) inside `terminal/status.blood`; `View.on_input` captures keys/text while the terminal has
+  focus and emits `.TermInput`. Keys: text, Enter/Backspace/Tab/Esc/arrows/Home/End/PageUp/Down/
+  Delete/F1–F12, Ctrl+letter. Resize is synced to the pane (`rep_live_sync_sizes`).
+- Limits: no scrollback/wheel/mouse reporting/selection/copy/right-click, no Ctrl+V paste;
+  wide/grapheme glyphs approximate; focus requires a click on the terminal (no auto-focus); sockets
+  close on tab close/lock, not explicitly on window quit.
+
+### SFTP runtime — `sftp.blood`
+
+State:
+
+- `RepLiveSftp { tab_id, host_id, client: bloodterm.ssh.SftpClient, pending_tab_id, local_ops,
+  remote_ops, local_ready, local_listed, remote_listed, want_local_list, want_remote_list,
+  failed_valid, failed_tab }` — stored as `s.live_sftp`. Defaults are all empty so demo scenes are
+  untouched.
+- `RepLiveSftpOp { kind (MKDIR/RENAME/DELETE), side (LOCAL/REMOTE), dir, name, from, is_dir }` —
+  deferred mutations queued by the no-effects SFTP command handlers; local ops run in the cheap pump
+  pass (`Fs` only), remote ops wait for the attached SFTP client on `.Tick`.
+- `RepTransfer` gained `live`, `src_path`, `dest_dir` (demo rows keep `live: false`; the demo tick
+  skips live rows and the live pump executes them).
+
+Functions: `rep_live_sftp_pump(mut s, do_io)`, `_ensure_local_path`, `_resolve_auth`,
+`_process_connect`, `_sync_target`, `_process_local`, `_process_remote`, `_process_transfer`,
+`_close_client`, `_close_idle`, `_detach`, `_forget_tab`, `_on_lock`, `_drop_dead_client`,
+`_connect_failed`, `_fail_remote_ops`, `_fail_active_transfers`, `_wants_tick`,
+`_sftp_arm_tick`.
+
+- Attaches to the focused live tab's host (`sftp_connect`), local Windows drive segments + remote
+  POSIX, listings cached in `sftp.local_dirs` / `remote_dirs`, navigate/breadcrumbs/refresh,
+  mkdir/rename/delete both sides via intents.
+- Uploads go to a `.part` file then rename (cleanup on failure); downloads use `sftp_download`; one
+  transfer per tick; cancellable while queued; error strip under the toolbar (live non-demo only).
+- Detaches on hide/tab close/lock/boot/focus change, kept until active transfers finish. Ephemeral
+  quick-connect tabs show `"Open a host session before browsing files."`; folder transfer unsupported
+  (`"Folder transfer isn't supported yet."`).
+
+### Local forwarding runtime — `forward.blood` + `src/ssh/tunnel.blood`
+
+`src/ssh/tunnel.blood` (`bloodterm.ssh`): `TunnelConn`, `tunnel_conn_new`,
+`build_direct_tcpip_open`, `apply_open_confirmation`, `open_failure_reason_text`,
+`open_failure_error`, `open_direct_tcpip`, `open_tunnel` (`connect_auth` + RFC 4254 `direct-tcpip`
+`CHANNEL_OPEN`), `tcp_listener_listen` / `tcp_listener_accept` / `tcp_listener_port`,
+`tunnel_io_retry`, `tunnel_trim_sent`, `tunnel_pump` relay, `tunnel_close`. The
+`src/ssh/runtime.blood` reply to incoming `CHANNEL_OPEN` was fixed to RFC 4254.
+
+State (`s.live_forward`):
+
+- `RepLiveForward { rules: Vec<RepLiveFwdRule>, tunnels: Vec<RepLiveFwdTunnel>,
+  intents: Vec<RepLiveFwdIntent>, auto_blocked, auto_failed, closing }`.
+- `RepLiveFwdIntent { kind (START/STOP/RECONCILE), rule_id, quiet }` — queued by command handlers
+  and drained by the pump.
+- `RepLiveFwdRule { id, host_id, bind_host, bind_port, target_host, target_port, listener, err_at_ns }`
+  — one bound local listener mirroring `s.fwd_running`.
+- `RepLiveFwdTunnel { rule_id, conn: TunnelConn }` — one active relayed connection.
+
+Functions: `rep_live_forward_pump(mut s, do_io)`, `_intent_start` / `_intent_stop` /
+`_intent_reconcile`, `_start_rule`, `_stop_rule`, `_drop_rule`, `_close_tunnels`, `_close_all`,
+`_sync_hosts`, `_accept`, `_open_client`, `_relay`, `_report_error`, `_on_lock`, `_on_boot`,
+`_wants_tick`, `_forward_arm_tick`.
+
+- Wired into `rep_update` `.Cmd` / `.Tick` / `.WinSize`: `fwd:start:<id>` toggles start/stop,
+  `fwd:stop:<id>` stops. Only `.Local` rules run; `.Remote`/`.Dynamic` info toast `"Only local (-L)
+  forwarding is available in this build."`. Requires the host connected
+  (`"Connect to <label> first to start this forward."`).
+- Bind toast `"Forward started: <route>"`, stop `"Forward stopped: <route>"`, errors
+  `"Couldn't start <name>: …"`. Accepted clients capped 1/tick → blocking `open_tunnel` →
+  `tunnel_pump` relay; per-connection errors toast `"Couldn't forward to host:port: …"` rate-limited
+  to 3 s (`err_at_ns`).
+- Auto-start rules start on host connect, stop on disconnect, latch `auto_blocked` (user stop) /
+  `auto_failed` (bind/auth failure), reset on disconnect/edit/toggle. Edits reconcile; deletes queue
+  a quiet stop; lock/boot close all listeners/tunnels. Limits: per-connection login blocks the tick
+  (dial 2 s / handshake 2.8 s), no multiplexing, no `-R`/`-D`, EOF closes both directions.
+
+### Updater runtime — `updater.blood` + `src/updater/*`
+
+Core (`bloodterm.updater`): `version.blood`, `text.blood`, `meta.blood`, `verify.blood`,
+`transport.blood`, `state.blood`, `stage.blood`, `errors.blood`, `updater.blood` (contract constants
+and limits: `APP_VERSION` `0.2.1`, `REPO_SLUG` `systemEDOM/bloodterm`, API/download/HTML URL
+prefixes, `SHA256SUMS.txt` + `.sig`, payload naming, embedded pubkey, `updater-state.json`, 24 h
+throttle, 2 MiB API / 256 KiB manifest / 4 KiB notes / 256 MiB payload caps, 10 s connect, 60 s
+metadata, 600 s payload, 24 h check interval, `UNCONFIRMED_LAUNCH_LIMIT = 2`) plus 6 test files.
+
+State (`s.updater`, `RepUpdaterState` in `state.blood`): `phase` (`REP_UPD_IDLE` / `CHECKING` /
+`UP_TO_DATE` / `AVAILABLE` / `DOWNLOADING` / `READY` / `MANUAL` / `ERROR`), `version`, `message`,
+`detail`, `notes`, `html_url`, `strip_dismissed`, `restart_confirm`, `pending_sessions`,
+`candidate: Option<Candidate>`, `pending_op` (`NONE` / `CHECK_AUTO` / `CHECK_MANUAL` / `DOWNLOAD` /
+`RESTART`), `running`, `open_url_pending`, `exe_path`, `unlock_pending`, `auto_check_armed`,
+`disabled`. All defaults are idle so demo scenes and snapshots never touch the updater.
+
+App runtime (`src/app/live/updater.blood`):
+
+- `rep_upd_configure` latches `disabled` from `BLOODTERM_NO_UPDATER` (legacy `CPPTERM_NO_UPDATER`
+  fallback) and non-interactive args (`--snap`, `--headless-render`, `--frames`, `--list-scenes`,
+  `--scene`, `--demo`, `--replica`); `rep_upd_startup` runs the staged apply/relaunch step in
+  `run_rep` (live interactive only).
+- After unlock, `confirm_healthy` runs and a throttled auto-check is scheduled via a 1.5 s deferred
+  `.Cmd("updater:auto-check")`. Commands enqueue an operation and arm `.Cmd("updater:op")`; the
+  `rep_update` pump (`rep_upd_pump`) paints the phase first, then runs the blocking core call
+  (sync system `curl.exe` via `std.sys.Process`; UI blocks for the duration: normal check < 2 s,
+  metadata cap 60 s, payload cap 600 s).
+- Deferred updater commands `updater:op` / `updater:auto-check` run through the same `rep_update`
+  dispatch; `RepMsg.Housekeep` stays the 500 ms housekeeping timer (toast sweep + minimize poll)
+  and is independent of the updater.
+
+Update UI:
+
+- **Settings → Updates card** (`src/ui/overlays/settings.blood`, pure `rep_upd_card` in
+  `app/live/updater.blood`): title/detail, primary button (`settings-update-now`,
+  `settings-update-download`, `settings-update-restart`, `settings-update-github`), optional notes
+  button (`settings-update-notes`) + notes preview, plus the existing update switches
+  (`check_updates_on_startup`, `auto_download_updates`). The About label shows
+  `v${bloodterm.updater.APP_VERSION}`; `REP_SET_VERSION` in the same file is the Settings card
+  version constant.
+- **Update strip** (`src/ui/shell/update_strip.blood`): 32 px full-width bar rendered between the
+  shell body and the status bar only while live, unlocked, `overlay is .None`, `phase == Ready` and
+  not dismissed (`rep_upd_strip_visible` / `rep_upd_strip_h`). Shows `Update vX.Y.Z ready` and the
+  buttons `Release notes` (`update:notes`), `Later` (`update:later`), `Restart now`
+  (`update:restart`).
+- **Restart confirm** (`src/ui/shell/update_confirm.blood`): modal shown when a restart is requested
+  with live sessions open; `update-confirm-restart` / `update-confirm-cancel`, with the scrim
+  cancelling. Restart is blocked by active SFTP transfers or a running updater op
+  (`rep_upd_restart_blocked`). Confirming auto-locks the vault keeping the device credential and
+  relaunches. `update:later` hides the strip for the session.
+
+## Input and shortcuts
+
+Global bindings live in `rep_shell_shortcut_keys` (`src/ui/shell/view.blood`), attached to the shell
+root only while the vault is unlocked and `overlay is .None`:
+
+| Binding | Command id | Action |
+|---|---|---|
+| `Cmd/Ctrl+K` | `search-trigger` | Palette (focuses query via `ui.Cmds.focus`) |
+| `Cmd/Ctrl+Shift+N` | `new-host` | New host editor |
+| `Cmd/Ctrl+Shift+L` | `lock-vault` | Lock vault |
+| `Cmd/Ctrl+Shift+S` | `shortcut:files-dock` | Toggle files dock (no tabs → no-op; `rep_cmd_shortcut`) |
+| `Cmd/Ctrl+,` | `tool-settings` | Settings |
+| `Cmd/Ctrl+B` | `shortcut:sidebar` | Toggle sidebar (`rep_cmd_shortcut`) |
+| `Cmd/Ctrl+Tab` | `shortcut:next-tab` | Next tab (`rep_cmd_shortcut`, wraps, >1 tab) |
+| `Cmd/Ctrl+Shift+Tab` | `shortcut:prev-tab` | Previous tab |
+
+- `ui.Mods.cmd` is Command on macOS and Control on Windows/Linux (`ui.engine.mac_mods`), so one
+  table mirrors CppTerm's Qt `command` chords on every host. (Note: `Mods.ctrl` is Win/Super on
+  Windows and is not used for these chords.) Plain text-editing chords (`Cmd/Ctrl+A/C/V/X/Z/Y`) stay
+  with focused fields because `ui.edit_key` claims them before any `View.key` binding. Letter chords
+  arrive lowercase under Cmd/Ctrl on all hosts (`KeyIn.Char`).
+- **Palette**: `Cmd/Ctrl+K` closes it when open; Tab is swallowed; Up/Down move, Enter runs; the
+  query field gets focus through `ui.Cmds.focus`.
+- **Escape**: closes overlays; cancels confirm sub-states (host delete, keychain remove, known-host
+  delete, snippet delete/run, forwarding delete, restart confirm, SFTP inline bar); cancels the
+  host-key prompt. Inside the modal overlay wrapper (`rep-ov-host`, `overlay: true,
+  blocks_input: true`) overlay keys win over base bindings.
+- **Enter**: focused overlay form fields submit (`rep_field_enter`, focus-owned).
+- **Live terminal**: `live_surface.blood` `on_input` consumes keys/text while focused (as C++
+  `liveOnKey` precedes global shortcuts) and emits `.TermInput`; text, Enter/Backspace/Tab/Esc/
+  arrows/Home/End/PageUp/Down/Delete/F1–F12 and Ctrl+letter are forwarded to the SSH channel.
+- A second `View.key` layer for the palette's modal field is scoped to the palette subtree; tests in
+  `src/app/actions/shortcut_tests.blood` and `polish_tests.blood` pin the ids.
+
+## Theme and motion
+
+- **One theme: Blood Charcoal** (`src/ui/theme.blood`). `theme.dark()` is the workspace/dialog
+  palette (`bg #111113`, `text #f4f4f5`, `accent #dc2626`, brand mark `#dc1f3a`); `theme.sidebar()`
+  is the `#0D0D10` frame palette for the sidebar/status bar; `theme.light()` exists only as a
+  transitional alias of `dark()` kept for callers. The terminal canvas uses the official "Blood
+  Dark" palette (`#0F1116` / `#E0E4EB` / cursor `#F0525F`). There is no System/Light appearance,
+  no theme switcher, and no `settings-theme:*` handling.
+- The native title bar is painted dark (`#0D0D10` caption, `#F4F4F5` text, `#27272A` border,
+  immersive dark mode) via `win_apply_titlebar` from `src/app/window.blood`; it is a no-op in
+  headless runs.
+- **Engine-native motion** (`src/ui/motion.blood`): four critically damped spring tokens — TOUCH
+  0.14 s (switch knob, segmented indicator, tab fill, focus bars), PRESENCE 0.17 s (overlay layers,
+  confirm bars, mount fades), RISE 0.20 s (toasts, launcher), GLIDE 0.26 s (`rep-main` FLIP X when
+  the sidebar collapses/expands). `rep_shell` passes `WindowSpec.motion = Instant` when
+  `settings.reduce_motion || snap`, otherwise `Full`; Instant snaps every track/spring/enter/exit
+  fade to its end state (this is also what makes snapshot captures deterministic).
+- Animation roots: only the outermost newly mounted node animates (engine rule), so overlay layers,
+  toast roots and the launcher root own enter tracks; wrapper rows own bar fades; confirm bars rise
+  4 px, overlays rise 6 px, toasts rise 12 px with `fade_exit`.
+- **Exit ghosts**: `m_layer_style` and `m_rise_style` set `fade_exit: true`, so closing overlays,
+  confirm bars and toasts leaves non-interactive fading ghosts; ghosts are disabled under
+  `MotionPref.Instant`/snap.
+- **Timers**: the demo SFTP transfer queue tick (16 ms, armed only while the queue is visible with
+  Active transfers and never when `s.snap`); the live 16 ms tick chain for SSH/SFTP/forward pumps
+  (armed while live work remains, shared guard across the three runtimes); the live 500 ms
+  `.Housekeep` timer (toast TTL sweep against wall-clock `s.now_ms`, minimize poll for
+  `K32EmptyWorkingSet` trim, re-armed while unlocked or while toasts exist, never in demo/snapshot).
+  No motion uses app timer chains.
+- **Toasts**: 3.6 s TTL (`REP_TOAST_TTL_MS`), max 4 visible, swept on live ticks and on
+  `.Housekeep`; `next_toast_id` monotonic across live boot.
+- **SFTP drag ghost**: `sftp/queue.blood` draws a decorative clamped ghost chip (`drag-ghost`) at the
+  pointer position fed by `sftp:drag-begin` / `sftp:drag-move` / `sftp:drag-pos` commands from the
+  panes; it does not hit-test or intercept input.
+
+## Platform layer: pure-Blood Win32 FFI
+
+`src/platform/win.blood` replaces the old C helper files. It declares `extern service WinSys` with
+the exact import list in `package.blood` `ffi.symbols` (**35 entries**) and links `dwmapi`,
+`advapi32`, `user32`, `comdlg32` through `ffi.windows: Link { libs }` (kernel32 implicit). No
+`std.Unsafe`, no `.c`/`.h` sources, no build step for C.
+
+- **`@repr(C)` `CredentialW`** (80 bytes, matching `wincred.h`) is filled/copied via `RtlMoveMemory`
+  / `RtlZeroMemory`; credential blobs are wiped before `CredFree`.
+- **`@repr(C)` `OpenFileNameW`** (152 bytes, matching `<commdlg.h>` with explicit alignment pads) is
+  used by `win_save_file_dialog` for `GetSaveFileNameW`: filter pairs include `*.bloodterm`, default
+  extension `bloodterm`, title `"Save BloodTerm export"`, a 4096-unit UTF-16 buffer, and returns the
+  chosen path (`""` on cancel). The app appends `.bloodterm` when missing.
+- Wrappers used by the app: `win_prepare_env` (sets `BLOOD_UI_CLEARTYPE=0` when unset; maps truthy
+  `BLOODTERM_LOW_MEMORY` to `BLOOD_UI_PREFER_WARP=1` when unset; never overrides user values),
+  `win_apply_titlebar`, `win_trim_working_set` (`K32EmptyWorkingSet` on `GetCurrentProcess`),
+  `win_main_window_minimized` (`IsIconic` via window discovery), `win_cred_write` /
+  `win_cred_read` / `win_cred_delete`, `win_clipboard_write` / `win_clipboard_read` (used by
+  `src/platform/clipboard.blood`: `rep_clipboard_set` / `rep_clipboard_get`), and
+  `win_save_file_dialog`.
+- The exe icon and `VERSIONINFO` come from the `package.blood` manifest (`windows: Windows { icon:
+  "assets/icon.ico", ... }`); `ui`'s window class loads resource id 1 — no runtime Win32 icon code.
+- Callers must `provide { ..., WinSys }` at the root (`main()` does) or in tests. To add a Win32
+  call: add the symbol to `ffi.symbols` (and the lib to `ffi.windows.libs` if not kernel32), declare
+  the `fn ... = "ExactName"` in `WinSys`, and wrap it in `src/platform/`; keep raw pointers as
+  addresses because the FFI has no address-of-local/slice-to-pointer.
+
+## Testing, fixtures and captures
+
+- **Unit/integration tests:** `. .\scripts\env.ps1; & .\scripts\dev-server.ps1 -Port 2222 |
+  Out-Null; $env:BLOOD_NO_VERDICT_CACHE='1'; & $env:BLOOD_BIN test --offline` → **195/195**
+  (43 test files). Tests read the synthetic dev server's banner at `%TEMP%\opencode\devserver.out`
+  and no-op when it is absent; a stale banner with the port closed makes them fail (re-run
+  `scripts\dev-server.ps1` or delete the banner). Coverage includes: replica state/scene invariants
+  for all 33 scenes (`app_tests.blood`), command/edit handlers (`action_cmd_tests.blood`, shortcut
+  and polish tests, overlay `*_tests.blood`, `sftp/*_tests.blood`), live settings/workspace
+  encode/parse/boot/round-trip, live SSH/SFTP/forward/export/updater runtime tests
+  (`live/rlive_*_tests.blood`), vault store/keychain/keygen/export, crypto seal, SSH/SFTP/tunnel
+  against the dev server, and the updater core (`src/updater/*_tests.blood`, 41 tests, mock
+  transports). `blood check --offline` is clean. Use `BLOOD_NO_VERDICT_CACHE=1` to bypass cached
+  test verdicts.
+- **Fixtures:** demo data lives in `src/app/demo/data.blood` and `src/app/demo/scenes.blood`
+  (`rep_init_demo`, `apply_scene` for 33 scenes, ported from CppTerm `app.cpp`); the demo terminal
+  model (`terminal_model.blood`) supplies canned transcripts/prompt runs. Tests build explicit
+  state via `new_rep_state()` / `rep_init_demo(...)` and assert scene invariants; live tests use
+  explicit temp data directories and mock transports rather than touching real `%LOCALAPPDATA%` or
+  GitHub.
+- **Scene captures:** `target\bloodterm.exe --scene NAME --headless-render <png> --frames 4`
+  (`--frames` required; v0.0.26 has no `--snap`/`--headless-still` engine flags). `--scene` (or
+  `--demo`/`--replica`) is required for demo state — scene-less `--headless-render`/`--snap` and a
+  no-arg run boot the live backend (headless no-arg shows "Vault is locked"). 2560x1600 RGBA PNG,
+  settled motion (`MotionPref.Instant`), 33 scenes. The final run
+  `python scripts\verify_scenes.py --frames 4` captured 33/33 OK and compared 33/33 with
+  `snapdiff.py` against the CppTerm snapshots (brand-string masks): pooled >tol8 **99.9818%**
+  (134,060,366 / 134,084,784), pooled >tol48 **43.6069%**.
+- **Snapshot diffs are not a colour parity gate** after Blood Charcoal: the palette intentionally
+  differs from CppTerm, so the diff percentages are dominated by colour. Use captures to check
+  rendering/scene wiring and layout regressions, not to assert pixel parity; the old pre-theme
+  P0.5 baseline is obsolete. Details and commands:
+  [BUILD.md](BUILD.md#headless-replica-captures-and-snapshot-comparison).
+- **Memory:** `scripts\measure-memory.ps1` samples WorkingSet64 / PrivateMemorySize64 /
+  WorkingSetPrivate for a windowed demo scene; current numbers and env defaults are in README
+  [Memory use](README.md#memory-use) and BUILD.md.
+
+## Known gaps
+
+Implemented and wired live: default live boot and vault create/unlock/device-unlock/lock, the 33
+demo scenes, settings (`app.settings.v1`) and workspace (`workspace.json`) persistence, Ed25519
+keygen, live SSH tabs with the `vt` terminal surface, live SFTP browsing/transfers/mutations, live
+host/group/key/known-host/snippet/forward CRUD, `.bloodterm` export with native Save dialog, local
+`-L` forwarding with auto-start rules, global shortcuts/Esc/Enter handling, overlay exit ghosts,
+toast TTL sweep, SFTP drag ghost, and the signed updater (Settings card, 32 px strip, restart
+confirm, startup apply/rollback).
+
+Remaining, specific gaps:
+
+- **Live terminal:** no scrollback, mouse wheel, mouse reporting, selection, copy, right-click, or
+  Ctrl+V paste; wide/grapheme glyphs approximate; click required for keyboard focus; sockets close
+  on tab close/lock, not explicitly on window quit.
+- **Forwarding:** only local `-L`; `.Remote`/`.Dynamic` show an info toast; each accepted client
+  blocks the tick for its SSH login (dial 2 s / handshake 2.8 s); no channel multiplexing; EOF
+  closes both directions.
+- **SFTP:** folder transfer unsupported; ephemeral quick-connect tabs require an open host session;
+  one transfer per tick.
+- **Auth / CRUD / export:** SSH agent auth, key import, passphrase-protected generated keys,
+  snippet run/paste in live, saved hosts from quick connect, and live export import are not
+  available and show their documented messages. Key delete works (`vault.delete_key`).
+- **Palette:** scroll-into-view is not implemented — `ui` v0.0.26 exposes no public scroll-offset API
+  for `v.scroll`, engine `Ephemera` scroll setters are unreachable from app code, and
+  `VList.scroll_to` only applies to `v.list`.
+- **Updater:** the interactive GUI restart/relaunch path is not exercised end-to-end by
+  automation; synchronous curl blocks the UI after paint (check < 2 s normally, metadata cap 60 s,
+  payload cap 600 s); disabled in demo/snapshot/headless/`--list-scenes` and via
+  `BLOODTERM_NO_UPDATER=1`.
+- **RAM:** no Settings low-memory toggle (env only).
+
+The README [Coverage](README.md#coverage) table is the source of truth for what is live, demo-only
+or limited.

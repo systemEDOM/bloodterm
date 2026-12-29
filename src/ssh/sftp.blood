@@ -1,0 +1,634 @@
+/// SFTP v3 client on top of the SSH transport (filesystem operations and transfers).
+namespace bloodterm.ssh
+
+pub struct SftpEntry {
+    pub name: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0u64
+    pub mtime: i64 = 0i64
+    pub permissions: u32 = 0u32
+}
+
+pub struct SftpClient {
+    pub conn: SshConn = SshConn {}
+    pub buf: Vec<u8> = []
+    pub next_id: u32 = 1u32
+    pub home: str = ""
+    pub posix_rename: bool = false
+    pub connected: bool = false
+}
+
+pub fn sftp_err_text(code: u32) -> str {
+    if code == 1u32 {
+        "end of file"
+    } else if code == 2u32 {
+        "no such file"
+    } else if code == 3u32 {
+        "permission denied"
+    } else if code == 4u32 {
+        "failure"
+    } else if code == 8u32 {
+        "operation unsupported"
+    } else {
+        "SFTP error ${code}"
+    }
+}
+
+fn be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+fn sftp_send_frame(
+    mut c: SshConn,
+    payload: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    send_input(mut c, b.view_of())?
+}
+
+/// Blocks until one complete SFTP frame is available.
+fn sftp_read_frame(
+    mut c: SshConn,
+    mut buf: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let loops = 0u64
+    loop {
+        if buf.len() >= 4u64 {
+            let len = be32(buf, 0u64).to_u64()
+            if len > 64u64 * 1024u64 * 1024u64 {
+                fail SshFailure.Protocol("SFTP frame too large")
+            }
+            if buf.len() >= 4u64 + len {
+                let pkt = bytes_copy(buf[4u64..4u64 + len])
+                buf = bytes_copy(buf[4u64 + len..])
+                return pkt
+            }
+        }
+        let p = recv_packet(mut c)?
+        if p.len() == 0u64 {
+            continue
+        }
+        let t = p[0]
+        if t == 94u8 || t == 95u8 {
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _rcpt = r_u32(mut r) ?? 0u32
+            if t == 95u8 {
+                let _ = r_u32(mut r) ?? 0u32
+            }
+            let data = r_str(mut r) ?? []
+            buf.push_bytes(data)
+            // Replenish window.
+            let adj = std.bytes.Bytes.with_capacity(8u64)
+            adj.push_byte(93u8)
+            adj.push_u32_be(c.remote_ch)
+            adj.push_u32_be(data.len().to_u32())
+            let _ = try send_packet_impl(mut c, adj.view_of())
+        } else if t == 93u8 {
+            // window adjust: ignore
+        } else if t == 1u8 {
+            fail SshFailure.Protocol(disconnect_reason(p))
+        } else if t == 97u8 {
+            fail SshFailure.Closed
+        } else if t == 80u8 {
+            let r = std.bytes.Reader.new(p)
+            let _ = r.u8()
+            let _ = r_str(mut r) ?? []
+            let want = r_bool(mut r) ?? false
+            if want {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(82u8)
+                let _ = try send_packet_impl(mut c, b.view_of())
+            }
+        }
+        loops += 1u64
+        if loops > 1000000u64 {
+            fail SshFailure.Protocol("SFTP stalled")
+        }
+    }
+    []
+}
+
+fn sftp_request(
+    mut s: SftpClient,
+    payload: [u8],
+) -> Vec<u8> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    sftp_send_frame(mut s.conn, payload)?
+    sftp_read_frame(mut s.conn, mut s.buf)?
+}
+
+/// Parses a STATUS reply (type 101) and returns its code, or fails with the message.
+fn sftp_status(p: Vec<u8>) -> u32 {
+    if p.len() >= 5u64 && p[0] == 101u8 {
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _id = r_u32(mut r) ?? 0u32
+        return r_u32(mut r) ?? 4u32
+    }
+    0u32
+}
+
+pub fn sftp_connect(
+    target: SshTarget,
+    known: Vec<bloodterm.model.KnownHost>,
+) -> SftpClient needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let c = connect_auth(target, known)?
+    let ok = false
+    let fd0 = c.fd
+    defer { if !ok {
+        raw_close(fd0)
+    } }
+    start_sftp_channel(mut c)?
+    // INIT v3
+    let init = std.bytes.Bytes.with_capacity(5u64)
+    init.push_byte(1u8)
+    init.push_u32_be(3u32)
+    sftp_send_frame(mut c, init.view_of())?
+    let buf: Vec<u8> = []
+    let ver = sftp_read_frame(mut c, mut buf)?
+    let _ = buf
+    // move buf into client
+    let cl = SftpClient {
+        conn: c,
+        buf: [],
+        next_id: 1u32,
+        home: "",
+        posix_rename: false,
+        connected: true,
+    }
+    if ver.len() < 5u64 || ver[0] != 2u8 {
+        fail SshFailure.Protocol("SFTP version handshake failed")
+    }
+    cl.connected = true
+    // Remember whether posix-rename@openssh.com is advertised.
+    let vr = std.bytes.Reader.new(ver)
+    let _ = vr.u8()
+    let vnum = r_u32(mut vr) ?? 0u32
+    if vnum < 3u32 {
+        fail SshFailure.Unsupported("SFTP server is older than v3")
+    }
+    let ext = std.bytes.Bytes.with_capacity(256u64)
+    while vr.remaining() >= 8u64 {
+        let name = r_str(mut vr)
+        let data = r_str(mut vr)
+        match name {
+            .Some(n) => {
+                let ns = std.text.from_utf8(bytes_copy(n)) ?? ""
+                if ns == "posix-rename@openssh.com" {
+                    cl.posix_rename = true
+                }
+                let _ = data
+            }
+            .None => break
+        }
+    }
+    let _ = ext
+    // Home directory: REALPATH "."
+    let home = sftp_realpath(mut cl, ".")?
+    cl.home = home
+    cl.conn.handshake_deadline_ns = 0u64
+    cl.conn.timed_out = false
+    ok = true
+    cl
+}
+
+fn sftp_realpath(
+    mut cl: SftpClient,
+    path: str,
+) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    b.push_byte(16u8)
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    let p = sftp_request(mut cl, b.view_of())?
+    if p.len() == 0u64 {
+        fail SshFailure.Protocol("empty SFTP reply")
+    }
+    if p[0] == 101u8 {
+        fail SshFailure.Protocol("realpath: ${sftp_err_text(sftp_status(p))}")
+    }
+    if p[0] != 104u8 {
+        fail SshFailure.Protocol("unexpected SFTP realpath reply")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _id = r_u32(mut r) ?? 0u32
+    let count = r_u32(mut r) ?? 0u32
+    if count == 0u32 {
+        fail SshFailure.Protocol("realpath returned no names")
+    }
+    let name = r_str(mut r) ?? []
+    let _long = r_str(mut r)
+    std.text.from_utf8(name) ?? "/"
+}
+
+fn skip_attrs(mut r: std.bytes.Reader) -> (u64, u32, i64) {
+    let flags = r_u32(mut r) ?? 0u32
+    let size: u64 = if (flags & 1u32) != 0u32 {
+        r.u64_be() ?? 0u64
+    } else {
+        0u64
+    }
+    if (flags & 2u32) != 0u32 {
+        let _ = r.u32_be()
+        let _ = r.u32_be()
+    }
+    let perms: u32 = if (flags & 4u32) != 0u32 {
+        r_u32(mut r) ?? 0u32
+    } else {
+        0u32
+    }
+    let mtime: i64 = if (flags & 8u32) != 0u32 {
+        let _atime = r.u32_be() ?? 0u32
+        (r.u32_be() ?? 0u32).to_i64()
+    } else {
+        0i64
+    }
+    if (flags & 0x80000000u32) != 0u32 {
+        let count = r_u32(mut r) ?? 0u32
+        let i = 0u32
+        while i < count {
+            let _ = r_str(mut r)
+            let _ = r_str(mut r)
+            i += 1u32
+        }
+    }
+    (size, perms, mtime)
+}
+
+fn sftp_open_handle(
+    mut cl: SftpClient,
+    path: str,
+    pflags: u32,
+) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 32u64)
+    b.push_byte(3u8) // SSH_FXP_OPEN
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    b.push_u32_be(pflags)
+    b.push_u32_be(0u32) // attrs flags = 0
+    let p = sftp_request(mut cl, b.view_of())?
+    if p[0] == 101u8 {
+        fail SshFailure.Protocol("open ${path}: ${sftp_err_text(sftp_status(p))}")
+    }
+    if p[0] != 102u8 {
+        fail SshFailure.Protocol("unexpected SFTP open reply")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _id = r_u32(mut r) ?? 0u32
+    let h = r_str(mut r) ?? []
+    std.text.from_utf8(h) ?? ""
+}
+
+fn sftp_close_handle(
+    mut cl: SftpClient,
+    handle: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(handle.len() + 16u64)
+    b.push_byte(4u8) // SSH_FXP_CLOSE
+    b.push_u32_be(id)
+    put_str_s(mut b, handle)
+    let p = sftp_request(mut cl, b.view_of())?
+    let _ = p
+}
+
+fn sftp_close_quiet(mut cl: SftpClient, handle: str) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let _ = try {
+        sftp_close_handle(mut cl, handle)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+pub fn sftp_opendir(
+    mut cl: SftpClient,
+    path: str,
+) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    b.push_byte(11u8) // SSH_FXP_OPENDIR
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    let p = sftp_request(mut cl, b.view_of())?
+    if p[0] == 101u8 {
+        fail SshFailure.Protocol("list ${path}: ${sftp_err_text(sftp_status(p))}")
+    }
+    if p[0] != 102u8 {
+        fail SshFailure.Protocol("unexpected SFTP opendir reply")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _id = r_u32(mut r) ?? 0u32
+    std.text.from_utf8(r_str(mut r) ?? []) ?? ""
+}
+
+pub fn sftp_readdir(
+    mut cl: SftpClient,
+    handle: str,
+) -> Vec<SftpEntry> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let out: Vec<SftpEntry> = []
+    let loops = 0u32
+    loop {
+        let id = cl.next_id
+        cl.next_id += 1u32
+        let b = std.bytes.Bytes.with_capacity(handle.len() + 16u64)
+        b.push_byte(12u8) // SSH_FXP_READDIR
+        b.push_u32_be(id)
+        put_str_s(mut b, handle)
+        let p = sftp_request(mut cl, b.view_of())?
+        if p.len() == 0u64 {
+            break
+        }
+        if p[0] == 101u8 {
+            let code = sftp_status(p)
+            if code == 1u32 {
+                break
+            }
+            fail SshFailure.Protocol("readdir: ${sftp_err_text(code)}")
+        }
+        if p[0] != 104u8 {
+            fail SshFailure.Protocol("unexpected SFTP readdir reply")
+        }
+        let r = std.bytes.Reader.new(p)
+        let _ = r.u8()
+        let _id = r_u32(mut r) ?? 0u32
+        let count = r_u32(mut r) ?? 0u32
+        let i = 0u32
+        while i < count {
+            let name = r_str(mut r) ?? []
+            let _long = r_str(mut r)
+            let attrs = skip_attrs(mut r)
+            let nm = std.text.from_utf8(name) ?? ""
+            let is_dir = (attrs.1 & 0xF000u32) == 0x4000u32
+            if nm != "." && nm != ".." {
+                out.push(
+                    SftpEntry {
+                        name: nm,
+                        is_dir,
+                        size: attrs.0,
+                        mtime: attrs.2,
+                        permissions: attrs.1,
+                    },
+                )
+            }
+            i += 1u32
+        }
+        loops += 1u32
+        if loops > 100000u32 {
+            break
+        }
+    }
+    out
+}
+
+pub fn sftp_list(
+    mut cl: SftpClient,
+    path: str,
+) -> Vec<SftpEntry> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let h = sftp_opendir(mut cl, path)?
+    defer sftp_close_quiet(mut cl, h.clone())
+    sftp_readdir(mut cl, h)?
+}
+
+fn sftp_read_chunk(
+    mut cl: SftpClient,
+    handle: str,
+    offset: u64,
+    len: u32,
+) -> (u32, Vec<u8>) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(handle.len() + 32u64)
+    b.push_byte(5u8) // SSH_FXP_READ
+    b.push_u32_be(id)
+    put_str_s(mut b, handle)
+    b.push_u64_be(offset)
+    b.push_u32_be(len)
+    let p = sftp_request(mut cl, b.view_of())?
+    if p.len() == 0u64 {
+        return (1u32, [])
+    }
+    if p[0] == 101u8 {
+        return (sftp_status(p), [])
+    }
+    if p[0] != 103u8 {
+        fail SshFailure.Protocol("unexpected SFTP read reply")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _id = r_u32(mut r) ?? 0u32
+    let data = r_str(mut r) ?? []
+    (0u32, data)
+}
+
+fn sftp_write_chunk(
+    mut cl: SftpClient,
+    handle: str,
+    offset: u64,
+    data: [u8],
+) -> u32 needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(handle.len() + data.len() + 32u64)
+    b.push_byte(6u8) // SSH_FXP_WRITE
+    b.push_u32_be(id)
+    put_str_s(mut b, handle)
+    b.push_u64_be(offset)
+    put_str(mut b, data)
+    let p = sftp_request(mut cl, b.view_of())?
+    if p.len() > 0u64 && p[0] == 101u8 {
+        return sftp_status(p)
+    }
+    0u32
+}
+
+pub fn sftp_read_file(
+    mut cl: SftpClient,
+    path: str,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let h = sftp_open_handle(mut cl, path, 1u32)? // READ
+    defer sftp_close_quiet(mut cl, h.clone())
+    let out = std.bytes.Bytes.new()
+    let off = 0u64
+    loop {
+        let res = sftp_read_chunk(mut cl, h, off, 32768u32)?
+        if res.0 == 1u32 {
+            break
+        }
+        if res.0 != 0u32 {
+            fail SshFailure.Protocol("read ${path}: ${sftp_err_text(res.0)}")
+        }
+        if res.1.len() == 0u64 {
+            break
+        }
+        out.push_bytes(res.1)
+        off += res.1.len()
+        if res.1.len() < 32768u64 {
+            break
+        }
+    }
+    out.into_vec()
+}
+
+pub fn sftp_write_file(
+    mut cl: SftpClient,
+    path: str,
+    data: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    // WRITE | CREAT | TRUNC = 0x2 | 0x8 | 0x10 = 0x1A
+    let h = sftp_open_handle(mut cl, path, 26u32)?
+    defer sftp_close_quiet(mut cl, h.clone())
+    let off = 0u64
+    while off < data.len() {
+        let n = if data.len() - off > 32768u64 {
+            32768u64
+        } else {
+            data.len() - off
+        }
+        let code = sftp_write_chunk(mut cl, h, off, data[off..off + n])?
+        if code != 0u32 {
+            fail SshFailure.Protocol("write ${path}: ${sftp_err_text(code)}")
+        }
+        off += n
+    }
+}
+
+pub fn sftp_mkdir(
+    mut cl: SftpClient,
+    path: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    b.push_byte(14u8) // MKDIR
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    b.push_u32_be(0u32)
+    let p = sftp_request(mut cl, b.view_of())?
+    let code = sftp_status(p)
+    if code != 0u32 {
+        fail SshFailure.Protocol("mkdir ${path}: ${sftp_err_text(code)}")
+    }
+}
+
+pub fn sftp_remove(
+    mut cl: SftpClient,
+    path: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    b.push_byte(13u8) // REMOVE
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    let p = sftp_request(mut cl, b.view_of())?
+    let code = sftp_status(p)
+    if code != 0u32 {
+        fail SshFailure.Protocol("remove ${path}: ${sftp_err_text(code)}")
+    }
+}
+
+pub fn sftp_rmdir(
+    mut cl: SftpClient,
+    path: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    let b = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    b.push_byte(15u8) // RMDIR
+    b.push_u32_be(id)
+    put_str_s(mut b, path)
+    let p = sftp_request(mut cl, b.view_of())?
+    let code = sftp_status(p)
+    if code != 0u32 {
+        fail SshFailure.Protocol("rmdir ${path}: ${sftp_err_text(code)}")
+    }
+}
+pub fn sftp_rename(
+    mut cl: SftpClient,
+    old_path: str,
+    new_path: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let id = cl.next_id
+    cl.next_id += 1u32
+    if cl.posix_rename {
+        let b = std.bytes.Bytes.with_capacity(old_path.len() + new_path.len() + 48u64)
+        b.push_byte(200u8) // SSH_FXP_EXTENDED
+        b.push_u32_be(id)
+        put_str_s(mut b, "posix-rename@openssh.com")
+        put_str_s(mut b, old_path)
+        put_str_s(mut b, new_path)
+        let p = sftp_request(mut cl, b.view_of())?
+        let code = sftp_status(p)
+        if code == 0u32 {
+            return
+        }
+        if code != 8u32 {
+            fail SshFailure.Protocol("rename: ${sftp_err_text(code)}")
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(old_path.len() + new_path.len() + 24u64)
+    b.push_byte(18u8) // RENAME
+    b.push_u32_be(id)
+    put_str_s(mut b, old_path)
+    put_str_s(mut b, new_path)
+    let p = sftp_request(mut cl, b.view_of())?
+    let code = sftp_status(p)
+    if code != 0u32 {
+        fail SshFailure.Protocol("rename: ${sftp_err_text(code)}")
+    }
+}
+
+/// Uploads local bytes to `remote_dir/<name>` via `<name>.part` then rename.
+pub fn sftp_upload(
+    mut cl: SftpClient,
+    remote_dir: str,
+    name: str,
+    data: [u8],
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let final_path = if remote_dir == "/" || remote_dir.is_empty() {
+        "/${name}"
+    } else {
+        "${remote_dir}/${name}"
+    }
+    let part = "${final_path}.part"
+    sftp_write_file(mut cl, part, data)?
+    sftp_rename(mut cl, part, final_path)?
+}
+
+/// Downloads a remote file to local `local_dir/<name>` via `<name>.part` then rename.
+pub fn sftp_download(
+    mut cl: SftpClient,
+    remote_path: str,
+    local_path: str,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { SshFailure } {
+    let data = sftp_read_file(mut cl, remote_path)?
+    let part = "${local_path}.part"
+    match (try std.sys.Fs.write(part, data)) {
+        .Ok(_) => ()
+        .Err(_) => fail SshFailure.Protocol("couldn't write ${part}")
+    }
+    match (try std.sys.Fs.rename(part, local_path)) {
+        .Ok(_) => ()
+        .Err(_) => fail SshFailure.Protocol("couldn't finalize ${local_path}")
+    }
+}
+
+pub fn sftp_close(mut cl: SftpClient) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    close_conn(mut cl.conn)
+    cl.connected = false
+}

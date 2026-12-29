@@ -1,0 +1,173 @@
+/// SSH integration tests against the synthetic dev_server.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Testing helpers
+// ---------------------------------------------------------------------------
+pub fn target_for_test(port: u16, password: str) -> SshTarget {
+    SshTarget {
+        label: "local-dev",
+        hostname: "127.0.0.1",
+        port,
+        username: "dev",
+        password: password.clone(),
+        auth: .Password,
+    }
+}
+
+/// Reads the synthetic dev_server banner (stdout capture written by scripts\dev-server.ps1) so
+/// integration tests can run against a freshly started server.
+pub fn devserver_info() -> Vec<str> needs { std.sys.Fs } {
+    let path = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\devserver.out"
+    let txt = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+    let fp = ""
+    let pub = ""
+    let key = ""
+    for line in txt.lines() {
+        if line.starts_with("HOST_KEY_FINGERPRINT ") {
+            fp = line[21u64..].trim().clone()
+        }
+        if line.starts_with("HOST_KEY ssh-") {
+            pub = line[9u64..].trim().clone()
+        }
+        if line.starts_with("AUTH publickey ") {
+            match (try line.find("key_path=")) {
+                .Ok(i) => {
+                    let rest = line[(i + 9u64)..]
+                    match (try rest.find(" public_key=")) {
+                        .Ok(j) => key = rest[0u64..j].trim().clone()
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    [fp, pub, key]
+}
+
+fn read_until(
+    mut c: SshConn,
+    needle: str,
+    tries: u64,
+) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let acc = std.text.Builder.new()
+    let n = 0u64
+    while n < tries {
+        poll(mut c)
+        let chunk = take_output(mut c)
+        if chunk.len() > 0u64 {
+            for b in chunk {
+                acc.push_byte(b)
+            }
+        }
+        let raw = std.bytes.Bytes.with_capacity(acc.len())
+        raw.push_bytes(acc.view_of())
+        let txt = raw.to_str() ?? ""
+        if txt.contains(needle) {
+            return txt
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        n += 1u64
+    }
+    let raw = std.bytes.Bytes.with_capacity(acc.len())
+    raw.push_bytes(acc.view_of())
+    raw.to_str() ?? ""
+}
+
+test "ssh password shell against dev_server" {
+  provide { std.sys.Host } {
+    let info = devserver_info()
+    if info[0].len() > 0u64 {
+      let known: Vec<bloodterm.model.KnownHost> = [bloodterm.model.KnownHost {
+          hostname: "127.0.0.1",
+          port: 2222u16,
+          key_type: "ssh-ed25519",
+          public_key: info[1].clone(),
+          fingerprint_sha256: info[0].clone(),
+      }]
+      let t = target_for_test(2222u16, "devpass")
+      let c = connect_shell(t, known, 80u16, 24u16)?
+      defer close_conn(mut c)
+      let welcome = read_until(mut c, "dev@rustyterm$", 80u64)
+      assert welcome.contains("Welcome to the RustyTerm dev SSH server")
+      send_input(mut c, std.bytes.of_str("hello-from-blood\r").view_of())?
+      let echo = read_until(mut c, "hello-from-blood", 60u64)
+      assert echo.contains("hello-from-blood")
+    }
+  }
+}
+
+test "ssh ed25519 key auth against dev_server" {
+  provide { std.sys.Host } {
+    let info = devserver_info()
+    if info[0].len() > 0u64 && info[2].len() > 0u64 {
+      let pem = try {
+          std.sys.Fs.read_text(info[2].clone())?
+      } catch {
+          _ => ""
+      }
+      if pem.len() > 0u64 {
+        let known: Vec<bloodterm.model.KnownHost> = [bloodterm.model.KnownHost {
+            hostname: "127.0.0.1",
+            port: 2222u16,
+            key_type: "ssh-ed25519",
+            public_key: info[1].clone(),
+            fingerprint_sha256: info[0].clone(),
+        }]
+        let t = bloodterm.ssh.SshTarget {
+            label: "dev-key",
+            hostname: "127.0.0.1",
+            port: 2222u16,
+            username: "dev",
+            password: "",
+            private_key: pem.clone(),
+            passphrase: "",
+            auth: .Key,
+        }
+        let c = connect_shell(t, known, 80u16, 24u16)?
+        defer close_conn(mut c)
+        let welcome = read_until(mut c, "dev@rustyterm$", 80u64)
+        assert welcome.contains("dev@rustyterm$")
+      }
+    }
+  }
+}
+
+test "ssh host key checks: unknown and mismatch never authenticate" {
+  provide { std.sys.Host } {
+    let info = devserver_info()
+    if info[0].len() > 0u64 {
+      let t = target_for_test(2222u16, "devpass")
+      // Unknown host key.
+      let unknown_ok = try {
+        let _c = connect_shell(t, [], 80u16, 24u16)?
+        0u8
+      } catch {
+          SshFailure.HostKeyUnknown(_) => 1u8
+          _ => 0u8
+      }
+      assert unknown_ok == 1u8
+      // Mismatched fingerprint.
+      let bad: Vec<bloodterm.model.KnownHost> = [bloodterm.model.KnownHost {
+          hostname: "127.0.0.1",
+          port: 2222u16,
+          key_type: "ssh-ed25519",
+          public_key: "ssh-ed25519 AAAA",
+          fingerprint_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      }]
+      let mismatch_ok = try {
+        let _c = connect_shell(target_for_test(2222u16, "devpass"), bad, 80u16, 24u16)?
+        0u8
+      } catch {
+          SshFailure.HostKeyMismatch(_) => 1u8
+          _ => 0u8
+      }
+      assert mismatch_ok == 1u8
+    }
+  }
+}

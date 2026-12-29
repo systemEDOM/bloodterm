@@ -1,0 +1,603 @@
+/// Replica app actions: settings/split/shell commands plus dispatch entry points (`rep_cmd`,
+/// `rep_cmd_dispatch`) and `.Edit` field handling.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Settings (`settings.cpp:437-515`, demo mode)
+// ---------------------------------------------------------------------------
+fn rep_cmd_settings(mut s: RepState, id: str) -> bool {
+    if !(s.overlay is .Settings) {
+        return false
+    }
+    // `settings-theme:*` was removed with the dark-only theme (unhandled ids are ignored).
+    if id == "settings-reduce-motion" {
+        s.settings.reduce_motion = !s.settings.reduce_motion
+        return true
+    }
+    if id == "settings-font-dec" || id == "settings-font-inc" {
+        // Demo clamps 11..17 in whole steps; live clamps 10..28 in half steps (settings.cpp).
+        let step: f32 = if s.demo {
+            1.0f32
+        } else {
+            0.5f32
+        }
+        let lo: f32 = if s.demo {
+            11.0f32
+        } else {
+            10.0f32
+        }
+        let hi: f32 = if s.demo {
+            17.0f32
+        } else {
+            28.0f32
+        }
+        let next = if id == "settings-font-inc" {
+            s.settings.term_px + step
+        } else {
+            s.settings.term_px - step
+        }
+        s.settings.term_px = if next < lo {
+            lo
+        } else if next > hi {
+            hi
+        } else {
+            next
+        }
+        return true
+    }
+    if id == "settings-scrollback:0" {
+        s.settings.scrollback_lines = 2000u64
+        return true
+    }
+    if id == "settings-scrollback:1" {
+        s.settings.scrollback_lines = 10000u64
+        return true
+    }
+    if id == "settings-scrollback:2" {
+        s.settings.scrollback_lines = 50000u64
+        return true
+    }
+    if id == "settings-autolock:0" {
+        s.settings.auto_lock_min = 5u64
+        return true
+    }
+    if id == "settings-autolock:1" {
+        s.settings.auto_lock_min = 15u64
+        return true
+    }
+    if id == "settings-autolock:2" {
+        s.settings.auto_lock_min = 30u64
+        return true
+    }
+    if id == "settings-autolock:3" {
+        s.settings.auto_lock_min = 60u64
+        return true
+    }
+    if id == "settings-lock-disconnect" {
+        s.settings.lock_disconnects = !s.settings.lock_disconnects
+        return true
+    }
+    // Updater switches are live-only (`live.cpp:2287-2295`); demo ignores them.
+    if id == "settings-check-updates" {
+        if s.demo {
+            return false
+        }
+        s.settings.check_updates_on_startup = !s.settings.check_updates_on_startup
+        return true
+    }
+    if id == "settings-auto-download" {
+        if s.demo {
+            return false
+        }
+        s.settings.auto_download_updates = !s.settings.auto_download_updates
+        return true
+    }
+    if id == "settings:reset" {
+        if !s.demo {
+            // C++ live handler: reset is demo-only (live.cpp:2516-2518).
+            rep_push_toast(mut s, REP_TOAST_INFO, "Reset demo data is only available in demo mode")
+            return true
+        }
+        // Demo only: re-seed everything (initDemo also closes the overlay) + toast.
+        rep_init_demo(mut s)
+        rep_push_toast(mut s, REP_TOAST_SUCCESS, "Demo data reset")
+        return true
+    }
+    false
+}
+
+// Palette command handling lives in overlays/palette.blood (`rep_cmd_palette`, palette.cpp:620-670).
+
+// ---------------------------------------------------------------------------
+// Split menu (`split_menu.cpp:168-228`)
+// ---------------------------------------------------------------------------
+fn rep_cmd_split(mut s: RepState, id: str) -> bool {
+    if id == "split:panel" {
+        return true
+    }
+    if id == "split:terminal" {
+        if s.split_tab < 0i64 {
+            if s.tabs.len() < 2u64 {
+                rep_push_toast(mut s, REP_TOAST_INFO, "Open another host or tab first")
+                s.overlay = .None
+                return true
+            }
+            let active_id = s.active_tab
+            if active_id < 0i64 || rep_tab_index(s, active_id) < 0i64 {
+                s.active_tab = s.tabs[0u64].id.to_i64()
+            }
+            let cur_active = s.active_tab
+            let secondary: i64 = -1i64
+            let i = 0u64
+            while i < s.tabs.len() {
+                if s.tabs[i].id.to_i64() != cur_active {
+                    secondary = s.tabs[i].id.to_i64()
+                    break
+                }
+                i += 1u64
+            }
+            if secondary >= 0i64 {
+                s.split_tab = secondary
+                s.focus_pane = 0u8
+                s.focused_terminal = cur_active.to_u64()
+                s.view = .Terminal
+            }
+        } else {
+            s.split_tab = -1i64
+            s.focus_pane = 0u8
+            let active_ok = s.active_tab >= 0i64 && rep_tab_index(s, s.active_tab) >= 0i64
+            if !active_ok && !s.tabs.is_empty() {
+                s.active_tab = s.tabs[0u64].id.to_i64()
+            }
+            if s.active_tab >= 0i64 && rep_tab_index(s, s.active_tab) >= 0i64 {
+                s.focused_terminal = s.active_tab.to_u64()
+            } else {
+                s.focused_terminal = 0u64
+            }
+        }
+        s.overlay = .None
+        return true
+    }
+    if id == "split:dock-files" {
+        if s.tabs.is_empty() {
+            rep_push_toast(mut s, REP_TOAST_INFO, "Connect to a host first")
+            s.overlay = .None
+            return true
+        }
+        if s.files_dock {
+            s.files_dock = false
+        } else if s.view is .Sftp {
+            s.files_dock = false
+            s.view = .Terminal
+        } else {
+            s.files_dock = true
+            s.view = .Terminal
+        }
+        s.overlay = .None
+        return true
+    }
+    false
+}
+
+// SFTP command handling lives in sftp/commands.blood (`rep_cmd_sftp`).
+
+// ---------------------------------------------------------------------------
+// Shell commands (`shell.cpp:779-926`)
+// ---------------------------------------------------------------------------
+fn rep_cmd_shell(mut s: RepState, id: str) -> bool needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "collapse-sidebar" {
+        s.sidebar_collapsed = true
+        return true
+    }
+    if id == "expand-sidebar" {
+        s.sidebar_collapsed = false
+        return true
+    }
+    if id == "search-trigger" || id == "quick-connect" || id == "empty-quick-connect" {
+        rep_open_palette(mut s, "search-trigger")
+        return true
+    }
+    if id == "new-host" || id == "empty-new-host" || id == "empty-add-host" {
+        rep_open_host_editor(mut s, "", "new-host")
+        return true
+    }
+    if id == "empty-import" {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+        return true
+    }
+    if id == "filter:all" {
+        s.sidebar_filter = 0u8
+        s.sidebar_filter_group = ""
+        return true
+    }
+    if id == "filter:fav" {
+        s.sidebar_filter = 1u8
+        s.sidebar_filter_group = ""
+        return true
+    }
+    if id.starts_with("filter:g:") {
+        s.sidebar_filter = 2u8
+        s.sidebar_filter_group = id[9u64..].clone()
+        return true
+    }
+    if id.starts_with("host-row:") {
+        // Demo opens the scripted tab; live creates a real SSH tab (deferred connect).
+        let hid = id[9u64..].clone()
+        rep_open_host(mut s, hid)
+        return true
+    }
+    if id.starts_with("empty-fav:") {
+        let hid = id[10u64..].clone()
+        rep_open_host(mut s, hid)
+        return true
+    }
+    if id.starts_with("host-edit:") {
+        let hid = id[10u64..].clone()
+        rep_open_host_editor(mut s, hid, "host-row")
+        return true
+    }
+    if id.starts_with("host-star:") {
+        let hid = id[10u64..].clone()
+        let hi = rep_host_index(s, hid)
+        if hi >= 0i64 {
+            let ix = hi.to_u64()
+            if s.demo {
+                // Demo: in-memory flip only (no vault).
+                s.hosts[ix].favorite = !s.hosts[ix].favorite
+            } else {
+                // Live: persist the toggle through the vault like a host-editor save. The input
+                // mirrors the stored host with only `favorite` flipped; password auth keeps the
+                // stored sealed secret (`keep_password = true`), other auth methods never carry
+                // one. Reload on success so `s.hosts` reflects the saved row (`updated_at` too);
+                // a vault error leaves memory untouched and reports a danger toast.
+                let old = s.hosts[ix].clone()
+                let input = bloodterm.model.HostInput {
+                    label: old.label.clone(),
+                    hostname: old.hostname.clone(),
+                    port: old.port,
+                    username: old.username.clone(),
+                    auth_method: old.auth_method,
+                    key_id: old.key_id.clone(),
+                    group_id: old.group_id.clone(),
+                    tags: old.tags.clone(),
+                    favorite: !old.favorite,
+                    notes: old.notes.clone(),
+                }
+                let keep_pw = old.auth_method is .Password
+                let vs = rep_vault_session(s)
+                match (try bloodterm.vault.save_host(vs, old.id.clone(), input, "", keep_pw)) {
+                    .Ok(_) => {
+                        rep_live_reload(mut s)
+                    }
+                    .Err(e) => {
+                        rep_push_toast(mut s, REP_TOAST_DANGER, "Couldn't save the host: ${rep_vault_error_text(e)}")
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if id == "tool-keys" {
+        rep_open_keychain(mut s, "tool-keys")
+        return true
+    }
+    if id == "tool-known-hosts" {
+        rep_open_known_hosts(mut s, "tool-known-hosts")
+        return true
+    }
+    if id == "tool-snippets" {
+        let sid = if s.snippets.is_empty() {
+            ""
+        } else {
+            s.snippets[0u64].id.clone()
+        }
+        rep_open_snippets(mut s, sid, "tool-snippets")
+        return true
+    }
+    if id == "tool-forwards" || id == "status-forwards" {
+        rep_open_forwarding(mut s, "tool-forwards")
+        return true
+    }
+    if id == "tool-transfer" {
+        rep_open_import_export(mut s, 0u8, "tool-transfer")
+        return true
+    }
+    if id == "tool-settings" {
+        rep_open_settings(mut s, "tool-settings")
+        return true
+    }
+    if id == "files-action" {
+        if s.files_dock || s.view is .Sftp {
+            s.files_dock = false
+            s.view = .Terminal
+        } else if !s.tabs.is_empty() {
+            s.files_dock = true
+            s.view = .Terminal
+        }
+        return true
+    }
+    if id == "split-action" {
+        rep_open_split_menu(mut s, "split-action")
+        return true
+    }
+    if id.starts_with("tab-close:") {
+        let tid = rep_parse_id(id[10u64..].clone())
+        rep_close_tab(mut s, tid)
+        return true
+    }
+    if id.starts_with("tab-cancel:") {
+        let tid = rep_parse_id(id[11u64..].clone())
+        rep_close_tab(mut s, tid)
+        return true
+    }
+    if id.starts_with("tab:") {
+        let tid = rep_parse_id(id[4u64..].clone())
+        if s.split_tab == tid {
+            rep_activate_tab(mut s, tid, 1u8)
+        } else {
+            rep_activate_tab(mut s, tid, 0u8)
+        }
+        s.overlay = .None
+        return true
+    }
+    if id.starts_with("pane-focus:") {
+        let tid = rep_parse_id(id[11u64..].clone())
+        if rep_tab_index(s, tid) >= 0i64 {
+            rep_activate_tab(mut s, tid, if s.split_tab == tid {
+                1u8
+            } else {
+                0u8
+            })
+        }
+        return true
+    }
+    if id.starts_with("terminal:") {
+        let tid = rep_parse_id(id[9u64..].clone())
+        rep_activate_tab(mut s, tid, if s.split_tab == tid {
+            1u8
+        } else {
+            0u8
+        })
+        return true
+    }
+    if id == "lock-vault" {
+        rep_lock_vault(mut s)
+        return true
+    }
+    // `toggle-theme` was removed with the dark-only theme (unknown ids fall through as no-ops).
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Entry points called by `rep_update`
+// ---------------------------------------------------------------------------
+/// Dispatches a `.Cmd(id)` in the reference order (`App::dispatch`, app.cpp:899-943):
+/// overlay:close/scrim, then HostEditor, HostKey, Keychain, KnownHosts, Snippets, Forwarding,
+/// ImportExport, Settings, Palette, Sftp, SplitMenu, Auth, Shortcut, Shell.
+fn rep_cmd(mut s: RepState, id: str, mut cmds: ui.Cmds<RepMsg>) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    rep_cmd_dispatch(mut s, id, mut cmds)
+    // `persistAfterDispatch` (live.cpp:2701-2704): live commands save changed settings + workspace.
+    rep_live_persist(mut s)
+}
+
+/// Dispatch entry (`App::dispatch`, app.cpp:899-943) plus palette focus hand-off: the palette
+/// search field is focused as soon as the palette opens and again after clicks on the panel
+/// chrome or the clear button (`palette.cpp:464-469` autofocus).
+fn rep_cmd_dispatch(mut s: RepState, id: str, mut cmds: ui.Cmds<RepMsg>) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id.is_empty() {
+        return
+    }
+    // Live updater commands (Settings → Updates card, update strip, restart confirm, deferred op).
+    // Demo mode ignores every updater id; these handlers only queue intents for the `rep_update`
+    // pump, so `rep_cmd_dispatch_inner`'s capability needs stay unchanged.
+    if rep_cmd_updater(mut s, id, mut cmds) {
+        return
+    }
+    let was_palette = s.overlay is .Palette
+    rep_cmd_dispatch_inner(mut s, id)
+    if s.overlay is .Palette && (!was_palette || id == "palette:panel" || id == "palette:clear") {
+        cmds.focus(rep_palette_query_id())
+    }
+}
+
+/// Dispatch body (`App::dispatch`, app.cpp:899-943) without the live persistence hook.
+fn rep_cmd_dispatch_inner(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    if id == "overlay:close" || id == "overlay:scrim" {
+        rep_close_overlay(mut s)
+        return
+    }
+    // Overlay handlers (overlays/*.blood): each returns true when it handled `id`.
+    if rep_cmd_host_editor(mut s, id) {
+        return
+    }
+    if rep_cmd_host_key(mut s, id) {
+        return
+    }
+    if rep_cmd_keychain(mut s, id) {
+        return
+    }
+    if rep_cmd_known_hosts(mut s, id) {
+        return
+    }
+    if rep_cmd_snippets(mut s, id) {
+        return
+    }
+    if rep_cmd_forwarding(mut s, id) {
+        return
+    }
+    if rep_cmd_import_export(mut s, id) {
+        return
+    }
+    if rep_cmd_settings(mut s, id) {
+        return
+    }
+    if rep_cmd_palette(mut s, id) {
+        return
+    }
+    if rep_cmd_sftp(mut s, id) {
+        return
+    }
+    if rep_cmd_split(mut s, id) {
+        return
+    }
+    if rep_cmd_auth(mut s, id) {
+        return
+    }
+    if rep_cmd_shortcut(mut s, id) {
+        return
+    }
+    let _ = rep_cmd_shell(mut s, id)
+}
+
+// ---------------------------------------------------------------------------
+// Global keyboard shortcut commands (`App::onKey`, actions.cpp:73-117)
+// ---------------------------------------------------------------------------
+/// State actions behind the global shortcuts bound in `ui/shell/view.blood`. Kept as commands so
+/// they follow the normal dispatch/persist path (live workspace save included) and stay testable
+/// without a window.
+fn rep_cmd_shortcut(mut s: RepState, id: str) -> bool {
+    if id == "shortcut:next-tab" || id == "shortcut:prev-tab" {
+        // C++ Ctrl+Tab / Ctrl+Shift+Tab: only with more than one tab; scan `tabs` order from the
+        // active tab (an unknown active tab starts at index 0) and wrap around.
+        if s.tabs.len() > 1u64 {
+            let dir: i64 = if id == "shortcut:prev-tab" {
+                -1i64
+            } else {
+                1i64
+            }
+            let cur = s.active_tab
+            let idx = 0i64
+            let i = 0u64
+            while i < s.tabs.len() {
+                if s.tabs[i].id.to_i64() == cur {
+                    idx = i.to_i64()
+                }
+                i += 1u64
+            }
+            let n = s.tabs.len().to_i64()
+            let next = ((idx + dir + n) % n).to_u64()
+            rep_activate_tab(mut s, s.tabs[next].id.to_i64(), 0u8)
+        }
+        return true
+    }
+    if id == "shortcut:sidebar" {
+        // C++ Ctrl+B: `sidebarCollapsed = !sidebarCollapsed`.
+        s.sidebar_collapsed = !s.sidebar_collapsed
+        return true
+    }
+    if id == "shortcut:files-dock" {
+        // C++ Ctrl+Shift+S: with no tabs nothing happens (no toast, unlike `split:dock-files`);
+        // a docked or full-window Files view closes back to the terminal, otherwise it docks.
+        if !s.tabs.is_empty() {
+            if s.files_dock || s.view is .Sftp {
+                s.files_dock = false
+                s.view = .Terminal
+            } else {
+                s.files_dock = true
+                s.view = .Terminal
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// `.Edit(field, value)`: text-input edits keyed by the reference input ids.
+/// Final field id list:
+/// - auth: `onboarding-pw`, `onboarding-pw2`, `locked-pw`
+/// - palette: `palette-query` (resets selection to 0)
+/// - host editor: `host-editor:label`, `host-editor:hostname`, `host-editor:port`,
+///   `host-editor:username`, `host-editor:password`, `host-editor:tags`, `host-editor:notes`,
+///   `host-editor:new-group` (label/hostname/port/username/new-group clear their field error,
+///   matching host_editor.cpp watchField)
+/// - keychain: `keychain:name`, `keychain:passphrase`
+/// - snippets: `snippets:name`, `snippets:command`, `snippets:description`
+/// - forwarding: `fwd:name`, `fwd:bind-host`, `fwd:bind-port`, `fwd:target-host`, `fwd:target-port`
+/// - import/export: `ie:export-name`, `ie:export-pw`, `ie:export-pw2`, `ie:import-pw`
+/// - SFTP inline bars: `sftp:folder-input` (new-folder name), `sftp:rename-input` (rename name);
+///   Enter emits `submit:sftp:folder-input` / `submit:sftp:rename-input`
+fn rep_edit(mut s: RepState, field: str, value: str) {
+    if field == "onboarding-pw" {
+        s.onb_pw = value.clone()
+    } else if field == "onboarding-pw2" {
+        s.onb_pw2 = value.clone()
+    } else if field == "locked-pw" {
+        s.locked_pw = value.clone()
+    } else if field == "palette-query" {
+        s.palette.query = value.clone()
+        s.palette.selected = 0i64
+    } else if field == "host-editor:label" {
+        s.host_form.label = value.clone()
+        s.host_form.err_label = ""
+    } else if field == "host-editor:hostname" {
+        s.host_form.hostname = value.clone()
+        s.host_form.err_hostname = ""
+    } else if field == "host-editor:port" {
+        s.host_form.port = value.clone()
+        s.host_form.err_port = ""
+    } else if field == "host-editor:username" {
+        s.host_form.username = value.clone()
+        s.host_form.err_username = ""
+    } else if field == "host-editor:password" {
+        s.host_form.password = value.clone()
+    } else if field == "host-editor:tags" {
+        s.host_form.tags = value.clone()
+    } else if field == "host-editor:notes" {
+        s.host_form.notes = value.clone()
+    } else if field == "host-editor:new-group" {
+        s.host_form.new_group = value.clone()
+        s.host_form.group_error = ""
+    } else if field == "keychain:name" {
+        s.keychain.name = value.clone()
+    } else if field == "keychain:passphrase" {
+        s.keychain.passphrase = value.clone()
+    } else if field == "snippets:name" {
+        s.snippet.name = value.clone()
+    } else if field == "snippets:command" {
+        s.snippet.command = value.clone()
+    } else if field == "snippets:description" {
+        s.snippet.description = value.clone()
+    } else if field == "fwd:name" {
+        s.fwd.name = value.clone()
+    } else if field == "fwd:bind-host" {
+        s.fwd.bind_host = value.clone()
+    } else if field == "fwd:bind-port" {
+        s.fwd.bind_port = value.clone()
+    } else if field == "fwd:target-host" {
+        s.fwd.target_host = value.clone()
+    } else if field == "fwd:target-port" {
+        s.fwd.target_port = value.clone()
+    } else if field == "ie:export-name" {
+        s.ie.export_name = value.clone()
+    } else if field == "ie:export-pw" {
+        s.ie.export_pw = value.clone()
+    } else if field == "ie:export-pw2" {
+        s.ie.export_pw2 = value.clone()
+    } else if field == "ie:import-pw" {
+        s.ie.import_pw = value.clone()
+    } else if field == "sftp:folder-input" {
+        s.sftp.folder_edit = value.clone()
+    } else if field == "sftp:rename-input" {
+        s.sftp.rename_edit = value.clone()
+    }
+}

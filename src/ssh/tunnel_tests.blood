@@ -1,0 +1,630 @@
+/// Offline tests for local TCP forwarding primitives (tunnel.blood): pure channel packets,
+/// loopback listener/accept, refusal path and the relay pump. No external network access.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Test helpers (loopback only)
+// ---------------------------------------------------------------------------
+fn tunnel_test_connect(port: u16) -> i32 needs { std.sys.Net } fails { SshFailure } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec {
+        sec: 2i64,
+        nsec: 0i64,
+    }
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
+        .Ok(f) => f
+        .Err(_) => fail SshFailure.Network("test client couldn't connect on port ${port}")
+    }
+    std.os.into_raw(move fd)
+}
+
+fn tunnel_test_nonblocking(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn tunnel_test_send_all(raw: i32, data: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent = 0u64
+    let tries = 0u64
+    while sent < tx.len() && tries < 400u64 {
+        let fd = std.os.from_raw(raw)
+        let step: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            err => if tunnel_io_retry(err) {
+                0i64
+            } else {
+                -2i64
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if step < 0i64 {
+            break
+        }
+        if step == 0i64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        } else {
+            sent += step.to_u64()
+        }
+        tries += 1u64
+    }
+}
+
+fn tunnel_test_recv_upto(raw: i32, mut into: std.bytes.Bytes, max: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res: i64 = try {
+        std.sys.Net.recv_upto(fd, mut into, max)?.to_i64()
+    } catch {
+        err => if tunnel_io_retry(err) {
+            -1i64
+        } else {
+            -2i64
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn tunnel_test_recv_exact(raw: i32, want: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let tries = 0u64
+    while buf.len() < want && tries < 400u64 {
+        let r = tunnel_test_recv_upto(raw, mut buf, want - buf.len())
+        if r < 0i64 {
+            if r == -2i64 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        tries += 1u64
+    }
+    buf.into_vec()
+}
+
+fn tunnel_test_recv_eof(raw: i32) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let tries = 0u64
+    while tries < 400u64 {
+        let r = tunnel_test_recv_upto(raw, mut buf, 16u64)
+        if r == 0i64 {
+            return true
+        }
+        if r == -2i64 {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        tries += 1u64
+    }
+    false
+}
+
+fn tunnel_test_accept_wait(listener: i32) -> i32 needs { std.sys.Net, std.sys.Clock } {
+    let accepted = -1i32
+    let tries = 0u64
+    while accepted < 0i32 && tries < 400u64 {
+        match tcp_listener_accept(listener) {
+            .Some(fd) => {
+                accepted = fd
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+        tries += 1u64
+    }
+    accepted
+}
+
+/// Binds a loopback test listener on an ephemeral port (falling back to a high-port scan when
+/// the platform does not report the chosen port).
+fn tunnel_test_listen() -> (i32, u16) needs { std.sys.Net, std.sys.Clock } fails { SshFailure } {
+    let l = tcp_listener_listen("127.0.0.1", 0u16)?
+    let p = tcp_listener_port(l)
+    if p != 0u16 {
+        return (l, p)
+    }
+    raw_close(l)
+    let found = -1i32
+    let chosen = 0u16
+    let cand = 46000u16
+    while cand < 46100u16 && found < 0i32 {
+        let r: i32 = try {
+            tcp_listener_listen("127.0.0.1", cand)?
+        } catch {
+            _ => -1i32
+        }
+        if r >= 0i32 {
+            found = r
+            chosen = cand
+        }
+        cand += 1u16
+    }
+    if found < 0i32 {
+        fail SshFailure.Network("no free test port in 46000..46100")
+    }
+    (found, chosen)
+}
+
+fn tunnel_test_confirmation(recipient: u32, remote: u32, window: u32, maxpkt: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(17u64)
+    b.push_byte(91u8)
+    b.push_u32_be(recipient)
+    b.push_u32_be(remote)
+    b.push_u32_be(window)
+    b.push_u32_be(maxpkt)
+    b.into_vec()
+}
+
+fn tunnel_test_open_failure(reason: u32, desc: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64 + desc.len())
+    b.push_byte(92u8)
+    b.push_u32_be(0u32)
+    b.push_u32_be(reason)
+    let raw = std.bytes.of_str(desc)
+    b.push_u32_be(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+    b.push_u32_be(0u32)
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Pure: direct-tcpip open packet
+// ---------------------------------------------------------------------------
+test "direct-tcpip open packet encodes the RFC 4254 fields" {
+    let p = build_direct_tcpip_open("example.internal", 8080u16, "127.0.0.1", 50000u16)
+    // 1 + (4+12) + 4 + 4 + 4 + (4+16) + 4 + (4+9) + 4 = 70
+    assert p.len() == 70u64
+    // SSH_MSG_CHANNEL_OPEN (90)
+    assert p[0] == 90u8
+    // string "direct-tcpip"
+    assert p[1] == 0u8 && p[2] == 0u8 && p[3] == 0u8 && p[4] == 12u8
+    assert p[5] == 100u8 && p[16] == 112u8
+    // sender channel 0
+    assert p[17] == 0u8 && p[18] == 0u8 && p[19] == 0u8 && p[20] == 0u8
+    // initial window = LOCAL_WINDOW (0x00200000 = 2097152)
+    assert LOCAL_WINDOW == 2097152u32
+    assert p[21] == 0u8 && p[22] == 32u8 && p[23] == 0u8 && p[24] == 0u8
+    // max packet = LOCAL_MAX_PACKET (0x00008000 = 32768)
+    assert LOCAL_MAX_PACKET == 32768u32
+    assert p[25] == 0u8 && p[26] == 0u8 && p[27] == 128u8 && p[28] == 0u8
+    // target host: length 16 + "example.internal"
+    assert p[29] == 0u8 && p[30] == 0u8 && p[31] == 0u8 && p[32] == 16u8
+    let th = std.text.from_utf8_slice(p[33u64..49u64]) ?? ""
+    assert th == "example.internal"
+    // target port 8080 = 0x00001F90
+    assert p[49] == 0u8 && p[50] == 0u8 && p[51] == 31u8 && p[52] == 144u8
+    // originator host: length 9 + "127.0.0.1"
+    assert p[53] == 0u8 && p[54] == 0u8 && p[55] == 0u8 && p[56] == 9u8
+    let oh = std.text.from_utf8_slice(p[57u64..66u64]) ?? ""
+    assert oh == "127.0.0.1"
+    // originator port 50000 = 0x0000C350
+    assert p[66] == 0u8 && p[67] == 0u8 && p[68] == 195u8 && p[69] == 80u8
+}
+
+test "direct-tcpip open packet handles max ports and short host names" {
+    let p = build_direct_tcpip_open("h", 65535u16, "o", 65535u16)
+    assert p.len() == 1u64 + 16u64 + 4u64 + 4u64 + 4u64 + 5u64 + 4u64 + 5u64 + 4u64
+    assert p[29] == 0u8 && p[30] == 0u8 && p[31] == 0u8 && p[32] == 1u8
+    assert p[33] == 104u8
+    assert p[34] == 0u8 && p[35] == 0u8 && p[36] == 255u8 && p[37] == 255u8
+    assert p[38] == 0u8 && p[39] == 0u8 && p[40] == 0u8 && p[41] == 1u8
+    assert p[42] == 111u8
+    assert p[43] == 0u8 && p[44] == 0u8 && p[45] == 255u8 && p[46] == 255u8
+}
+
+// ---------------------------------------------------------------------------
+// Pure: CHANNEL_OPEN_CONFIRMATION / CHANNEL_OPEN_FAILURE
+// ---------------------------------------------------------------------------
+test "CHANNEL_OPEN_CONFIRMATION populates the remote channel state" {
+    let c = SshConn {}
+    apply_open_confirmation(mut c, tunnel_test_confirmation(0u32, 7u32, 1048576u32, 16384u32))?
+    assert c.local_ch == 0u32
+    assert c.remote_ch == 7u32
+    assert c.remote_window == 1048576u64
+    assert c.remote_maxpkt == 16384u64
+    assert c.local_window == LOCAL_WINDOW.to_u64()
+    assert c.kind == TUNNEL_KIND_DIRECT_TCPIP
+    assert c.kind == 3u8
+    assert c.open
+}
+
+test "CHANNEL_OPEN_CONFIRMATION with zero max packet falls back to 32768" {
+    let c = SshConn {}
+    apply_open_confirmation(mut c, tunnel_test_confirmation(0u32, 1u32, 64u32, 0u32))?
+    assert c.remote_ch == 1u32
+    assert c.remote_window == 64u64
+    assert c.remote_maxpkt == 32768u64
+    assert c.local_window == LOCAL_WINDOW.to_u64()
+    assert c.kind == 3u8
+}
+
+test "CHANNEL_OPEN_FAILURE maps reasons to readable errors" {
+    let e1 = open_failure_error(tunnel_test_open_failure(1u32, "no forwarding"))
+    match e1 {
+        SshFailure.Protocol(msg) => {
+            assert msg.contains("administratively prohibited")
+            assert msg.contains("no forwarding")
+            assert msg.contains("reason 1")
+        },
+        _ => assert false,
+    }
+    let e2 = open_failure_error(tunnel_test_open_failure(2u32, "Connection refused"))
+    match e2 {
+        SshFailure.Network(msg) => {
+            assert msg.contains("connect failed")
+            assert msg.contains("Connection refused")
+            assert msg.contains("reason 2")
+        },
+        _ => assert false,
+    }
+    let e3 = open_failure_error(tunnel_test_open_failure(3u32, ""))
+    match e3 {
+        SshFailure.Protocol(msg) => {
+            assert msg.contains("unknown channel type")
+            assert msg.contains("reason 3")
+        },
+        _ => assert false,
+    }
+    let e4 = open_failure_error(tunnel_test_open_failure(4u32, ""))
+    match e4 {
+        SshFailure.Protocol(msg) => assert msg.contains("resource shortage"),
+        _ => assert false,
+    }
+    let e5 = open_failure_error(tunnel_test_open_failure(99u32, ""))
+    match e5 {
+        SshFailure.Protocol(msg) => {
+            assert msg.contains("unknown reason")
+            assert msg.contains("99")
+        },
+        _ => assert false,
+    }
+    assert open_failure_reason_text(2u32) == "connect failed"
+}
+
+test "truncated channel packets fail safely" {
+    let empty: Vec<u8> = []
+    let short91: Vec<u8> = [91u8, 0u8, 0u8, 0u8, 0u8]
+    let c = SshConn {}
+    let bad_empty = try {
+        apply_open_confirmation(mut c, empty)?
+        0u8
+    } catch {
+        SshFailure.Protocol(_) => 1u8,
+        _ => 0u8,
+    }
+    assert bad_empty == 1u8
+    let c2 = SshConn {}
+    let bad_short = try {
+        apply_open_confirmation(mut c2, short91)?
+        0u8
+    } catch {
+        SshFailure.Protocol(_) => 1u8,
+        _ => 0u8,
+    }
+    assert bad_short == 1u8
+    assert c2.remote_ch == 0u32
+    assert c2.kind == 0u8
+    // Confirmation for a channel we never opened.
+    let c3 = SshConn {}
+    let bad_rcpt = try {
+        apply_open_confirmation(mut c3, tunnel_test_confirmation(5u32, 7u32, 100u32, 100u32))?
+        0u8
+    } catch {
+        SshFailure.Protocol(_) => 1u8,
+        _ => 0u8,
+    }
+    assert bad_rcpt == 1u8
+    assert c3.kind == 0u8
+    assert c3.remote_ch == 0u32
+    // Failure packets: too short, empty, wrong type.
+    let short92: Vec<u8> = [92u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    match open_failure_error(short92) {
+        SshFailure.Protocol(msg) => assert msg.contains("malformed"),
+        _ => assert false,
+    }
+    match open_failure_error(empty) {
+        SshFailure.Protocol(msg) => assert msg.contains("malformed"),
+        _ => assert false,
+    }
+    let wrong92: Vec<u8> = [91u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    match open_failure_error(wrong92) {
+        SshFailure.Protocol(msg) => assert msg.contains("malformed"),
+        _ => assert false,
+    }
+    // Description string cut off: readable, description dropped.
+    let cut_desc: Vec<u8> = [92u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 50u8, 65u8]
+    match open_failure_error(cut_desc) {
+        SshFailure.Network(msg) => assert msg.contains("connect failed"),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local TCP listener
+// ---------------------------------------------------------------------------
+test "tcp listener accept returns None when no client is waiting" {
+  provide { std.sys.Host } {
+    let (l, port) = tunnel_test_listen()?
+    assert port != 0u16
+    assert tcp_listener_port(l) == port
+    assert tcp_listener_port(-1i32) == 0u16
+    assert tcp_listener_accept(l) is .None
+    assert tcp_listener_accept(-1i32) is .None
+    raw_close(l)
+  }
+}
+
+test "tcp listener accepts a loopback client and moves bytes both ways" {
+  provide { std.sys.Host } {
+    let (l, port) = tunnel_test_listen()?
+    let client = tunnel_test_connect(port)?
+    let server = tunnel_test_accept_wait(l)
+    assert server >= 0i32
+    // client -> accepted
+    tunnel_test_send_all(client, b"ping")
+    let got = tunnel_test_recv_exact(server, 4u64)
+    let txt = std.text.from_utf8(got) ?? ""
+    assert txt == "ping"
+    // accepted -> client
+    tunnel_test_nonblocking(client)
+    tunnel_test_send_all(server, b"pong")
+    let back = tunnel_test_recv_exact(client, 4u64)
+    let btxt = std.text.from_utf8(back) ?? ""
+    assert btxt == "pong"
+    raw_close(server)
+    raw_close(client)
+    raw_close(l)
+  }
+}
+
+test "tcp listener reports bind conflicts and bad bind addresses" {
+  provide { std.sys.Host } {
+    let (l, port) = tunnel_test_listen()?
+    let conflict = try {
+        let l2 = tcp_listener_listen("127.0.0.1", port)?
+        raw_close(l2)
+        0u8
+    } catch {
+        SshFailure.Network(msg) => if msg.contains("Couldn't listen on 127.0.0.1:${port}") {
+            1u8
+        } else {
+            0u8
+        },
+        _ => 0u8,
+    }
+    assert conflict == 1u8
+    let bad_addr = try {
+        let l3 = tcp_listener_listen("not-an-ip", 18080u16)?
+        raw_close(l3)
+        0u8
+    } catch {
+        SshFailure.Network(msg) => if msg.contains("not a valid bind address") {
+            1u8
+        } else {
+            0u8
+        },
+        _ => 0u8,
+    }
+    assert bad_addr == 1u8
+    // Binding "localhost" means loopback and should work on a fresh port.
+    let (l4, port4) = tunnel_test_listen()?
+    raw_close(l4)
+    let lh = try {
+        tcp_listener_listen("localhost", port4)?
+    } catch {
+        _ => -1i32
+    }
+    assert lh >= 0i32
+    raw_close(lh)
+    raw_close(l)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// open_tunnel refusal path (no SSH peer is reachable on 127.0.0.1:1)
+// ---------------------------------------------------------------------------
+test "open_tunnel fails on a refused local port without hanging" {
+  provide { std.sys.Host } {
+    let t0 = std.perf.now_ns()
+    let target = SshTarget {
+        label: "refused",
+        hostname: "127.0.0.1",
+        port: 1u16,
+        username: "user",
+        password: "pw",
+        auth: .Password,
+    }
+    let known: Vec<bloodterm.model.KnownHost> = []
+    let code = try {
+        let c = open_tunnel(target, known, "example.internal", 80u16, "127.0.0.1", 40000u16)?
+        close_conn(mut c)
+        0u8
+    } catch {
+        SshFailure.Network(_) => 1u8,
+        _ => 0u8,
+    }
+    let elapsed = std.perf.now_ns() - t0
+    assert code == 1u8
+    assert elapsed < 6_000_000_000u64
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Relay pump
+// ---------------------------------------------------------------------------
+test "tunnel_trim_sent keeps the unsent tail" {
+    let none = tunnel_trim_sent(b"abcdef", 0u64)
+    let s0 = std.text.from_utf8(none) ?? ""
+    assert s0 == "abcdef"
+    let two = tunnel_trim_sent(b"abcdef", 2u64)
+    let s2 = std.text.from_utf8(two) ?? ""
+    assert s2 == "cdef"
+    let all = tunnel_trim_sent(b"abc", 3u64)
+    assert all.len() == 0u64
+    let over = tunnel_trim_sent(b"abc", 99u64)
+    assert over.len() == 0u64
+}
+
+test "tunnel_io_retry recognizes WouldBlock" {
+    let wb = std.sys.io(std.sys.IoKind.WouldBlock, "test")
+    assert tunnel_io_retry(wb)
+    let denied = std.sys.io(std.sys.IoKind.Denied, "test")
+    assert !tunnel_io_retry(denied)
+}
+
+test "tunnel_pump closes the client socket when the SSH side is already closed" {
+  provide { std.sys.Host } {
+    let (l, port) = tunnel_test_listen()?
+    let client = tunnel_test_connect(port)?
+    let server = tunnel_test_accept_wait(l)
+    assert server >= 0i32
+    tunnel_test_nonblocking(client)
+    let t = tunnel_conn_new(server, SshConn {
+        fd: -1i32,
+        open: false,
+    })
+    assert !t.closed
+    assert t.client_fd == server
+    assert t.ssh.fd == -1i32
+    assert t.out_buf.len() == 0u64
+    let alive = tunnel_pump(mut t)
+    assert !alive
+    assert t.closed
+    assert t.client_fd == -1i32
+    // The local peer sees the client socket close.
+    assert tunnel_test_recv_eof(client)
+    // Close and pump after close are safe no-ops.
+    tunnel_close(mut t)
+    assert !tunnel_pump(mut t)
+    raw_close(client)
+    raw_close(l)
+  }
+}
+
+test "tunnel_pump relays buffered SSH output and client bytes to a fake server" {
+  provide { std.sys.Host } {
+    // Local client pair: `server` is the accepted socket the tunnel owns, `client` is the app.
+    let (l1, port1) = tunnel_test_listen()?
+    let client = tunnel_test_connect(port1)?
+    let server = tunnel_test_accept_wait(l1)
+    assert server >= 0i32
+    tunnel_test_nonblocking(client)
+    // Fake SSH side: a plaintext loopback pair where `fake_peer` plays the server.
+    let (l2, port2) = tunnel_test_listen()?
+    let fake_peer = tunnel_test_connect(port2)?
+    let fake_ssh = tunnel_test_accept_wait(l2)
+    assert fake_ssh >= 0i32
+    tunnel_test_nonblocking(fake_peer)
+    let ssh = SshConn {
+        fd: fake_ssh,
+        open: true,
+        remote_window: 65536u64,
+        remote_maxpkt: 32768u64,
+        kind: 3u8,
+    }
+    let t = tunnel_conn_new(server, ssh)
+    // 1) SSH -> client: bytes already collected on the connection reach the client socket.
+    t.ssh.recv_bytes.push_bytes(b"hello")
+    assert tunnel_pump(mut t)
+    let got = tunnel_test_recv_exact(client, 5u64)
+    let txt = std.text.from_utf8(got) ?? ""
+    assert txt == "hello"
+    // 2) client -> SSH: the client's bytes become a plaintext CHANNEL_DATA packet on the fake
+    // SSH socket and are charged against the remote window.
+    tunnel_test_send_all(client, b"abc")
+    assert tunnel_pump(mut t)
+    assert t.ssh.remote_window == 65533u64
+    assert t.out_buf.len() == 0u64
+    let len_bytes = tunnel_test_recv_exact(fake_peer, 4u64)
+    assert len_bytes.len() == 4u64
+    let pkt_len = (len_bytes[0].to_u64() << 24u64) | (len_bytes[1].to_u64() << 16u64)
+        | (len_bytes[2].to_u64() << 8u64) | len_bytes[3].to_u64()
+    // payload = 94 + channel(4) + string len(4) + "abc"(3) = 12, plus pad byte and padding.
+    assert pkt_len >= 17u64
+    let rest = tunnel_test_recv_exact(fake_peer, pkt_len)
+    assert rest.len() == pkt_len
+    let pad = rest[0].to_u64()
+    let payload_len = pkt_len - pad - 1u64
+    assert payload_len == 12u64
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    payload.push_bytes(rest[1u64..1u64 + payload_len])
+    let body = std.text.from_utf8(payload.into_vec()) ?? ""
+    assert body.contains("abc")
+    assert rest[1] == 94u8
+    // 3) A third pump with nothing to move keeps the tunnel alive.
+    assert tunnel_pump(mut t)
+    assert !t.closed
+    // 4) Closing sends CHANNEL_CLOSE, closes the client socket and marks the tunnel closed.
+    tunnel_close(mut t)
+    assert t.closed
+    assert t.client_fd == -1i32
+    assert t.ssh.fd == -1i32
+    assert tunnel_test_recv_eof(client)
+    raw_close(client)
+    raw_close(fake_peer)
+    raw_close(l1)
+    raw_close(l2)
+  }
+}
+
+test "incoming CHANNEL_OPEN is refused with an RFC 4254 CHANNEL_OPEN_FAILURE" {
+  provide { std.sys.Host } {
+    // Plaintext loopback pair standing in for an SSH transport (`enc_in/enc_out` off).
+    let (l, port) = tunnel_test_listen()?
+    let peer = tunnel_test_connect(port)?
+    let server = tunnel_test_accept_wait(l)
+    assert server >= 0i32
+    tunnel_test_nonblocking(peer)
+    let c = SshConn {
+        fd: server,
+        open: true,
+    }
+    // CHANNEL_OPEN (90): type "forwarded-tcpip", sender channel 5, window, max packet.
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(90u8)
+    let typ = std.bytes.of_str("forwarded-tcpip")
+    b.push_u32_be(typ.len().to_u32())
+    b.push_bytes(typ.view_of())
+    b.push_u32_be(5u32)
+    b.push_u32_be(65536u32)
+    b.push_u32_be(32768u32)
+    handle_packet(mut c, b.into_vec())?
+    // Read the plaintext reply frame: u32 length, pad length byte, payload, padding.
+    let len_bytes = tunnel_test_recv_exact(peer, 4u64)
+    assert len_bytes.len() == 4u64
+    let pkt_len = (len_bytes[0].to_u64() << 24u64) | (len_bytes[1].to_u64() << 16u64)
+        | (len_bytes[2].to_u64() << 8u64) | len_bytes[3].to_u64()
+    let rest = tunnel_test_recv_exact(peer, pkt_len)
+    assert rest.len() == pkt_len
+    let pad = rest[0].to_u64()
+    let payload_len = pkt_len - pad - 1u64
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    payload.push_bytes(rest[1u64..1u64 + payload_len])
+    let payload_vec = payload.into_vec()
+    let r = std.bytes.Reader.new(payload_vec)
+    // byte 92, uint32 recipient channel (the sender's channel 5), uint32 reason 1.
+    assert (r.u8() ?? 0u8) == 92u8
+    assert (r.u32_be() ?? 0u32) == 5u32
+    assert (r.u32_be() ?? 0u32) == 1u32
+    // string description, string language tag (empty), and nothing after it.
+    let desc_len = r.u32_be() ?? 0u32
+    let desc = r.take(desc_len.to_u64()) ?? []
+    let desc_s = std.text.from_utf8_slice(desc) ?? ""
+    assert desc_s == "Administratively prohibited"
+    let lang_len = r.u32_be() ?? 1u32
+    assert lang_len == 0u32
+    // The payload ends right after the language string length.
+    assert payload_len == 1u64 + 4u64 + 4u64 + 4u64 + desc_len.to_u64() + 4u64
+    raw_close(server)
+    raw_close(peer)
+    raw_close(l)
+  }
+}

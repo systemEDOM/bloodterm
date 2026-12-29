@@ -1,0 +1,181 @@
+/// Windows device unlock (keychain): wraps the vault DEK under a random 32-byte keychain key
+/// stored in Windows Credential Manager. The wrapped blob uses the same sealed layout and AAD
+/// scheme as `wrapped_dek`: `0x01 || nonce(24) || ct+tag(16)` with AAD
+/// `<vault_id>|vault_meta|1|keychain_wrapped_dek` (see bloodterm.crypto.seal_bytes / wrap_dek).
+namespace bloodterm.vault
+
+// Credential Manager location kept from the original Rust app (vaults created by it keep
+// working): target "RustyTerm:vault:<vault_id>", user "vault:<vault_id>" (the Win32 wrapper
+// derives the user from the target suffix after "RustyTerm:vault:").
+const CRED_TARGET_PREFIX: str = "RustyTerm:vault:"
+const KEYCHAIN_FIELD: str = "keychain_wrapped_dek"
+const KEYCHAIN_KEY_LEN: u64 = 32u64
+const KEYCHAIN_BLOB_MIN: u64 = 41u64
+const CRED_READ_CAP: u64 = 64u64
+
+fn cred_target(vault_id: str) -> str {
+    "${CRED_TARGET_PREFIX}${vault_id}"
+}
+
+/// Stores `secret` as the credential under `target` (1 ok / 0 fail).
+fn cred_write_key(target: str, secret: [u8]) -> bool needs { bloodterm.WinSys } {
+    let tb = std.bytes.of_str(target)
+    bloodterm.win_cred_write(tb.view_of(), secret) == 1u64
+}
+
+/// Reads the credential under `target`; empty when missing, too large or failed (the keychain
+/// key is exactly 32 bytes, so callers check the length).
+fn cred_read_key(target: str) -> Vec<u8> needs { bloodterm.WinSys } {
+    let tb = std.bytes.of_str(target)
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(CRED_READ_CAP, 0u8)
+        let n = bloodterm.win_cred_read(tb.view_of(), mut out)
+        if n <= 0i64 {
+            []
+        } else {
+            bytes_of(out[0u64..n.to_u64()])
+        }
+    }
+}
+
+/// Deletes the credential under `target` (missing counts as success).
+fn cred_delete_key(target: str) -> bool needs { bloodterm.WinSys } {
+    let tb = std.bytes.of_str(target)
+    bloodterm.win_cred_delete(tb.view_of()) == 1u64
+}
+
+/// Enables Windows device unlock for the vault in `dir`.
+///
+/// Verifies `master` by unwrapping the vault DEK, generates a random 32-byte keychain key,
+/// wraps the DEK under it with XChaCha20-Poly1305 (AAD `<vault_id>|vault_meta|1|keychain_wrapped_dek`,
+/// blob `0x01|nonce24|ct+tag`), stores the keychain key in Windows Credential Manager under
+/// `RustyTerm:vault:<vault_id>` and saves the wrapped blob with `keychain_enabled = 1` in
+/// `vault_meta`. If the DB update fails, the stored credential is deleted again (rollback).
+///
+/// Errors: `WrongPassword` (master does not unwrap the DEK), `Crypto` (RNG/seal failure),
+/// `Io` (credential store write failed), plus vault open/metadata/DB errors.
+pub fn enable_keychain(dir: str, master: str) -> () needs {
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError } {
+    let db = open_rw(db_path(dir))?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let meta = load_meta(mut db)?
+    // Verify the master password by unwrapping the DEK (same check as unlock_vault).
+    let kek = match (try bloodterm.crypto.derive_key(
+        master,
+        meta.kdf_salt,
+        meta.kdf_memory_kib,
+        meta.kdf_iterations,
+        meta.kdf_parallelism,
+    )) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.WrongPassword
+    }
+    let dek = match (try bloodterm.crypto.unwrap_dek(
+        kek,
+        meta.vault_id,
+        "wrapped_dek",
+        meta.wrapped_dek,
+    )) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.WrongPassword
+    }
+    let kc_vec = match (try bloodterm.crypto.random_bytes(KEYCHAIN_KEY_LEN)) {
+        .Ok(v) => v
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+    let kc = match (try key32(kc_vec)) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Random)
+    }
+    let wrapped = match (try bloodterm.crypto.wrap_dek(kc, meta.vault_id, KEYCHAIN_FIELD, dek)) {
+        .Ok(w) => w
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.Seal)
+    }
+    let target = cred_target(meta.vault_id)
+    if !cred_write_key(target, kc) {
+        fail VaultError.Io
+    }
+    let now = bloodterm.model.now_millis()
+    let updated = try xrun(
+        mut db,
+        "UPDATE vault_meta SET keychain_wrapped_dek = ?, keychain_enabled = 1, updated_at = ? WHERE id = 1",
+        [bsqlite.OwnedVal.blob(wrapped), bsqlite.OwnedVal.Int(now)],
+    )
+    match updated {
+        .Ok(_) => ()
+        .Err(_) => {
+            // Roll back the credential so no stale keychain key is left behind.
+            let _ = cred_delete_key(target)
+            fail VaultError.Db
+        }
+    }
+}
+
+/// Unlocks the vault in `dir` with the key saved by `enable_keychain` (no master password).
+///
+/// Reads `keychain_enabled`/`keychain_wrapped_dek` from `vault_meta`, reads the 32-byte keychain
+/// key from Windows Credential Manager (`RustyTerm:vault:<vault_id>`), decrypts the wrapped DEK
+/// and returns the unlocked session (same shape as `unlock_vault`; `session.dek` is the DEK).
+///
+/// Errors: `Locked` (device unlock is not enabled for this vault), `Crypto(DecryptionFailed)`
+/// (credential missing/wrong size or wrapped DEK fails to open), plus `read_meta` errors.
+pub fn unlock_with_device(dir: str) -> VaultSession needs {
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError } {
+    let meta = read_meta(dir)?
+    if !meta.keychain_enabled || meta.keychain_wrapped_dek.len() < KEYCHAIN_BLOB_MIN {
+        fail VaultError.Locked
+    }
+    let kc_vec = cred_read_key(cred_target(meta.vault_id))
+    if kc_vec.len() != KEYCHAIN_KEY_LEN {
+        fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+    let kc = match (try key32(kc_vec)) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+    let dek = match (try bloodterm.crypto.unwrap_dek(
+        kc,
+        meta.vault_id,
+        KEYCHAIN_FIELD,
+        meta.keychain_wrapped_dek,
+    )) {
+        .Ok(k) => k
+        .Err(_) => fail VaultError.Crypto(bloodterm.crypto.CryptoError.DecryptionFailed)
+    }
+    unlock_with_dek(dir, meta.vault_id, dek)
+}
+
+/// Disables Windows device unlock for the vault in `dir` (explicit-lock semantics): deletes the
+/// credential `RustyTerm:vault:<vault_id>` and clears `keychain_wrapped_dek` + `keychain_enabled`
+/// in `vault_meta`. `vault_id` may be empty to use the id stored in the vault; a non-empty id
+/// must match it. Credential deletion is idempotent (missing is fine) and a delete API error does
+/// not block clearing the vault metadata, so the saved key can never unlock the vault again.
+///
+/// Errors: `InvalidInput` (vault_id mismatch), plus `read_meta`/DB errors.
+pub fn disable_keychain(dir: str, vault_id: str) -> () needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} fails { VaultError } {
+    let meta = read_meta(dir)?
+    if !vault_id.is_empty() && vault_id != meta.vault_id {
+        fail VaultError.InvalidInput("vault id does not match this vault")
+    }
+    let _ = cred_delete_key(cred_target(meta.vault_id))
+    let db = open_rw(db_path(dir))?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let now = bloodterm.model.now_millis()
+    let _ = xrun(
+        mut db,
+        "UPDATE vault_meta SET keychain_wrapped_dek = NULL, keychain_enabled = 0, updated_at = ? WHERE id = 1",
+        [bsqlite.OwnedVal.Int(now)],
+    )?
+}

@@ -1,0 +1,788 @@
+/// CppTerm's full icon set (all 44 glyphs of `src/ui/icons.h` / `icons.cpp`) and brand mark,
+/// drawn through the engine canvas with a small SVG path interpreter that mirrors
+/// `drawSvgPath` (24x24 viewBox, square-scaled and centred, round caps and joins, stroke width
+/// 1.7/1.55/1.45 px by drawn size; filled glyphs StarFill and Bolt via a triangle fan).
+namespace bloodterm
+
+@derive(Eq, Copy)
+pub enum RepIcon {
+    Search
+    Plus
+    Minus
+    Key
+    ShieldCheck
+    Snippets
+    Forward
+    Transfer
+    Sliders
+    PanelLeft
+    PanelRight
+    Folder
+    Server
+    Terminal
+    Lock
+    Sun
+    Moon
+    X
+    Star
+    StarFill
+    ChevronDown
+    Check
+    Bolt
+    Shield
+    File
+    FileText
+    FileScript
+    Archive
+    ImageFile
+    Upload
+    Download
+    Refresh
+    Trash
+    Pencil
+    Copy
+    ChevronRight
+    ChevronLeft
+    ArrowRight
+    Warning
+    Info
+    Eye
+    EyeOff
+    Globe
+    Wifi
+}
+
+const REP_BRAND_LOOP: str = "M 56.39 27.75 L 40.3 13.26 A 19.5 19.5 0 1 0 40.3 42.24 Z"
+const REP_BRAND_BAR: str = "M 41.5 55.75 H 55.75"
+
+/// Path data in the 24x24 icon viewBox, transcribed from CppTerm `src/ui/icons.cpp`.
+pub fn rep_icon_path(icon: RepIcon) -> str {
+    match icon {
+        .Search => "M10.5 4.5 a6 6 0 1 1 0 12 a6 6 0 1 1 0 -12 M15 15 L20 20"
+        .Plus => "M12 5 v14 M5 12 h14"
+        .Minus => "M5 12 h14"
+        .Key => "M4.5 8.5 a4 4 0 1 1 8 0 a4 4 0 1 1 -8 0 M11.4 11.4 L19.5 19.5 M15.8 15.8 l2.4 -2.4 M18 18 l2.4 -2.4"
+        .ShieldCheck => "M12 3.2 L19 5.8 V11.8 C19 16 16.2 19.4 12 21 C7.8 19.4 5 16 5 11.8 V5.8 Z M9 11.8 l2.2 2.2 L15.4 9.6"
+        .Snippets => "M8.5 7.5 L4 12 l4.5 4.5 M15.5 7.5 L20 12 l-4.5 4.5 M13.6 5.5 l-3.2 13"
+        .Forward => "M4 8.5 h16 M16.5 5 l3.5 3.5 -3.5 3.5 M20 15.5 H4 M7.5 12 L4 15.5 7.5 19"
+        .Transfer => "M12 3.5 v11 M8 10.5 l4 4 4 -4 M4.5 16.5 v2.5 a1.5 1.5 0 0 0 1.5 1.5 h12 a1.5 1.5 0 0 0 1.5 -1.5 v-2.5"
+        .Sliders => "M4 7 h3.3 M10.7 7 h9.3 M4 12 h9.3 M17.3 12 h2.7 M4 17 h1.3 M7.7 17 h12.3 M9 5.2 a1.8 1.8 0 1 1 0 3.6 a1.8 1.8 0 1 1 0 -3.6 M15 10.2 a1.8 1.8 0 1 1 0 3.6 a1.8 1.8 0 1 1 0 -3.6 M7 15.2 a1.8 1.8 0 1 1 0 3.6 a1.8 1.8 0 1 1 0 -3.6"
+        .PanelLeft => "M4.5 5.5 h15 a1 1 0 0 1 1 1 v11 a1 1 0 0 1 -1 1 h-15 a1 1 0 0 1 -1 -1 v-11 a1 1 0 0 1 1 -1 z M9.5 5.5 v13"
+        .PanelRight => "M4.5 5.5 h15 a1 1 0 0 1 1 1 v11 a1 1 0 0 1 -1 1 h-15 a1 1 0 0 1 -1 -1 v-11 a1 1 0 0 1 1 -1 z M14.5 5.5 v13"
+        .Folder => "M3.5 7.5 a2 2 0 0 1 2 -2 h3.9 a2 2 0 0 1 1.6 0.8 l0.9 1.2 h6.6 a2 2 0 0 1 2 2 v7.5 a2 2 0 0 1 -2 2 h-13 a2 2 0 0 1 -2 -2 z"
+        .Server => "M5.5 4.5 h13 a1.5 1.5 0 0 1 1.5 1.5 v3 a1.5 1.5 0 0 1 -1.5 1.5 h-13 a1.5 1.5 0 0 1 -1.5 -1.5 v-3 a1.5 1.5 0 0 1 1.5 -1.5 z M5.5 13.5 h13 a1.5 1.5 0 0 1 1.5 1.5 v3 a1.5 1.5 0 0 1 -1.5 1.5 h-13 a1.5 1.5 0 0 1 -1.5 -1.5 v-3 a1.5 1.5 0 0 1 1.5 -1.5 z M7.5 7.5 h.01 M7.5 16.5 h.01 M11 7.5 h4.5 M11 16.5 h4.5"
+        .Terminal => "M4.5 5.5 h15 a2 2 0 0 1 2 2 v9 a2 2 0 0 1 -2 2 h-15 a2 2 0 0 1 -2 -2 v-9 a2 2 0 0 1 2 -2 z M7 10 l3.2 2.6 -3.2 2.6 M12.8 15.6 h4.6"
+        .Lock => "M6.5 10.5 h11 a1 1 0 0 1 1 1 v7 a1 1 0 0 1 -1 1 h-11 a1 1 0 0 1 -1 -1 v-7 a1 1 0 0 1 1 -1 z M8.5 10.5 V8 a3.5 3.5 0 0 1 7 0 v2.5 M12 14.2 v2.4"
+        .Sun => "M12 8 a4 4 0 1 1 0 8 a4 4 0 1 1 0 -8 M12 2.6 v2.1 M12 19.3 v2.1 M2.6 12 h2.1 M19.3 12 h2.1 M5.4 5.4 l1.5 1.5 M17.1 17.1 l1.5 1.5 M18.6 5.4 l-1.5 1.5 M6.9 17.1 l-1.5 1.5"
+        .Moon => "M20 14.2 A8.5 8.5 0 1 1 9.8 4 A6.8 6.8 0 0 0 20 14.2 Z"
+        .X => "M6.5 6.5 L17.5 17.5 M17.5 6.5 L6.5 17.5"
+        .Star => "M12 3.8 l2.55 5.17 5.7 0.83 -4.13 4.02 0.98 5.68 L12 16.82 6.9 19.5 7.88 13.82 3.75 9.8 9.45 8.97 Z"
+        .StarFill => "M12 3.8 l2.55 5.17 5.7 0.83 -4.13 4.02 0.98 5.68 L12 16.82 6.9 19.5 7.88 13.82 3.75 9.8 9.45 8.97 Z"
+        .ChevronDown => "M5.5 9.5 L12 16 l6.5 -6.5"
+        .Check => "M5 12.6 l4.6 4.6 L19 7"
+        .Bolt => "M13.4 2.4 L4.6 13.6 h6 L9.2 21.6 19.4 10.2 h-6 z"
+        .Shield => "M12 3.2 L19 5.8 V11.8 C19 16 16.2 19.4 12 21 C7.8 19.4 5 16 5 11.8 V5.8 Z"
+        .File => "M7 3.5 h6.8 l4.2 4.2 v11.8 a1 1 0 0 1 -1 1 h-10 a1 1 0 0 1 -1 -1 v-15 a1 1 0 0 1 1 -1 z M13.5 3.5 v4.5 h4.5"
+        .FileText => "M7 3.5 h6.8 l4.2 4.2 v11.8 a1 1 0 0 1 -1 1 h-10 a1 1 0 0 1 -1 -1 v-15 a1 1 0 0 1 1 -1 z M13.5 3.5 v4.5 h4.5 M8.8 12.2 h6.4 M8.8 15.6 h6.4 M8.8 8.9 h2.2"
+        .FileScript => "M7 3.5 h6.8 l4.2 4.2 v11.8 a1 1 0 0 1 -1 1 h-10 a1 1 0 0 1 -1 -1 v-15 a1 1 0 0 1 1 -1 z M13.5 3.5 v4.5 h4.5 M10.2 12 l-1.9 2.4 1.9 2.4 M13.8 12 l1.9 2.4 -1.9 2.4"
+        .Archive => "M4 8 h16 v11 a1 1 0 0 1 -1 1 h-14 a1 1 0 0 1 -1 -1 z M3 4.5 h18 v3.5 h-18 z M10 12 h4"
+        .ImageFile => "M4.5 5.5 h15 a1.5 1.5 0 0 1 1.5 1.5 v10 a1.5 1.5 0 0 1 -1.5 1.5 h-12 a1.5 1.5 0 0 1 -1.5 -1.5 v-10 a1.5 1.5 0 0 1 1.5 -1.5 z M8.6 10 a1.2 1.2 0 1 1 0 -2.4 a1.2 1.2 0 1 1 0 2.4 M3.5 16.2 l5 -4.6 4 3.6 3 -2.6 4.5 4"
+        .Upload => "M12 15.5 V4.5 M7.5 9 L12 4.5 L16.5 9 M5 19.5 h14"
+        .Download => "M12 4.5 V15.5 M7.5 11 L12 15.5 L16.5 11 M5 19.5 h14"
+        .Refresh => "M19.5 12 a7.5 7.5 0 1 1 -2.4 -5.5 M19.8 4.5 v4 h-4"
+        .Trash => "M4.5 6.8 h15 M9.2 6.8 V4.5 h5.6 v2.3 M6.8 6.8 l0.9 12.7 h8.6 l0.9 -12.7 M10 10.8 v5 M14 10.8 v5"
+        .Pencil => "M4 20 l1 -4.6 L16.2 4.2 a1.3 1.3 0 0 1 1.8 0 l1.8 1.8 a1.3 1.3 0 0 1 0 1.8 L8.6 19 Z M14.3 6.1 l3.6 3.6"
+        .Copy => "M9 9 h10.5 v10.5 h-10.5 z M15 9 V4.5 h-10.5 v10.5 h4.5"
+        .ChevronRight => "M9.5 5.5 L16 12 l-6.5 6.5"
+        .ChevronLeft => "M14.5 5.5 L8 12 l6.5 6.5"
+        .ArrowRight => "M4 12 h15 M13 6 l6 6 -6 6"
+        .Warning => "M12 3.8 L21.3 19.8 H2.7 Z M12 9.5 v4.6 M12 17.1 v0.01"
+        .Info => "M12 3.5 a8.5 8.5 0 1 1 0 17 a8.5 8.5 0 1 1 0 -17 M12 11 v5.5 M12 7.6 v0.01"
+        .Eye => "M2.8 12 C5.2 7.4 8.5 5.2 12 5.2 s6.8 2.2 9.2 6.8 c-2.4 4.6 -5.7 6.8 -9.2 6.8 s-6.8 -2.2 -9.2 -6.8 z M12 9.2 a2.8 2.8 0 1 1 0 5.6 a2.8 2.8 0 1 1 0 -5.6"
+        .EyeOff => "M2.8 12 C5.2 7.4 8.5 5.2 12 5.2 s6.8 2.2 9.2 6.8 c-2.4 4.6 -5.7 6.8 -9.2 6.8 s-6.8 -2.2 -9.2 -6.8 z M12 9.2 a2.8 2.8 0 1 1 0 5.6 a2.8 2.8 0 1 1 0 -5.6 M4 4 L20 20"
+        .Globe => "M12 3.5 a8.5 8.5 0 1 1 0 17 a8.5 8.5 0 1 1 0 -17 M3.5 12 h17 M12 3.5 c2.5 2.4 3.8 5.3 3.8 8.5 s-1.3 6.1 -3.8 8.5 c-2.5 -2.4 -3.8 -5.3 -3.8 -8.5 s1.3 -6.1 3.8 -8.5 z"
+        .Wifi => "M3.5 9.2 C8.2 4.9 15.8 4.9 20.5 9.2 M6.6 12.6 C9.6 9.8 14.4 9.8 17.4 12.6 M9.7 16 C11 14.8 13 14.8 14.3 16 M12 19.2 v0.01"
+    }
+}
+
+/// True for glyphs drawn as filled paths (no stroke), matching CppTerm's `IconSpec.filled`.
+pub fn rep_icon_filled(icon: RepIcon) -> bool {
+    if icon is .StarFill || icon is .Bolt {
+        true
+    } else {
+        false
+    }
+}
+
+fn rep_pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+/// Stroke width rule from `drawIcon`: 1.7 px for drawn sizes >= 18, 1.55 for >= 14, else 1.45.
+pub fn rep_icon_stroke_w(size: f32) -> f32 {
+    if size >= 18.0 {
+        1.7
+    } else if size >= 14.0 {
+        1.55
+    } else {
+        1.45
+    }
+}
+
+/// Emits one icon as its own canvas node of `size` x `size` logical px.
+pub fn rep_icon<M>(mut v: ui.View<M>, key: str, icon: RepIcon, size: f32, ink: ui.Color) {
+    v.canvas_styled(key, ui.Size {
+        w: size,
+        h: size,
+    }, v.style(ui.Style { pad: ui.Insets.all(0.0) }), |mut c, _| {
+        rep_draw_icon(mut c, icon, size, ink)
+    })
+}
+
+/// Paints `icon` into a canvas whose box is `size` x `size`, using box-local coordinates.
+pub fn rep_draw_icon(mut c: ui.canvas.Ctx, icon: RepIcon, size: f32, ink: ui.Color) {
+    let d = rep_icon_path(icon)
+    let k = size / 24.0
+    if rep_icon_filled(icon) {
+        rep_svg_fill(mut c, d, k, ink)
+    } else {
+        rep_svg_stroke(mut c, d, k, ink, rep_icon_stroke_w(size))
+    }
+}
+
+/// Emits the brand mark (64-unit grid) as its own canvas node of `size` x `size` logical px.
+pub fn rep_brand_mark<M>(mut v: ui.View<M>, key: str, size: f32, loop_color: ui.Color, accent_color: ui.Color) {
+    v.canvas_styled(key, ui.Size {
+        w: size,
+        h: size,
+    }, v.style(ui.Style { pad: ui.Insets.all(0.0) }), |mut c, _| {
+        rep_draw_brand_mark(mut c, size, loop_color, accent_color)
+    })
+}
+
+/// CppTerm `drawBrandMark`: loop path in `loop_color`, cursor bar in `accent_color`, stroke
+/// width `8.5 * side / 64`.
+pub fn rep_draw_brand_mark(mut c: ui.canvas.Ctx, size: f32, loop_color: ui.Color, accent_color: ui.Color) {
+    let k = size / 64.0
+    let sw = 8.5 * k
+    rep_svg_stroke(mut c, REP_BRAND_LOOP, k, loop_color, sw)
+    rep_svg_stroke(mut c, REP_BRAND_BAR, k, accent_color, sw)
+}
+
+// ---------------------------------------------------------------------------
+// SVG path interpreter
+// ---------------------------------------------------------------------------
+
+fn rep_is_cmd(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn rep_skip_sep(d: str, from: u64) -> u64 {
+    let i = from
+    let n = d.len
+    loop {
+        if i >= n {
+            break
+        }
+        let b = d.byte(i)
+        if b == 32u8 || b == 44u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Reads one decimal number (optional sign, digits, optional fraction); returns
+/// `(value, next_index, ok)`.
+fn rep_read_num(d: str, from: u64) -> (f32, u64, bool) {
+    let i = rep_skip_sep(d, from)
+    let n = d.len
+    if i >= n {
+        return (0.0, from, false)
+    }
+    let neg = false
+    let b0 = d.byte(i)
+    if b0 == 45u8 {
+        neg = true
+        i += 1u64
+    } else if b0 == 43u8 {
+        i += 1u64
+    }
+    let ip: f64 = 0.0
+    let got = false
+    loop {
+        if i >= n {
+            break
+        }
+        let b = d.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            ip = ip * 10.0 + (b - 48u8).to_f64()
+            got = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let frac: f64 = 0.0
+    let fs: f64 = 0.1
+    if i < n && d.byte(i) == 46u8 {
+        i += 1u64
+        loop {
+            if i >= n {
+                break
+            }
+            let b = d.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                frac = frac + (b - 48u8).to_f64() * fs
+                fs = fs * 0.1
+                got = true
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if !got {
+        return (0.0, from, false)
+    }
+    let v = ip + frac
+    if neg {
+        v = 0.0 - v
+    }
+    (v.to_f32(), i, true)
+}
+
+fn rep_line(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, k: f32, st: ui.canvas.StrokeStyle) {
+    c.line(rep_pt(ax * k, ay * k), rep_pt(bx * k, by * k), st)
+}
+
+/// Strokes an SVG path `d` mapped by `k` (points per viewBox unit) into box-local coordinates.
+/// Supports M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z; arcs are drawn as true circle arcs (all
+/// icon paths use circular arcs). Round caps make the zero-length dot segments (`h.01`/`v0.01`)
+/// render as dots, as CppTerm's round-capped pen does.
+pub fn rep_svg_stroke(mut c: ui.canvas.Ctx, d: str, k: f32, ink: ui.Color, width: f32) {
+    let st = ui.canvas.StrokeStyle {
+        width,
+        ink,
+        caps: ui.CAP_ROUND,
+    }
+    let n = d.len
+    let i = 0u64
+    let cmd = 0u8
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let has_cur = false
+    let last = 0u8
+    let lcx = 0.0
+    let lcy = 0.0
+    loop {
+        i = rep_skip_sep(d, i)
+        if i >= n {
+            break
+        }
+        let b = d.byte(i)
+        if rep_is_cmd(b) {
+            cmd = b
+            i += 1u64
+        } else if cmd == 0u8 {
+            break
+        }
+        let rel = cmd >= 97u8
+        let up = if rel {
+            cmd - 32u8
+        } else {
+            cmd
+        }
+        let ox = if rel {
+            cx
+        } else {
+            0.0
+        }
+        let oy = if rel {
+            cy
+        } else {
+            0.0
+        }
+        if up == 77u8 {
+            // M / m
+            let (x, i1, ok1) = rep_read_num(d, i)
+            let (y, i2, ok2) = rep_read_num(d, i1)
+            if !ok1 || !ok2 {
+                break
+            }
+            i = i2
+            cx = x + ox
+            cy = y + oy
+            sx = cx
+            sy = cy
+            has_cur = true
+            cmd = if rel {
+                108u8
+            } else {
+                76u8
+            }
+            last = 77u8
+            continue
+        }
+        if up == 76u8 {
+            // L / l
+            let (x, i1, ok1) = rep_read_num(d, i)
+            let (y, i2, ok2) = rep_read_num(d, i1)
+            if !ok1 || !ok2 {
+                break
+            }
+            i = i2
+            let nx = x + ox
+            let ny = y + oy
+            if !has_cur {
+                sx = nx
+                sy = ny
+                has_cur = true
+            } else {
+                rep_line(mut c, cx, cy, nx, ny, k, st)
+            }
+            cx = nx
+            cy = ny
+            last = 76u8
+            continue
+        }
+        if up == 72u8 {
+            // H / h
+            let (x, i1, ok1) = rep_read_num(d, i)
+            if !ok1 {
+                break
+            }
+            i = i1
+            let nx = x + ox
+            if !has_cur {
+                sx = nx
+                sy = cy
+                has_cur = true
+            } else {
+                rep_line(mut c, cx, cy, nx, cy, k, st)
+            }
+            cx = nx
+            last = 72u8
+            continue
+        }
+        if up == 86u8 {
+            // V / v
+            let (y, i1, ok1) = rep_read_num(d, i)
+            if !ok1 {
+                break
+            }
+            i = i1
+            let ny = y + oy
+            if !has_cur {
+                sx = cx
+                sy = ny
+                has_cur = true
+            } else {
+                rep_line(mut c, cx, cy, cx, ny, k, st)
+            }
+            cy = ny
+            last = 86u8
+            continue
+        }
+        if up == 67u8 {
+            // C / c
+            let (x1, i1, o1) = rep_read_num(d, i)
+            let (y1, i2, o2) = rep_read_num(d, i1)
+            let (x2, i3, o3) = rep_read_num(d, i2)
+            let (y2, i4, o4) = rep_read_num(d, i3)
+            let (x, i5, o5) = rep_read_num(d, i4)
+            let (y, i6, o6) = rep_read_num(d, i5)
+            if !o1 || !o2 || !o3 || !o4 || !o5 || !o6 {
+                break
+            }
+            i = i6
+            let p1x = x1 + ox
+            let p1y = y1 + oy
+            let p2x = x2 + ox
+            let p2y = y2 + oy
+            let nx = x + ox
+            let ny = y + oy
+            if !has_cur {
+                cx = p1x
+                cy = p1y
+                sx = cx
+                sy = cy
+                has_cur = true
+            }
+            c.cubic_bezier(
+                rep_pt(cx * k, cy * k),
+                rep_pt(p1x * k, p1y * k),
+                rep_pt(p2x * k, p2y * k),
+                rep_pt(nx * k, ny * k),
+                st,
+            )
+            cx = nx
+            cy = ny
+            lcx = p2x
+            lcy = p2y
+            last = 67u8
+            continue
+        }
+        if up == 83u8 {
+            // S / s
+            let (x2, i1, o1) = rep_read_num(d, i)
+            let (y2, i2, o2) = rep_read_num(d, i1)
+            let (x, i3, o3) = rep_read_num(d, i2)
+            let (y, i4, o4) = rep_read_num(d, i3)
+            if !o1 || !o2 || !o3 || !o4 {
+                break
+            }
+            i = i4
+            let p1x = if last == 67u8 || last == 83u8 {
+                2.0 * cx - lcx
+            } else {
+                cx
+            }
+            let p1y = if last == 67u8 || last == 83u8 {
+                2.0 * cy - lcy
+            } else {
+                cy
+            }
+            let p2x = x2 + ox
+            let p2y = y2 + oy
+            let nx = x + ox
+            let ny = y + oy
+            if !has_cur {
+                cx = p1x
+                cy = p1y
+                sx = cx
+                sy = cy
+                has_cur = true
+            }
+            c.cubic_bezier(
+                rep_pt(cx * k, cy * k),
+                rep_pt(p1x * k, p1y * k),
+                rep_pt(p2x * k, p2y * k),
+                rep_pt(nx * k, ny * k),
+                st,
+            )
+            cx = nx
+            cy = ny
+            lcx = p2x
+            lcy = p2y
+            last = 83u8
+            continue
+        }
+        if up == 81u8 {
+            // Q / q
+            let (qx, i1, o1) = rep_read_num(d, i)
+            let (qy, i2, o2) = rep_read_num(d, i1)
+            let (x, i3, o3) = rep_read_num(d, i2)
+            let (y, i4, o4) = rep_read_num(d, i3)
+            if !o1 || !o2 || !o3 || !o4 {
+                break
+            }
+            i = i4
+            let cqx = qx + ox
+            let cqy = qy + oy
+            let nx = x + ox
+            let ny = y + oy
+            if !has_cur {
+                cx = cqx
+                cy = cqy
+                sx = cx
+                sy = cy
+                has_cur = true
+            }
+            c.quad_bezier(rep_pt(cx * k, cy * k), rep_pt(cqx * k, cqy * k), rep_pt(nx * k, ny * k), st)
+            cx = nx
+            cy = ny
+            lcx = cqx
+            lcy = cqy
+            last = 81u8
+            continue
+        }
+        if up == 84u8 {
+            // T / t
+            let (x, i1, o1) = rep_read_num(d, i)
+            let (y, i2, o2) = rep_read_num(d, i1)
+            if !o1 || !o2 {
+                break
+            }
+            i = i2
+            let cqx = if last == 81u8 || last == 84u8 {
+                2.0 * cx - lcx
+            } else {
+                cx
+            }
+            let cqy = if last == 81u8 || last == 84u8 {
+                2.0 * cy - lcy
+            } else {
+                cy
+            }
+            let nx = x + ox
+            let ny = y + oy
+            if !has_cur {
+                cx = cqx
+                cy = cqy
+                sx = cx
+                sy = cy
+                has_cur = true
+            }
+            c.quad_bezier(rep_pt(cx * k, cy * k), rep_pt(cqx * k, cqy * k), rep_pt(nx * k, ny * k), st)
+            cx = nx
+            cy = ny
+            lcx = cqx
+            lcy = cqy
+            last = 84u8
+            continue
+        }
+        if up == 65u8 {
+            // A / a (circular arcs; elliptical arcs fall back to a straight line)
+            let (rx0, i1, o1) = rep_read_num(d, i)
+            let (ry0, i2, o2) = rep_read_num(d, i1)
+            let (_rot, i3, o3) = rep_read_num(d, i2)
+            let (la, i4, o4) = rep_read_num(d, i3)
+            let (sw, i5, o5) = rep_read_num(d, i4)
+            let (x, i6, o6) = rep_read_num(d, i5)
+            let (y, i7, o7) = rep_read_num(d, i6)
+            if !o1 || !o2 || !o3 || !o4 || !o5 || !o6 || !o7 {
+                break
+            }
+            i = i7
+            let nx = x + ox
+            let ny = y + oy
+            last = 65u8
+            if !has_cur {
+                cx = nx
+                cy = ny
+                sx = nx
+                sy = ny
+                has_cur = true
+                continue
+            }
+            if std.f32.abs(cx - nx) < 1.0e-6 && std.f32.abs(cy - ny) < 1.0e-6 {
+                continue
+            }
+            let rx = std.f32.abs(rx0)
+            let ry = std.f32.abs(ry0)
+            if rx < 1.0e-6 || ry < 1.0e-6 || std.f32.abs(rx - ry) > 1.0e-4 {
+                rep_line(mut c, cx, cy, nx, ny, k, st)
+                cx = nx
+                cy = ny
+                continue
+            }
+            let x1p: f64 = ((cx - nx) * 0.5).to_f64()
+            let y1p: f64 = ((cy - ny) * 0.5).to_f64()
+            let r: f64 = rx.to_f64()
+            let d2: f64 = x1p * x1p + y1p * y1p
+            if d2 == 0.0 {
+                continue
+            }
+            if d2 > r * r {
+                r = std.f64.sqrt(d2)
+            }
+            let large = la > 0.5
+            let sweep = sw > 0.5
+            let sign: f64 = if large != sweep {
+                1.0
+            } else {
+                0.0 - 1.0
+            }
+            let num: f64 = r * r - d2
+            let co: f64 = std.f64.sqrt(if num > 0.0 {
+                num
+            } else {
+                0.0
+            }) / std.f64.sqrt(d2) * sign
+            let cxp: f64 = co * y1p
+            let cyp: f64 = co * (0.0 - x1p)
+            let ccx: f64 = cxp + (cx.to_f64() + nx.to_f64()) * 0.5
+            let ccy: f64 = cyp + (cy.to_f64() + ny.to_f64()) * 0.5
+            let ux: f64 = (x1p - cxp) / r
+            let uy: f64 = (y1p - cyp) / r
+            let vx: f64 = (0.0 - x1p - cxp) / r
+            let vy: f64 = (0.0 - y1p - cyp) / r
+            let theta1: f64 = std.f64.atan2(uy, ux)
+            let mut_dtheta: f64 = std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+            let tau: f64 = 6.283185307179586
+            if !sweep && mut_dtheta > 0.0 {
+                mut_dtheta = mut_dtheta - tau
+            }
+            if sweep && mut_dtheta < 0.0 {
+                mut_dtheta = mut_dtheta + tau
+            }
+            c.arc(
+                rep_pt(ccx.to_f32() * k, ccy.to_f32() * k),
+                r.to_f32() * k,
+                theta1.to_f32(),
+                (theta1 + mut_dtheta).to_f32(),
+                st,
+            )
+            cx = nx
+            cy = ny
+            continue
+        }
+        if up == 90u8 {
+            // Z / z
+            if has_cur {
+                if cx != sx || cy != sy {
+                    rep_line(mut c, cx, cy, sx, sy, k, st)
+                }
+                cx = sx
+                cy = sy
+            }
+            cmd = 0u8
+            continue
+        }
+        break
+    }
+}
+
+/// Fills a simple straight-edged subpath (M/m L/l H/h V/v Z/z) with a triangle fan around the
+/// vertex centroid; used for the filled glyphs (StarFill, Bolt).
+pub fn rep_svg_fill(mut c: ui.canvas.Ctx, d: str, k: f32, ink: ui.Color) {
+    let pts: [ui.canvas.Pt; 16] = [ui.canvas.Pt.new(0.0, 0.0); 16]
+    let cnt = 0u64
+    let n = d.len
+    let i = 0u64
+    let cmd = 0u8
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let has_cur = false
+    loop {
+        i = rep_skip_sep(d, i)
+        if i >= n {
+            break
+        }
+        let b = d.byte(i)
+        if rep_is_cmd(b) {
+            cmd = b
+            i += 1u64
+        } else if cmd == 0u8 {
+            break
+        }
+        let rel = cmd >= 97u8
+        let up = if rel {
+            cmd - 32u8
+        } else {
+            cmd
+        }
+        let ox = if rel {
+            cx
+        } else {
+            0.0
+        }
+        let oy = if rel {
+            cy
+        } else {
+            0.0
+        }
+        if up == 77u8 {
+            let (x, i1, o1) = rep_read_num(d, i)
+            let (y, i2, o2) = rep_read_num(d, i1)
+            if !o1 || !o2 {
+                break
+            }
+            i = i2
+            if cnt > 0u64 {
+                rep_fill_poly(mut c, pts, cnt, ink)
+                cnt = 0u64
+            }
+            cx = x + ox
+            cy = y + oy
+            sx = cx
+            sy = cy
+            has_cur = true
+            pts[cnt] = rep_pt(cx * k, cy * k)
+            cnt += 1u64
+            cmd = if rel {
+                108u8
+            } else {
+                76u8
+            }
+            continue
+        }
+        if up == 76u8 {
+            let (x, i1, o1) = rep_read_num(d, i)
+            let (y, i2, o2) = rep_read_num(d, i1)
+            if !o1 || !o2 {
+                break
+            }
+            i = i2
+            cx = x + ox
+            cy = y + oy
+            if cnt < 16u64 {
+                pts[cnt] = rep_pt(cx * k, cy * k)
+                cnt += 1u64
+            }
+            continue
+        }
+        if up == 72u8 {
+            let (x, i1, o1) = rep_read_num(d, i)
+            if !o1 {
+                break
+            }
+            i = i1
+            cx = x + ox
+            if cnt < 16u64 {
+                pts[cnt] = rep_pt(cx * k, cy * k)
+                cnt += 1u64
+            }
+            continue
+        }
+        if up == 86u8 {
+            let (y, i1, o1) = rep_read_num(d, i)
+            if !o1 {
+                break
+            }
+            i = i1
+            cy = y + oy
+            if cnt < 16u64 {
+                pts[cnt] = rep_pt(cx * k, cy * k)
+                cnt += 1u64
+            }
+            continue
+        }
+        if up == 90u8 {
+            if cnt > 0u64 {
+                rep_fill_poly(mut c, pts, cnt, ink)
+                cnt = 0u64
+            }
+            if has_cur {
+                cx = sx
+                cy = sy
+            }
+            cmd = 0u8
+            continue
+        }
+        break
+    }
+    if cnt > 0u64 {
+        rep_fill_poly(mut c, pts, cnt, ink)
+    }
+}
+
+fn rep_fill_poly(mut c: ui.canvas.Ctx, pts: [ui.canvas.Pt; 16], cnt: u64, ink: ui.Color) {
+    if cnt < 3u64 {
+        return
+    }
+    let mx = 0.0
+    let my = 0.0
+    for j in 0..cnt {
+        mx += pts[j].x
+        my += pts[j].y
+    }
+    let ctr = rep_pt(mx / cnt.to_f32(), my / cnt.to_f32())
+    // Sharp radial edges: adjacent fan triangles share them without double-blended AA seams;
+    // the outer boundary edges keep antialiasing.
+    let flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    let j = 0u64
+    while j < cnt {
+        let a = pts[j]
+        let b = pts[(j + 1u64) % cnt]
+        c.tri_solid(ctr, a, b, ink, flags)
+        j += 1u64
+    }
+}

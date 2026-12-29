@@ -1,0 +1,242 @@
+/// Replica shared widgets — multiline text area (split from `widgets.blood`; mirrors CppTerm
+/// `src/ui/ui.cpp` `textArea`): `RepAreaSpec`, `RepTextEdit`, `rep_text_apply`,
+/// `rep_area_font`, `rep_area_style`, `rep_area_content`, `rep_text_area`,
+/// `rep_text_area_static`. Uses `rep_cp_vec` / `rep_cp_str` from `widgets/fields.blood`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Multiline text area (ui.cpp textArea): radius 6, input_bg fill, 1 px hairline border
+// (1.5 px when focused or invalid, invalid -> danger), inner pad x 10 / y 8, BODY (or MONO)
+// wrapped text top-left, placeholder faint, caret 1.5 x 16 after the last line when focused
+// and non-empty. The engine has no multiline field, so editing is an append/backspace model
+// delivered as `RepTextEdit` messages through `View.on_input` (apply them with
+// `rep_text_apply`): Text appends, Backspace drops the last code point, Enter adds "\n",
+// pointer Down focuses. No caret movement, selection, clipboard or IME inside the area.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct RepAreaSpec {
+    w: f32 = 280.0
+    h: f32 = 112.0
+    mono: bool = false
+    invalid: bool = false
+    enabled: bool = true
+    focused: bool = false
+    font: Option<ui.Font> = Option.None
+}
+
+pub enum RepTextEdit {
+    Insert(str)
+    Backspace
+    Newline
+    Focus
+    Blur
+}
+
+/// Applies a `RepTextEdit` to `value` (the append/backspace editing model of `rep_text_area`).
+pub fn rep_text_apply(value: str, move edit: RepTextEdit) -> str {
+    let out = match move edit {
+        .Insert(text) => "${value}${text}"
+        .Newline => "${value}\n"
+        .Backspace => {
+            let cps = rep_cp_vec(value)
+            if cps.len() == 0u64 {
+                value.clone()
+            } else {
+                let kept: Vec<u32> = []
+                for i in 0..cps.len() - 1u64 {
+                    kept.push(cps[i])
+                }
+                rep_cp_str(kept)
+            }
+        }
+        .Focus => value.clone(),
+        .Blur => value.clone()
+    }
+    out
+}
+
+fn rep_area_font(spec: RepAreaSpec) -> ui.Font {
+    match spec.font {
+        .Some(f) => f,
+        .None => if spec.mono {
+            theme.mono()
+        } else {
+            theme.body()
+        }
+    }
+}
+
+fn rep_area_style(spec: RepAreaSpec, t: theme.Palette) -> ui.Style {
+    let border = if spec.invalid {
+        t.danger
+    } else if spec.focused {
+        t.focus
+    } else {
+        rep_flat(t.hairline, t.input_bg)
+    }
+    let bw = if spec.invalid || spec.focused {
+        1.5
+    } else {
+        1.0
+    }
+    ui.Style {
+        bg: .Some(t.input_bg),
+        radius: theme.R_SM,
+        border_w: bw,
+        border: .Some(border),
+        clip_children: true,
+    }
+}
+
+fn rep_area_content<M>(
+    mut v: ui.View<M>,
+    value: str,
+    placeholder: str,
+    spec: RepAreaSpec,
+    t: theme.Palette,
+) {
+    let font = rep_area_font(spec)
+    let inner_w = spec.w - 20.0
+    let pitch = rep_line_pitch(font)
+    if value.len == 0u64 {
+        if !placeholder.is_empty() {
+            v.col("ra-pad", ui.Box {
+                w: .Fixed(spec.w),
+                h: .Fixed(spec.h),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: 10.0,
+                    top: 8.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                rep_label_wrap(mut v, "ph", placeholder, font, t.faint, .Left, inner_w)
+            }
+        }
+        return
+    }
+    let text_col = if spec.enabled {
+        t.text
+    } else {
+        rep_flat(t.disabled, t.input_bg)
+    }
+    let lines = rep_wrap_split(mut v, value, font, inner_w)
+    let n = lines.len()
+    v.col("ra-pad", ui.Box {
+        w: .Fixed(spec.w),
+        h: .Fixed(spec.h),
+        gap: 0.0,
+        pad: ui.Insets {
+            left: 10.0,
+            top: 8.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        rep_text_lines(mut v, "val", lines, font, text_col, .Left, inner_w)
+    }
+    if spec.focused {
+        // CppTerm: caret at x = inner.x + min(inner.w - 2, width of the text after the last
+        // '\n') + 1, y = inner.y + (lines - 1) * lh + 2, size 1.5 x 16, colour `t.text`.
+        let paras = value.split("\n")
+        let tail = paras[paras.len() - 1u64].clone()
+        let tw = v.measure_text(tail, font)
+        let cap = if inner_w - 2.0 < tw {
+            inner_w - 2.0
+        } else {
+            tw
+        }
+        let cx = cap + 1.0
+        let cy = (n - 1u64).to_f32() * pitch + 2.0
+        v.col("ra-caret-box", ui.Box {
+            w: .Fixed(spec.w),
+            h: .Fixed(spec.h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 10.0 + cx,
+                top: 8.0 + cy,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("caret", ui.Box {
+                w: .Fixed(1.5),
+                h: .Fixed(16.0),
+                style: v.style(ui.Style { bg: .Some(t.text) }),
+            })
+        }
+    }
+}
+
+/// Editable multiline text area. The caller owns `value` and the focus flag (`spec.focused`)
+/// and applies the emitted `RepTextEdit` messages with `rep_text_apply`.
+pub fn rep_text_area<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    spec: RepAreaSpec,
+    t: theme.Palette,
+    send: |move RepTextEdit| -> M,
+) {
+    let _ = label
+    let st = v.style(rep_area_style(spec, t))
+    v.stack("ra-${key}", ui.Box {
+        w: .Fixed(spec.w),
+        h: .Fixed(spec.h),
+        gap: 0.0,
+        style: st,
+    }) { mut v =>
+        rep_area_content(mut v, value, placeholder, spec, t)
+    }
+    if spec.enabled {
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<M> {
+            match e.kind {
+                .Down { button, clicks } => {
+                    let _ = clicks
+                    if button is .Left {
+                        .Send(send(.Focus))
+                    } else {
+                        .Pass
+                    }
+                }
+                .Key { key: k, repeat } => {
+                    let _ = repeat
+                    match k {
+                        .Backspace => .Send(send(.Backspace)),
+                        .Enter => .Send(send(.Newline)),
+                        _ => .Pass
+                    }
+                }
+                .Text { text } => .Send(send(.Insert(text.clone()))),
+                .Focus => .Send(send(.Focus)),
+                .Blur => .Send(send(.Blur)),
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// Static text area visual (same box, wrapped text, placeholder and caret driven by
+/// `spec.focused`) without input capture; for read-only or snapshot use.
+pub fn rep_text_area_static<M>(
+    mut v: ui.View<M>,
+    key: str,
+    value: str,
+    placeholder: str,
+    spec: RepAreaSpec,
+    t: theme.Palette,
+) {
+    let st = v.style(rep_area_style(spec, t))
+    v.stack(key, ui.Box {
+        w: .Fixed(spec.w),
+        h: .Fixed(spec.h),
+        gap: 0.0,
+        style: st,
+    }) { mut v =>
+        rep_area_content(mut v, value, placeholder, spec, t)
+    }
+}

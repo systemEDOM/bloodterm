@@ -1,0 +1,932 @@
+/// Live updater runtime for BloodTerm (ported from CppTerm `live.cpp` updater helpers,
+/// `startUpdaterCheck`, `startUpdaterDownload`, `beginUpdaterRestart`, `handleLiveCommand`
+/// updater ids, `postUpdaterDownloadError` and `runUpdaterDownloadWorker`).
+///
+/// Threading: the replica is single-threaded, so the blocking core calls run synchronously in
+/// the `rep_update` pump after the command handler has painted the `Checking`/`Downloading`
+/// phase and armed a 0 ms `.Cmd("updater:op")` timer. Worst-case block is the core curl bound
+/// (metadata 60 s, payload 600 s; a normal check is well under 2 s). Commands and the pump
+/// never touch the network in demo/snapshot runs; the env kill switch and non-interactive args
+/// set `s.updater.disabled` once at startup (`rep_upd_configure`).
+///
+/// All copy follows C++ strings with the brand swapped to BloodTerm.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Copy (CppTerm live.cpp:2493-2500 + settings.cpp:190-259, branded)
+// ---------------------------------------------------------------------------
+const REP_UPD_VERIFY_FAILED: str = "The update couldn't be verified. Nothing was installed."
+const REP_UPD_OFFLINE: str = "Couldn't reach GitHub. Check your connection."
+const REP_UPD_RATE_LIMITED: str = "GitHub's release API rate limit was reached. Try again later."
+const REP_UPD_UNSUPPORTED: str = "Automatic updates aren't available for this build. Download new releases from GitHub."
+const REP_UPD_NOT_WRITABLE: str = "BloodTerm can't write to its install folder. Download the update from GitHub instead."
+const REP_UPD_RESTART_TRANSFERS: str = "Finish or cancel transfers first"
+const REP_UPD_RESTART_BUSY: str = "Wait for the current operation to finish"
+const REP_UPD_BUSY_TOAST: str = "Another update operation is still running. Try again in a moment."
+const REP_UPD_CHECK_FIRST_TOAST: str = "Check for updates again before downloading it."
+const REP_UPD_AUTO_CHECK_MS: i64 = 1500i64
+const REP_UPD_NO_LINK_TOAST: str = "That link isn't a BloodTerm release page, so it wasn't opened."
+const REP_UPD_OPEN_FAILED_TOAST: str = "Couldn't open the release page in your browser."
+
+/// Derived Settings → Updates card content for the current phase (C++ settings.cpp:190-249).
+/// Pure: used by the Settings view and asserted directly by tests.
+struct RepUpdCard {
+    title: str = "",
+    detail: str = "",
+    primary_label: str = "",
+    primary_id: str = "",
+    primary_enabled: bool = true,
+    /// true -> Download icon, false -> Refresh icon (C++ `primaryIsDownload`).
+    primary_is_download: bool = false,
+    secondary_label: str = "",
+    secondary_id: str = "",
+    /// `notes_preview` of the candidate notes, or "" when the card shows none.
+    preview: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Pure guards and state predicates
+// ---------------------------------------------------------------------------
+
+/// Env kill-switch rule (C++ `CPPTERM_NO_UPDATER`): any non-empty value other than `"0"` disables
+/// updater network/process work. `BLOODTERM_NO_UPDATER` is the primary env var; the legacy
+/// `CPPTERM_NO_UPDATER` name is read as a fallback.
+fn rep_upd_env_kill(raw: Option<str>) -> bool {
+    match raw {
+        .None => false
+        .Some(v) => !v.is_empty() && v != "0"
+    }
+}
+
+/// Whether command-line args ask for a non-interactive run (snapshot, headless render, bench
+/// frames, scene listing, or any demo/scene launch). Pure.
+fn rep_upd_args_noninteractive(args: [str]) -> bool {
+    for a in args {
+        if a == "--snap" || a == "--headless-render" || a == "--frames" || a == "--list-scenes"
+            || a == "--scene" || a == "--demo" || a == "--replica" {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure work guard: updater network/process work runs only for an interactive live launch with
+/// no env kill switch.
+fn rep_upd_work_allowed(s: RepState, env_kill: bool, args_noninteractive: bool) -> bool {
+    !s.demo && !s.snap && !s.quit && !env_kill && !args_noninteractive
+}
+
+/// Whether updater requests/pump may run for this state (`disabled` is set once at startup from
+/// the env kill switch and args; demo/snap always off).
+fn rep_upd_admit(s: RepState) -> bool {
+    !s.demo && !s.snap && !s.updater.disabled
+}
+
+/// `paintShell` strip condition (shell.cpp:848-850): live unlocked, no overlay, phase Ready and
+/// not dismissed for this session.
+fn rep_upd_strip_visible(s: RepState) -> bool {
+    !s.demo && s.mode is .Unlocked && s.overlay is .None && s.updater.phase == REP_UPD_READY
+        && !s.updater.strip_dismissed
+}
+
+/// Height of the full-width update strip (CppTerm `shell.cpp:881`: 32 px between body and status
+/// bar); 0 when hidden.
+fn rep_upd_strip_h(s: RepState) -> f32 {
+    if rep_upd_strip_visible(s) {
+        32.0
+    } else {
+        0.0
+    }
+}
+
+/// `updaterRestartBlockedReason` (live.cpp:3310-3318): active SFTP transfer first, then a busy
+/// updater operation; "" when a restart may proceed.
+fn rep_upd_restart_blocked(s: RepState) -> str {
+    for i in 0..s.sftp.transfers.len() {
+        if s.sftp.transfers[i].status == REP_XFER_ACTIVE {
+            return REP_UPD_RESTART_TRANSFERS.clone()
+        }
+    }
+    if s.updater.running {
+        return REP_UPD_RESTART_BUSY.clone()
+    }
+    ""
+}
+
+/// `updaterSessionCount` (live.cpp:3300-3308): tabs in Connected, Connecting or WaitingHostKey
+/// state (all of them are closed by a restart).
+fn rep_upd_session_count(s: RepState) -> i64 {
+    let n = 0i64
+    for i in 0..s.tabs.len() {
+        let st = s.tabs[i].status
+        if st is .Connected || st is .Connecting || st is .WaitingHostKey {
+            n += 1i64
+        }
+    }
+    n
+}
+
+/// `isUpdaterVerificationError` (live.cpp:2520-2524).
+fn rep_upd_verification_error(kind: bloodterm.updater.ErrorKind) -> bool {
+    kind is .InvalidSignature || kind is .ChecksumMismatch || kind is .InvalidChecksumFormat
+}
+
+/// URL the release-notes / GitHub link commands open: `html_url` when non-empty, else the
+/// fallback releases page; "" when the chosen URL fails the release allow-list.
+fn rep_upd_release_open_url(html_url: str) -> str {
+    let url = if html_url.is_empty() {
+        bloodterm.updater.FALLBACK_RELEASE_URL.clone()
+    } else {
+        html_url.clone()
+    }
+    if bloodterm.updater.is_allowed_release_url(url.clone()) {
+        url
+    } else {
+        "".clone()
+    }
+}
+
+/// Settings → Updates card model for the current phase (pure; mirrors settings.cpp:190-259 with
+/// BloodTerm branding and `APP_VERSION`).
+fn rep_upd_card(s: RepState) -> RepUpdCard {
+    let phase = s.updater.phase.clone()
+    let card = RepUpdCard {}
+    if phase == REP_UPD_CHECKING {
+        card.title = "Checking for updates…".clone()
+        card.detail = "Looking up the latest release on GitHub.".clone()
+        card.primary_label = "Checking…".clone()
+        card.primary_id = "settings-update-now".clone()
+        card.primary_enabled = false
+    } else if phase == REP_UPD_UP_TO_DATE {
+        card.title = "You're up to date".clone()
+        card.detail = "BloodTerm ${bloodterm.updater.APP_VERSION} is the latest release."
+        card.primary_label = "Check again".clone()
+        card.primary_id = "settings-update-now".clone()
+    } else if phase == REP_UPD_AVAILABLE {
+        card.title = "Update v${s.updater.version} available"
+        card.detail = "Download and verify it in the background. Nothing restarts until you choose Restart now.".clone()
+        card.primary_label = "Download".clone()
+        card.primary_id = "settings-update-download".clone()
+        card.primary_is_download = true
+        if !s.updater.html_url.is_empty() {
+            card.secondary_label = "Release notes".clone()
+            card.secondary_id = "settings-update-notes".clone()
+        }
+    } else if phase == REP_UPD_DOWNLOADING {
+        card.title = "Downloading v${s.updater.version}…"
+        card.detail = "Verifying the release signature and checksum, then staging it next to BloodTerm.".clone()
+        card.primary_label = "Downloading…".clone()
+        card.primary_id = "settings-update-download".clone()
+        card.primary_enabled = false
+        card.primary_is_download = true
+    } else if phase == REP_UPD_READY {
+        card.title = "Update ready".clone()
+        card.detail = "v${s.updater.version} is verified and staged. It installs when you restart, or at the next launch."
+        card.primary_label = "Restart now".clone()
+        card.primary_id = "settings-update-restart".clone()
+        if !s.updater.html_url.is_empty() {
+            card.secondary_label = "Release notes".clone()
+            card.secondary_id = "settings-update-notes".clone()
+        }
+        let blocked = rep_upd_restart_blocked(s)
+        if !blocked.is_empty() {
+            card.detail = "${card.detail} ${blocked}"
+            card.primary_enabled = false
+        }
+    } else if phase == REP_UPD_MANUAL {
+        if s.updater.version.is_empty() {
+            card.title = "Manual update".clone()
+        } else {
+            card.title = "Update v${s.updater.version} available — download from GitHub"
+        }
+        card.detail = if s.updater.message.is_empty() {
+            s.updater.detail.clone()
+        } else {
+            s.updater.message.clone()
+        }
+        card.primary_label = "Download from GitHub".clone()
+        card.primary_id = "settings-update-github".clone()
+        card.primary_is_download = true
+    } else if phase == REP_UPD_ERROR {
+        card.title = "Update check failed".clone()
+        card.detail = if s.updater.message.is_empty() {
+            "Couldn't check for updates right now.".clone()
+        } else {
+            s.updater.message.clone()
+        }
+        card.primary_label = "Check for updates".clone()
+        card.primary_id = "settings-update-now".clone()
+    } else {
+        card.title = "Not checked yet".clone()
+        card.detail = "Check GitHub Releases for a newer signed build.".clone()
+        card.primary_label = "Check for updates".clone()
+        card.primary_id = "settings-update-now".clone()
+    }
+    if (phase == REP_UPD_AVAILABLE || phase == REP_UPD_READY) && !s.updater.notes.is_empty() {
+        card.preview = bloodterm.updater.notes_preview(s.updater.notes.clone())
+    }
+    card
+}
+
+// ---------------------------------------------------------------------------
+// Environment configuration and executable resolution
+// ---------------------------------------------------------------------------
+
+/// Raw kill-switch env value: `BLOODTERM_NO_UPDATER`, falling back to `CPPTERM_NO_UPDATER`.
+fn rep_upd_env_raw() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODTERM_NO_UPDATER") {
+        .Some(v) => .Some(v.clone())
+        .None => std.sys.Env.var("CPPTERM_NO_UPDATER")
+    }
+}
+
+/// Startup configuration (called once from `run_rep` after arg parsing/scene setup): latches
+/// whether updater work is allowed for this run (env kill switch, demo/snapshot/quit flags and
+/// non-interactive args). Pure parts are `rep_upd_env_kill`/`rep_upd_args_noninteractive`/
+/// `rep_upd_work_allowed`.
+fn rep_upd_configure(mut s: RepState, args: [str]) needs { std.sys.Env } {
+    let kill = rep_upd_env_kill(rep_upd_env_raw())
+    let noninteractive = rep_upd_args_noninteractive(args)
+    s.updater.disabled = !rep_upd_work_allowed(s, kill, noninteractive)
+}
+
+/// Running executable path: the `exe_path` override when set (tests), else
+/// `std.sys.Process.self_path()` resolved once and cached ("" when unavailable).
+fn rep_upd_resolve_exe(mut s: RepState) -> str needs { std.sys.Process } {
+    if !s.updater.exe_path.is_empty() {
+        return s.updater.exe_path.clone()
+    }
+    match (try std.sys.Process.self_path()) {
+        .Ok(p) => {
+            s.updater.exe_path = p.clone()
+            p
+        }
+        .Err(_) => "".clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup apply (called from `run_rep` before the window loop)
+// ---------------------------------------------------------------------------
+
+/// Startup update step (`main_qt.cpp` startup): for live interactive launches, runs
+/// `apply_startup_and_restart(exe, APP_VERSION, state_path, args)`; when the relaunch succeeds
+/// `s.quit` is set (caller exits 0), otherwise the process keeps running and a serious apply or
+/// relaunch failure is surfaced as `phase = Error` + message + danger toast.
+fn rep_upd_startup(mut s: RepState, args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !rep_upd_admit(s) || s.quit {
+        return
+    }
+    let exe = rep_upd_resolve_exe(mut s)
+    if exe.is_empty() {
+        return
+    }
+    let sp = bloodterm.updater.state_path(s.data_dir.clone())
+    let outcome = bloodterm.updater.apply_startup_and_restart(
+        exe,
+        bloodterm.updater.APP_VERSION.clone(),
+        sp,
+        args,
+    )
+    if outcome.restarted {
+        s.quit = true
+        return
+    }
+    let ak = outcome.apply_outcome.kind
+    if ak is .Applied {
+        let msg = "The update was installed, but BloodTerm couldn't restart itself. Close and reopen BloodTerm to try again."
+        s.updater.phase = REP_UPD_ERROR
+        s.updater.message = msg.clone()
+        s.updater.detail = ""
+        rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+    } else if ak is .RolledBack {
+        let msg = "BloodTerm restored the previous version after an update failed to start, but couldn't relaunch itself. Close and reopen BloodTerm to continue."
+        s.updater.phase = REP_UPD_ERROR
+        s.updater.message = msg.clone()
+        s.updater.detail = ""
+        rep_push_toast(mut s, REP_TOAST_DANGER, msg)
+    } else if ak is .Rejected {
+        let reason = outcome.apply_outcome.reason.clone()
+        if reason.starts_with("failed to roll back") {
+            s.updater.phase = REP_UPD_ERROR
+            s.updater.message = reason.clone()
+            s.updater.detail = ""
+            rep_push_toast(mut s, REP_TOAST_DANGER, reason)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command request helpers (state only; the pump runs the blocking work)
+// ---------------------------------------------------------------------------
+
+/// Arms the deferred pump with a 0 ms timer so the phase set by the command paints first: the
+/// pump skips the queued op until the `updater:op` message sets `op_ready` on a later turn.
+fn rep_upd_queue_op(mut s: RepState, op: u8, mut cmds: ui.Cmds<RepMsg>) {
+    s.updater.pending_op = op
+    s.updater.op_ready = false
+    s.updater.running = true
+    cmds.after(std.time.millis(0i64), .Cmd("updater:op"))
+}
+
+/// `settings-update-now` / `updater:auto-check`: queues a check (C++ `startUpdaterCheck`).
+/// Automatic checks respect the settings toggle and the 24 h throttle; manual checks ignore the
+/// throttle. Ignored while another operation runs or the phase is Checking/Downloading/Ready.
+fn rep_upd_request_check(mut s: RepState, auto_check: bool, mut cmds: ui.Cmds<RepMsg>) needs { std.sys.Clock, std.sys.Fs } {
+    if !rep_upd_admit(s) || !(s.mode is .Unlocked) || s.updater.running {
+        return
+    }
+    let ph = s.updater.phase.clone()
+    if ph == REP_UPD_CHECKING || ph == REP_UPD_DOWNLOADING || ph == REP_UPD_READY {
+        return
+    }
+    if auto_check {
+        if !s.settings.check_updates_on_startup {
+            return
+        }
+        let sp = bloodterm.updater.state_path(s.data_dir.clone())
+        let st = bloodterm.updater.load_state(sp)
+        if !bloodterm.updater.check_due(st, bloodterm.updater.unix_now()) {
+            return
+        }
+    }
+    s.updater.phase = REP_UPD_CHECKING
+    let op = if auto_check {
+        REP_UPD_OP_CHECK_AUTO
+    } else {
+        REP_UPD_OP_CHECK_MANUAL
+    }
+    rep_upd_queue_op(mut s, op, mut cmds)
+}
+
+/// `settings-update-download`: starts a manual download of the Available candidate
+/// (C++ `startUpdaterDownload`, including its two Info toasts).
+fn rep_upd_request_download(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if !rep_upd_admit(s) || !(s.mode is .Unlocked) {
+        return
+    }
+    if s.updater.running || s.updater.phase == REP_UPD_CHECKING || s.updater.phase == REP_UPD_DOWNLOADING {
+        rep_push_toast(mut s, REP_TOAST_INFO, REP_UPD_BUSY_TOAST)
+        return
+    }
+    let cand_opt = s.updater.candidate.clone()
+    if s.updater.phase != REP_UPD_AVAILABLE || cand_opt.is_none() {
+        rep_push_toast(mut s, REP_TOAST_INFO, REP_UPD_CHECK_FIRST_TOAST)
+        return
+    }
+    let .Some(cand) = cand_opt else {
+        return
+    }
+    s.updater.phase = REP_UPD_DOWNLOADING
+    s.updater.version = cand.version.clone()
+    s.updater.notes = cand.notes.clone()
+    s.updater.html_url = cand.html_url.clone()
+    s.updater.message = ""
+    s.updater.detail = ""
+    s.updater.strip_dismissed = false
+    rep_upd_queue_op(mut s, REP_UPD_OP_DOWNLOAD, mut cmds)
+}
+
+/// Queues the explicit restart operation (C++ `beginUpdaterRestart` start):
+/// `update-confirm-restart`, or `update:restart`/`settings-update-restart` with zero sessions.
+fn rep_upd_queue_restart(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if s.updater.running || s.updater.phase != REP_UPD_READY {
+        return
+    }
+    s.updater.restart_confirm = false
+    s.updater.pending_sessions = 0i64
+    rep_upd_queue_op(mut s, REP_UPD_OP_RESTART, mut cmds)
+}
+
+/// `update:restart` / `settings-update-restart` (C++ `requestUpdaterRestart`): blocked reasons
+/// become an Info toast, active sessions open the confirmation dialog, otherwise restart starts.
+fn rep_upd_request_restart(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if !rep_upd_admit(s) || !(s.mode is .Unlocked) {
+        return
+    }
+    if s.updater.phase != REP_UPD_READY {
+        return
+    }
+    let blocked = rep_upd_restart_blocked(s)
+    if !blocked.is_empty() {
+        rep_push_toast(mut s, REP_TOAST_INFO, blocked)
+        return
+    }
+    let sessions = rep_upd_session_count(s)
+    if sessions > 0i64 {
+        s.updater.restart_confirm = true
+        s.updater.pending_sessions = sessions
+        return
+    }
+    rep_upd_queue_restart(mut s, mut cmds)
+}
+
+/// `update:notes` / `settings-update-notes` / `settings-update-github`: defers opening the
+/// validated release page to the pump (the command layer has no `Process` authority).
+fn rep_upd_request_open(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) {
+    if !rep_upd_admit(s) {
+        return
+    }
+    s.updater.open_url_pending = true
+    cmds.after(std.time.millis(0i64), .Cmd("updater:op"))
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch (`rep_cmd_dispatch` → here before the shell fallback)
+// ---------------------------------------------------------------------------
+
+/// Live updater command ids (C++ `handleLiveCommand` updater block). Returns `true` when `id` is
+/// an updater command (ignored in demo mode).
+fn rep_cmd_updater(mut s: RepState, id: str, mut cmds: ui.Cmds<RepMsg>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if s.demo {
+        return false
+    }
+    if id == "updater:op" {
+        // The deferred timer message: the pump (end of this rep_update) may now run the queued op.
+        s.updater.op_ready = true
+        return true
+    }
+    if id == "updater:auto-check" {
+        rep_upd_request_check(mut s, true, mut cmds)
+        return true
+    }
+    if id == "settings-update-now" {
+        rep_upd_request_check(mut s, false, mut cmds)
+        return true
+    }
+    if id == "settings-update-download" {
+        rep_upd_request_download(mut s, mut cmds)
+        return true
+    }
+    if id == "update:later" {
+        s.updater.strip_dismissed = true
+        return true
+    }
+    if id == "update:notes" || id == "settings-update-notes" || id == "settings-update-github" {
+        rep_upd_request_open(mut s, mut cmds)
+        return true
+    }
+    if id == "update:restart" || id == "settings-update-restart" {
+        rep_upd_request_restart(mut s, mut cmds)
+        return true
+    }
+    if id == "update-confirm-cancel" {
+        s.updater.restart_confirm = false
+        s.updater.pending_sessions = 0i64
+        return true
+    }
+    if id == "update-confirm-restart" {
+        s.updater.restart_confirm = false
+        s.updater.pending_sessions = 0i64
+        if s.updater.phase == REP_UPD_READY {
+            rep_upd_queue_restart(mut s, mut cmds)
+        }
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping (`postUpdaterDownloadError` / `startUpdaterCheck` error branches)
+// ---------------------------------------------------------------------------
+
+/// Maps a check error to phase/message/toast (live.cpp:3406-3471).
+fn rep_upd_check_error(mut s: RepState, e: bloodterm.updater.UpdateError, auto_check: bool) {
+    let kind = e.kind
+    s.updater.candidate = Option.None
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.running = false
+    if kind is .RateLimited || kind is .Transport {
+        if auto_check {
+            s.updater.phase = REP_UPD_IDLE
+            s.updater.message = ""
+            s.updater.detail = ""
+        } else {
+            s.updater.phase = REP_UPD_ERROR
+            s.updater.message = if kind is .RateLimited {
+                REP_UPD_RATE_LIMITED.clone()
+            } else {
+                REP_UPD_OFFLINE.clone()
+            }
+            s.updater.detail = ""
+        }
+        return
+    }
+    if kind is .UnsupportedPlatform {
+        s.updater.phase = REP_UPD_MANUAL
+        s.updater.version = ""
+        s.updater.notes = ""
+        s.updater.html_url = bloodterm.updater.FALLBACK_RELEASE_URL.clone()
+        s.updater.message = REP_UPD_UNSUPPORTED.clone()
+        s.updater.detail = REP_UPD_UNSUPPORTED.clone()
+        return
+    }
+    if rep_upd_verification_error(kind) {
+        s.updater.phase = REP_UPD_ERROR
+        s.updater.message = REP_UPD_VERIFY_FAILED.clone()
+        s.updater.detail = ""
+        if s.mode is .Unlocked {
+            rep_push_toast(mut s, REP_TOAST_DANGER, REP_UPD_VERIFY_FAILED)
+        }
+        return
+    }
+    s.updater.phase = REP_UPD_ERROR
+    s.updater.message = e.message.clone()
+    s.updater.detail = ""
+}
+
+/// Maps a download/verify/stage error to phase/message/toast (live.cpp:2526-2594).
+fn rep_upd_download_error(
+    mut s: RepState,
+    c: bloodterm.updater.Candidate,
+    e: bloodterm.updater.UpdateError,
+    auto_download: bool,
+) {
+    let kind = e.kind
+    s.updater.candidate = Option.None
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.running = false
+    if kind is .NotWritable {
+        s.updater.phase = REP_UPD_MANUAL
+        s.updater.version = c.version.clone()
+        s.updater.notes = c.notes.clone()
+        s.updater.html_url = c.html_url.clone()
+        s.updater.message = REP_UPD_NOT_WRITABLE.clone()
+        s.updater.detail = REP_UPD_NOT_WRITABLE.clone()
+        return
+    }
+    if kind is .RateLimited || kind is .Transport {
+        if auto_download {
+            s.updater.phase = REP_UPD_IDLE
+            s.updater.message = ""
+            s.updater.detail = ""
+        } else {
+            s.updater.phase = REP_UPD_ERROR
+            s.updater.message = if kind is .RateLimited {
+                REP_UPD_RATE_LIMITED.clone()
+            } else {
+                REP_UPD_OFFLINE.clone()
+            }
+            s.updater.detail = ""
+        }
+        return
+    }
+    if rep_upd_verification_error(kind) {
+        s.updater.phase = REP_UPD_ERROR
+        s.updater.message = REP_UPD_VERIFY_FAILED.clone()
+        s.updater.detail = ""
+        if s.mode is .Unlocked {
+            rep_push_toast(mut s, REP_TOAST_DANGER, REP_UPD_VERIFY_FAILED)
+        }
+        return
+    }
+    s.updater.phase = REP_UPD_ERROR
+    s.updater.message = e.message.clone()
+    s.updater.detail = ""
+}
+
+// ---------------------------------------------------------------------------
+// Blocking impls (mockable via `HttpTransport`; production wrappers provide Curl)
+// ---------------------------------------------------------------------------
+
+/// Download + verify + stage for the Available candidate, verifying the manifest against
+/// `pubkey_hex` (production passes the embedded release key; tests pass a throwaway key).
+/// Mirrors `runUpdaterDownloadWorker`: `ensure_writable` -> `download_and_verify` ->
+/// `parse_version` -> `stage_update` -> `record_staged` -> phase Ready with `strip_dismissed`
+/// reset. Errors go through `rep_upd_download_error`.
+fn rep_upd_download_impl_keyed(
+    mut s: RepState,
+    auto_download: bool,
+    pubkey_hex: str,
+) needs { bloodterm.updater.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cand_opt = s.updater.candidate.clone()
+    let cand = match cand_opt {
+        .Some(c) => c
+        .None => {
+            s.updater.phase = REP_UPD_IDLE
+            s.updater.message = ""
+            s.updater.detail = ""
+            s.updater.pending_op = REP_UPD_OP_NONE
+            s.updater.running = false
+            return
+        }
+    }
+    let exe = rep_upd_resolve_exe(mut s)
+    let sp = bloodterm.updater.state_path(s.data_dir.clone())
+    let wres: Result<(), bloodterm.updater.UpdateError> = try {
+        Result.Ok(bloodterm.updater.ensure_writable(exe.clone())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match wres {
+        .Ok(_) => ()
+        .Err(e) => {
+            rep_upd_download_error(mut s, cand, e, auto_download)
+            return
+        }
+    }
+    let bres: Result<Vec<u8>, bloodterm.updater.UpdateError> = try {
+        Result.Ok(bloodterm.updater.download_and_verify_with_key(cand.clone(), pubkey_hex)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let bytes = match bres {
+        .Ok(b) => b
+        .Err(e) => {
+            rep_upd_download_error(mut s, cand, e, auto_download)
+            return
+        }
+    }
+    let version = match (try bloodterm.updater.parse_version(cand.version.clone())) {
+        .Ok(v) => v
+        .Err(e) => {
+            rep_upd_download_error(mut s, cand, e, auto_download)
+            return
+        }
+    }
+    let digest = bloodterm.updater.sha256_hex(bytes.view_of())
+    let sres: Result<(), bloodterm.updater.UpdateError> = try {
+        Result.Ok(bloodterm.updater.stage_update(exe, version, digest, bytes.view_of())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match sres {
+        .Ok(_) => ()
+        .Err(e) => {
+            rep_upd_download_error(mut s, cand, e, auto_download)
+            return
+        }
+    }
+    // C++ ignores `saveState` failure here too: a staged file is Ready even if the state write failed.
+    let _ = try {
+        bloodterm.updater.record_staged(sp, cand.version.clone())?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+    s.updater.candidate = Option.None
+    s.updater.phase = REP_UPD_READY
+    s.updater.version = cand.version.clone()
+    s.updater.notes = cand.notes.clone()
+    s.updater.html_url = cand.html_url.clone()
+    s.updater.message = ""
+    s.updater.detail = ""
+    s.updater.strip_dismissed = false
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.running = false
+}
+
+/// Production download impl: verifies with the embedded release public key.
+fn rep_upd_download_impl(mut s: RepState, auto_download: bool) needs { bloodterm.updater.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    rep_upd_download_impl_keyed(mut s, auto_download, bloodterm.updater.RELEASE_SIGNING_PUBKEY_HEX.clone())
+}
+
+/// Check impl (C++ `startUpdaterCheck` worker + auto-download continuation): calls
+/// `check_for_update_recorded` (records `last_checked_unix` per the contract), then:
+/// no candidate -> UpToDate; candidate with auto-download off -> Available (+ candidate saved);
+/// candidate with auto-download on -> Downloading, then `rep_upd_download_impl(auto=true)`.
+/// Errors go through `rep_upd_check_error`.
+fn rep_upd_check_impl(mut s: RepState, auto_check: bool) needs { bloodterm.updater.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let sp = bloodterm.updater.state_path(s.data_dir.clone())
+    let now = bloodterm.updater.unix_now()
+    let res: Result<bloodterm.updater.CheckOutcome, bloodterm.updater.UpdateError> = try {
+        Result.Ok(bloodterm.updater.check_for_update_recorded(
+            bloodterm.updater.APP_VERSION.clone(),
+            bloodterm.updater.API_URL.clone(),
+            sp,
+            now,
+        )?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(outcome) => {
+            match outcome.candidate {
+                .None => {
+                    s.updater.phase = REP_UPD_UP_TO_DATE
+                    s.updater.candidate = Option.None
+                    s.updater.version = ""
+                    s.updater.notes = ""
+                    s.updater.html_url = ""
+                    s.updater.message = ""
+                    s.updater.detail = ""
+                }
+                .Some(cand) => {
+                    s.updater.version = cand.version.clone()
+                    s.updater.notes = cand.notes.clone()
+                    s.updater.html_url = cand.html_url.clone()
+                    s.updater.message = ""
+                    s.updater.detail = ""
+                    if !s.settings.auto_download_updates {
+                        s.updater.candidate = Option.Some(cand)
+                        s.updater.phase = REP_UPD_AVAILABLE
+                    } else {
+                        s.updater.strip_dismissed = false
+                        s.updater.phase = REP_UPD_DOWNLOADING
+                        s.updater.candidate = Option.Some(cand)
+                        rep_upd_download_impl(mut s, true)
+                    }
+                }
+            }
+        }
+        .Err(e) => rep_upd_check_error(mut s, e, auto_check)
+    }
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.running = false
+}
+
+// ---------------------------------------------------------------------------
+// Live wrappers: provide the hardened curl transport
+// ---------------------------------------------------------------------------
+
+/// Production check wrapper: supplies `HttpTransport.Curl` to `rep_upd_check_impl` so callers
+/// (`rep_update` pump) need only host services.
+fn rep_upd_check_live(mut s: RepState, auto_check: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    provide { bloodterm.updater.HttpTransport.Curl } {
+        rep_upd_check_impl(mut s, auto_check)
+    }
+}
+
+/// Production download wrapper: supplies `HttpTransport.Curl` to `rep_upd_download_impl`.
+fn rep_upd_download_live(mut s: RepState, auto_download: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    provide { bloodterm.updater.HttpTransport.Curl } {
+        rep_upd_download_impl(mut s, auto_download)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release page, restart, unlock hook and the `rep_update` pump
+// ---------------------------------------------------------------------------
+
+/// Opens `url` (already allow-list validated) in the default browser by spawning `explorer.exe`
+/// directly (no shell). Answers `true` when the child was spawned and detached.
+fn rep_upd_spawn_url(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("explorer.exe")
+    cmd.args = [url.clone()]
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(_) => return false
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(de) => {
+            let std.sys.IoDetachError { child: leftover, .. } = de
+            std.sys.IoChild.abort(move leftover)
+            false
+        }
+    }
+}
+
+/// `openUpdaterRelease` (live.cpp:2639-2648, 2699-2702): validates the stored/fallback release
+/// URL, then opens it; invalid URLs and spawn failures become Danger toasts.
+fn rep_upd_open_release_now(mut s: RepState) needs { std.sys.Process } {
+    let url = rep_upd_release_open_url(s.updater.html_url.clone())
+    if url.is_empty() {
+        rep_push_toast(mut s, REP_TOAST_DANGER, REP_UPD_NO_LINK_TOAST)
+        return
+    }
+    if !rep_upd_spawn_url(url) {
+        rep_push_toast(mut s, REP_TOAST_DANGER, REP_UPD_OPEN_FAILED_TOAST)
+    }
+}
+
+/// Explicit restart (C++ `beginUpdaterRestart`): locks the vault (keeping the device credential),
+/// applies the staged update and relaunches with the original arguments via
+/// `restart_into_staged`. Success sets `s.quit` (caller exits); any failure leaves the app
+/// locked on the current version with `phase = Error`, the outcome message in `message` /
+/// `locked_err` and a Danger toast.
+fn rep_upd_restart_now(mut s: RepState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bloodterm.WinSys } {
+    s.updater.restart_confirm = false
+    s.updater.pending_sessions = 0i64
+    let exe = rep_upd_resolve_exe(mut s)
+    let sp = bloodterm.updater.state_path(s.data_dir.clone())
+    // Auto-lock (`enterLocked(app, false, "")`): keeps the Windows device-unlock credential.
+    rep_live_lock_for_restart(mut s)
+    let args = std.os.args()
+    let outcome = bloodterm.updater.restart_into_staged(
+        exe,
+        bloodterm.updater.APP_VERSION.clone(),
+        sp,
+        args,
+    )
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.running = false
+    if outcome.kind is .Restarted {
+        s.quit = true
+        return
+    }
+    s.updater.phase = REP_UPD_ERROR
+    s.updater.message = outcome.message.clone()
+    s.updater.detail = ""
+    s.updater.candidate = Option.None
+    s.locked_err = outcome.message.clone()
+    rep_push_toast(mut s, REP_TOAST_DANGER, outcome.message)
+}
+
+/// `afterEnterUnlocked` updater hook (live.cpp:589-593), deferred to the pump: runs
+/// `confirm_healthy` + `cleanup_stale` once, then arms the throttled automatic check when the
+/// setting is on, the phase is neither Ready nor Available, `check_due` holds and no check is
+/// already armed for this unlock. Fires `.Cmd("updater:auto-check")` after
+/// [`REP_UPD_AUTO_CHECK_MS`] ms so the unlock frame paints first.
+fn rep_upd_after_unlock(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let exe = rep_upd_resolve_exe(mut s)
+    if !exe.is_empty() {
+        let sp = bloodterm.updater.state_path(s.data_dir.clone())
+        bloodterm.updater.confirm_healthy(exe.clone(), bloodterm.updater.APP_VERSION.clone(), sp)
+        bloodterm.updater.cleanup_stale(exe)
+    }
+    if s.updater.auto_check_armed {
+        return
+    }
+    if s.updater.phase == REP_UPD_READY || s.updater.phase == REP_UPD_AVAILABLE {
+        return
+    }
+    if !s.settings.check_updates_on_startup {
+        return
+    }
+    let sp2 = bloodterm.updater.state_path(s.data_dir.clone())
+    let st = bloodterm.updater.load_state(sp2)
+    if bloodterm.updater.check_due(st, bloodterm.updater.unix_now()) {
+        s.updater.auto_check_armed = true
+        cmds.after(std.time.millis(REP_UPD_AUTO_CHECK_MS), .Cmd("updater:auto-check"))
+    }
+}
+
+/// Deferred-work pump called at the end of every non-snap `rep_update`. Handles (in order):
+/// queued release-page open; transient cleanup if not unlocked; the unlock hook
+/// ([`rep_upd_after_unlock`]); and the pending operation (`REP_UPD_OP_*`). When
+/// `s.updater.disabled` (env kill switch / non-interactive), queued network/process work is
+/// dropped without running and Checking/Downloading fall back to Idle.
+fn rep_upd_pump(mut s: RepState, mut cmds: ui.Cmds<RepMsg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bloodterm.WinSys } {
+    if s.demo || s.snap || s.quit {
+        return
+    }
+    if s.updater.open_url_pending {
+        s.updater.open_url_pending = false
+        if !s.updater.disabled {
+            rep_upd_open_release_now(mut s)
+        }
+    }
+    if !(s.mode is .Unlocked) {
+        if s.updater.pending_op != REP_UPD_OP_NONE || s.updater.running {
+            s.updater.pending_op = REP_UPD_OP_NONE
+            s.updater.op_ready = false
+            s.updater.running = false
+            let ph0 = s.updater.phase.clone()
+            if ph0 == REP_UPD_CHECKING || ph0 == REP_UPD_DOWNLOADING {
+                s.updater.phase = REP_UPD_IDLE
+                s.updater.message = ""
+                s.updater.detail = ""
+            }
+        }
+        s.updater.unlock_pending = false
+        return
+    }
+    if s.updater.unlock_pending {
+        s.updater.unlock_pending = false
+        if !s.updater.disabled {
+            rep_upd_after_unlock(mut s, mut cmds)
+        }
+    }
+    let op = s.updater.pending_op
+    if op == REP_UPD_OP_NONE {
+        return
+    }
+    // Wait for the deferred `updater:op` message (next turn): the turn that queued the op already
+    // set phase Checking/Downloading and must paint it before the blocking curl call runs.
+    if !s.updater.op_ready {
+        return
+    }
+    if s.updater.disabled {
+        s.updater.pending_op = REP_UPD_OP_NONE
+        s.updater.op_ready = false
+        s.updater.running = false
+        let ph = s.updater.phase.clone()
+        if ph == REP_UPD_CHECKING || ph == REP_UPD_DOWNLOADING {
+            s.updater.phase = REP_UPD_IDLE
+            s.updater.message = ""
+            s.updater.detail = ""
+        }
+        return
+    }
+    if op == REP_UPD_OP_CHECK_AUTO {
+        rep_upd_check_live(mut s, true)
+    } else if op == REP_UPD_OP_CHECK_MANUAL {
+        rep_upd_check_live(mut s, false)
+    } else if op == REP_UPD_OP_DOWNLOAD {
+        rep_upd_download_live(mut s, false)
+    } else if op == REP_UPD_OP_RESTART {
+        rep_upd_restart_now(mut s)
+    }
+    s.updater.pending_op = REP_UPD_OP_NONE
+    s.updater.op_ready = false
+    s.updater.running = false
+}

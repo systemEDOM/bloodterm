@@ -1,0 +1,428 @@
+/// Replica Port forwarding overlay - left list column (split from forwarding.blood):
+/// summary row, empty state, rule card and scrolling rule list.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Left column: summary row + rule list (`forwarding.cpp:188-296`)
+// ---------------------------------------------------------------------------
+
+fn rep_fwdv_list_col(s: RepState, t: theme.Palette, left_w: f32, body_h: f32, mut v: ui.View<RepMsg>) {
+    let list_h = std.num.max<f32>(0.0, body_h - 46.0)
+    v.col("fwd-left", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(body_h),
+        gap: 0.0,
+    }) { mut v =>
+        rep_fwdv_summary(s, t, left_w, mut v)
+        if s.forwards.is_empty() {
+            rep_fwdv_empty(t, left_w, list_h, mut v)
+        } else {
+            v.scroll("fwd-scroll", ui.Box {
+                w: .Fixed(left_w),
+                h: .Fixed(list_h),
+                gap: 0.0,
+            }) { mut v =>
+                v.col("fwd-cards", ui.Box {
+                    w: .Fixed(left_w),
+                    h: .Hug,
+                    gap: 8.0,
+                    pad: ui.Insets.all(12.0),
+                }) { mut v =>
+                    for i in 0..s.forwards.len() {
+                        rep_fwdv_card(s, i, t, left_w - 24.0, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Summary row (`forwarding.cpp:188-208`): running badge + rules badge + helper at (16, 13/14),
+/// Primary "New rule" + Plus at (leftW - 16 - w, 9), hairline_soft divider at y = 45.
+fn rep_fwdv_summary(s: RepState, t: theme.Palette, left_w: f32, mut v: ui.View<RepMsg>) {
+    let active = rep_fwd_active_count(s)
+    let active_label = if active > 0u64 {
+        "${active} running"
+    } else {
+        "None running".clone()
+    }
+    let active_tone: RepBadgeTone = if active > 0u64 {
+        .Success
+    } else {
+        .Neutral
+    }
+    let rules_label = "${s.forwards.len()} rules"
+    let w_active = rep_badge_w(mut v, active_label)
+    let w_rules = rep_badge_w(mut v, rules_label)
+    let new_label = "New rule"
+    let new_w = rep_btn_w(mut v, new_label, true, true)
+    let new_x = left_w - 16.0 - new_w
+    let helper_x = 16.0 + w_active + 8.0 + w_rules + 8.0
+    let helper_w = new_x - 8.0 - helper_x
+    v.stack("fwd-summary", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(46.0),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("fwd-sum-badges-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(46.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 16.0,
+                top: 13.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("fwd-sum-badges", ui.Box {
+                w: .Fixed(left_w - 16.0),
+                h: .Fixed(20.0),
+                gap: 8.0,
+                align: .Start,
+            }) { mut v =>
+                rep_badge(mut v, "b-running", active_label, active_tone, t, t.panel, w_active)
+                rep_badge(mut v, "b-rules", rules_label, .Neutral, t, t.panel, w_rules)
+            }
+        }
+        if helper_w > 24.0 {
+            v.col("fwd-sum-helper-pos", ui.Box {
+                w: .Fixed(left_w),
+                h: .Fixed(46.0),
+                gap: 0.0,
+                pad: ui.Insets {
+                    left: helper_x,
+                    top: 14.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            }) { mut v =>
+                let helper_short = rep_fwdv_elide(
+                    mut v,
+                    "Local -L and Remote -R forward TCP; Dynamic -D opens a SOCKS5 proxy.",
+                    theme.small(),
+                    helper_w,
+                )
+                rep_label_w(mut v, "t", helper_short, theme.small(), t.muted, .Left, helper_w)
+            }
+        }
+        v.col("fwd-new-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(46.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: new_x,
+                top: 9.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "fwd:new",
+                new_label,
+                .Primary,
+                t,
+                true,
+                true,
+                .Some(.Plus),
+                14.0,
+                .Center,
+                t.panel,
+                new_w,
+                .Some(.Cmd("fwd:new")),
+            )
+        }
+        v.col("fwd-sum-div-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(46.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 45.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.rect("line", ui.Box {
+                w: .Fixed(left_w),
+                h: .Fixed(1.0),
+                style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+            })
+        }
+    }
+}
+
+/// Empty rule list (`forwarding.cpp:212-232`): starts at listVp.y + 46, tile 48, title,
+/// wrapped sub (min(380, w - 48)), Primary "New rule" + Plus (`fwd:new-empty`).
+fn rep_fwdv_empty(t: theme.Palette, left_w: f32, list_h: f32, mut v: ui.View<RepMsg>) {
+    let sub = "Create a rule to reach a service behind your SSH session, or to expose a local port to a remote host."
+    let sub_w = std.num.min<f32>(380.0, left_w - 48.0)
+    let sub_lines = rep_wrap_split(mut v, sub, theme.small(), sub_w)
+    let sub_h = rep_wrap_h(mut v, sub, theme.small(), sub_w)
+    let nbw = rep_btn_w(mut v, "New rule", true, true)
+    let mid_x = left_w * 0.5
+    let sub_x = mid_x - sub_w * 0.5
+    let btn_x = mid_x - nbw * 0.5
+    let title_y = 46.0 + 48.0 + 8.0
+    let sub_y = title_y + 19.0 + 8.0
+    let btn_y = sub_y + sub_h + 10.0
+    v.stack("fwd-empty", ui.Box {
+        w: .Fixed(left_w),
+        h: .Fixed(list_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.col("tile-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(list_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: mid_x - 24.0,
+                top: 46.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(48.0),
+                h: .Fixed(48.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style {
+                    bg: .Some(t.raised),
+                    radius: theme.R_LG,
+                    border_w: 1.0,
+                    border: .Some(rep_flat(t.hairline, t.raised)),
+                }),
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Forward, 23.0, t.muted)
+            }
+        }
+        v.col("title-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(list_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 24.0,
+                top: title_y,
+                right: 24.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_label_w(mut v, "t", "No forwarding rules yet", theme.body_medium(), t.text_soft, .Center, left_w - 48.0)
+        }
+        v.col("sub-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(list_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: sub_x,
+                top: sub_y,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_text_lines(mut v, "sub", sub_lines, theme.small(), t.muted, .Center, sub_w)
+        }
+        v.col("btn-pos", ui.Box {
+            w: .Fixed(left_w),
+            h: .Fixed(list_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: btn_x,
+                top: btn_y,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            rep_btn(
+                mut v,
+                "fwd:new-empty",
+                "New rule",
+                .Primary,
+                t,
+                true,
+                true,
+                .Some(.Plus),
+                14.0,
+                .Center,
+                t.panel,
+                nbw,
+                .Some(.Cmd("fwd:new-empty")),
+            )
+        }
+    }
+}
+
+/// Rule card (`forwarding.cpp:240-293`): 80 px, R_MD `panel` + hairline; row 1 at +12 (kind badge,
+/// name, `via {label}` with Server 12, status badge); row 2 at +40 (route MONO_MICRO, Auto-start
+/// MICRO + inline switch, Start/Stop toggle, Pencil edit iconBtn).
+fn rep_fwdv_card(s: RepState, ix: u64, t: theme.Palette, card_w: f32, mut v: ui.View<RepMsg>) {
+    let fw = s.forwards[ix]
+    let running = rep_fwdv_running(s, fw.id.clone())
+    let inner_x = 12.0
+    let inner_r = card_w - 12.0
+
+    // Row 1 metrics.
+    let kind_label = rep_fwdv_kind_label(fw.clone())
+    let kind_tone = rep_fwdv_kind_tone(fw.clone())
+    let kind_w = rep_badge_w(mut v, kind_label.clone())
+    let status_label = if running {
+        "Running".clone()
+    } else {
+        "Stopped".clone()
+    }
+    let status_tone: RepBadgeTone = if running {
+        .Success
+    } else {
+        .Neutral
+    }
+    let status_w = rep_badge_w(mut v, status_label.clone())
+    let via = "via ${rep_fwdv_host_label(s, fw.host_id.clone())}"
+    let via_w = v.measure_text(via.clone(), theme.small())
+    let bx = inner_x + kind_w + 8.0
+    let status_x = inner_r - status_w
+    let via_icon_x = status_x - 8.0 - (12.0 + 5.0 + via_w)
+    let name_w = std.num.max<f32>(0.0, via_icon_x - 8.0 - bx)
+    let row_w = card_w - 24.0
+
+    // Row 2 metrics.
+    let route = rep_forward_route(fw.clone())
+    let auto_str = "Auto-start"
+    let auto_w = v.measure_text(auto_str, theme.micro())
+    let toggle_label = if running {
+        "Stop".clone()
+    } else {
+        "Start".clone()
+    }
+    let toggle_w = rep_btn_w(mut v, toggle_label.clone(), true, true)
+    let edit_x = inner_r - 28.0
+    let toggle_x = edit_x - 8.0 - toggle_w
+    let switch_x = toggle_x - 8.0 - 42.0
+    let auto_x = switch_x - 9.0 - auto_w
+    let route_w = std.num.max<f32>(0.0, auto_x - 9.0 - inner_x)
+
+    v.stack("fwd-card-${fw.id}", ui.Box {
+        w: .Fixed(card_w),
+        h: .Fixed(80.0),
+        gap: 0.0,
+        style: v.style(ui.Style {
+            bg: .Some(t.panel),
+            radius: theme.R_MD,
+            border_w: 1.0,
+            border: .Some(rep_flat(t.hairline, t.panel)),
+        }),
+    }) { mut v =>
+        // ---- Row 1: y = 12, h = 20 ----
+        v.col("r1-pos", ui.Box {
+            w: .Fixed(card_w),
+            h: .Fixed(80.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: inner_x,
+                top: 12.0,
+                right: 12.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("r1", ui.Box {
+                w: .Fixed(row_w),
+                h: .Fixed(20.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_badge(mut v, "kind", kind_label.clone(), kind_tone, t, t.panel, kind_w)
+                rep_gap_w(mut v, "g1", 8.0)
+                let name_short = rep_fwdv_elide(mut v, fw.name.clone(), theme.body_medium(), name_w)
+                rep_label_w(mut v, "name", name_short, theme.body_medium(), t.text, .Left, name_w)
+                v.space()
+                rep_icon(mut v, "via-ic", .Server, 12.0, t.muted)
+                rep_gap_w(mut v, "g2", 5.0)
+                rep_label_w(mut v, "via", via.clone(), theme.small(), t.muted, .Left, via_w)
+                rep_gap_w(mut v, "g3", 8.0)
+                rep_badge(mut v, "status", status_label.clone(), status_tone, t, t.panel, status_w)
+            }
+        }
+        // ---- Row 2: y = 40, h = 28 ----
+        v.col("r2-pos", ui.Box {
+            w: .Fixed(card_w),
+            h: .Fixed(80.0),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: inner_x,
+                top: 40.0,
+                right: 12.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("r2", ui.Box {
+                w: .Fixed(row_w),
+                h: .Fixed(28.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                let route_short = rep_fwdv_elide(mut v, route, theme.mono_micro(), route_w)
+                rep_label_w(mut v, "route", route_short, theme.mono_micro(), t.text_soft, .Left, route_w)
+                v.space()
+                rep_label_w(mut v, "auto", auto_str, theme.micro(), t.muted, .Left, auto_w)
+                rep_gap_w(mut v, "g1", 9.0)
+                rep_inline_switch(
+                    mut v,
+                    "fwd:auto:${fw.id}",
+                    fw.auto_start,
+                    t,
+                    t.panel,
+                    .Cmd("fwd:auto:${fw.id}"),
+                )
+                rep_gap_w(mut v, "g2", 8.0)
+                if running {
+                    rep_btn(
+                        mut v,
+                        "fwd:start:${fw.id}",
+                        "Stop",
+                        .Subtle,
+                        t,
+                        true,
+                        true,
+                        .Some(.Minus),
+                        14.0,
+                        .Center,
+                        t.panel,
+                        toggle_w,
+                        .Some(.Cmd("fwd:start:${fw.id}")),
+                    )
+                } else {
+                    rep_btn(
+                        mut v,
+                        "fwd:start:${fw.id}",
+                        "Start",
+                        .Active,
+                        t,
+                        true,
+                        true,
+                        .Some(.Bolt),
+                        14.0,
+                        .Center,
+                        t.panel,
+                        toggle_w,
+                        .Some(.Cmd("fwd:start:${fw.id}")),
+                    )
+                }
+                rep_gap_w(mut v, "g3", 8.0)
+                rep_icon_btn(
+                    mut v,
+                    "fwd:edit:${fw.id}",
+                    .Pencil,
+                    28.0,
+                    28.0,
+                    .Ghost,
+                    t,
+                    14.0,
+                    t.panel,
+                    .Some(.Cmd("fwd:edit:${fw.id}")),
+                )
+            }
+        }
+    }
+}

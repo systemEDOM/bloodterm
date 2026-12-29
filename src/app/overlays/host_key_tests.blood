@@ -1,0 +1,106 @@
+/// Phase 2 overlay command tests (demo mode): host key trust/cancel/replace.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Host key
+// ---------------------------------------------------------------------------
+test "rep host key trust cancel replace" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        // TOFU (unknown host key for metrics-01).
+        apply_scene(mut s, "host-key")
+        assert s.overlay is .HostKey
+        rep_o_cmd(mut s, "hostkey:sheet")
+        rep_o_cmd(mut s, "hostkey:dialog")
+        rep_o_cmd(mut s, "hostkey:ack")
+        assert s.host_key.ack == false
+        rep_o_cmd(mut s, "hostkey:cancel")
+        assert s.overlay is .None
+        assert s.host_key.active == false
+        assert s.known.len() == 6u64
+        assert rep_o_last_toast(s) == "Host key was not trusted"
+        // Copy fingerprint writes the clipboard.
+        let prior_clip = rep_clipboard_get()
+        apply_scene(mut s, "host-key")
+        rep_o_cmd(mut s, "hostkey:copy-fp")
+        assert rep_o_last_toast(s) == "Fingerprint copied"
+        assert rep_clipboard_get() == "SHA256:BRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k"
+        // Trust: adds synthesized known host, closes, connects (tab metrics-01).
+        rep_o_cmd(mut s, "hostkey:trust")
+        assert s.known.len() == 7u64
+        let k = s.known[6u64].clone()
+        assert k.hostname == "10.24.30.5"
+        assert k.port == 22u16
+        assert k.key_type == "ssh-ed25519"
+        assert k.fingerprint_sha256 == "SHA256:BRe9EtXxCxLdYmGpbsBH4920kWEAWMeZJdZxjPvw62k"
+        assert k.public_key == rep_synth_public_key("ssh-ed25519", k.fingerprint_sha256.clone(), "10.24.30.5:22")
+        assert k.id.len() == 36u64
+        assert s.host_key.active == false
+        assert s.overlay is .None
+        assert s.tabs.len() == 2u64
+        assert s.tabs[1u64].label == "metrics-01"
+        assert s.tabs[1u64].status is .Connected
+        assert s.tabs[1u64].host_id == "h-metrics-01"
+        assert rep_o_last_toast(s) == "Trusted host key — connecting"
+        // Trust when a known entry already exists: no duplicate, existing tab activated.
+        apply_scene(mut s, "host-key")
+        s.host_key.host_id = "h-prod-web-01".clone()
+        s.host_key.host_label = "prod-web-01".clone()
+        rep_o_cmd(mut s, "hostkey:trust")
+        assert s.known.len() == 6u64
+        assert s.tabs.len() == 1u64
+        assert s.active_tab == 1i64
+        assert s.overlay is .None
+        assert rep_o_last_toast(s) == "Trusted host key — connecting"
+        // Mismatch flow.
+        apply_scene(mut s, "host-key-mismatch")
+        assert s.overlay is .HostKey
+        assert s.host_key.mismatch
+        assert s.host_key.ack == false
+        // trust is ignored while mismatch.
+        rep_o_cmd(mut s, "hostkey:trust")
+        assert s.overlay is .HostKey
+        assert s.known.len() == 6u64
+        // replace requires ack.
+        rep_o_cmd(mut s, "hostkey:replace")
+        assert s.overlay is .HostKey
+        assert s.known[5u64].fingerprint_sha256 == REP_FP_CI_RUNNER
+        rep_o_cmd(mut s, "hostkey:ack")
+        assert s.host_key.ack
+        rep_o_cmd(mut s, "hostkey:ack")
+        assert s.host_key.ack == false
+        // Cancel in mismatch mode keeps the trusted key and toasts the blocked copy.
+        rep_o_cmd(mut s, "hostkey:cancel")
+        assert s.overlay is .None
+        assert s.host_key.active == false
+        assert s.known.len() == 6u64
+        assert s.known[5u64].fingerprint_sha256 == REP_FP_CI_RUNNER
+        assert rep_o_last_toast(s) == "Connection blocked — trusted key kept"
+        assert s.tabs.len() == 1u64
+        // Replace with ack: updates known entry, drops mismatch override, connects.
+        apply_scene(mut s, "host-key-mismatch")
+        rep_o_cmd(mut s, "hostkey:ack")
+        assert s.host_key.ack
+        rep_o_cmd(mut s, "hostkey:replace")
+        assert s.known.len() == 6u64
+        assert s.known[5u64].id == "kh-ci-runner"
+        assert s.known[5u64].key_type == "ssh-ed25519"
+        assert s.known[5u64].fingerprint_sha256 == REP_FP_CI_RUNNER_CHANGED
+        assert s.known[5u64].public_key == rep_synth_public_key(
+            "ssh-ed25519",
+            REP_FP_CI_RUNNER_CHANGED,
+            "10.30.4.3:22",
+        )
+        assert !rep_list_has(s.mismatch_hosts, "ci-runner-03")
+        assert s.host_key.active == false
+        assert s.overlay is .None
+        assert s.tabs.len() == 2u64
+        assert s.tabs[1u64].label == "ci-runner-03"
+        assert s.tabs[1u64].status is .Connected
+        assert rep_o_last_toast(s) == "Trusted key replaced — connecting"
+        // Restore the clipboard for other runs.
+        if !prior_clip.is_empty() {
+            let _ = rep_clipboard_set(prior_clip)
+        }
+    }
+}

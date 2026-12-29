@@ -1,0 +1,289 @@
+/// Character helpers, validation and normalization for domain inputs.
+namespace bloodterm.model
+
+// ---------------------------------------------------------------------------
+// Character helpers
+// ---------------------------------------------------------------------------
+pub fn is_control(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+/// Approximation of Unicode White_Space (ASCII + common spaces).
+pub fn is_space(c: u32) -> bool {
+    c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) || c == 0x85u32 || c == 0xA0u32
+        || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32
+        || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            b.push_scalar(c + 32u32)
+        } else {
+            b.push_scalar(c)
+        }
+    }
+    b.finish()
+}
+
+pub fn lower_unicode(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            b.push_scalar(c + 32u32)
+        } else if c >= 0xC0u32 && c <= 0xDEu32 && c != 0xD7u32 {
+            b.push_scalar(c + 32u32)
+        } else {
+            b.push_scalar(c)
+        }
+    }
+    b.finish()
+}
+
+fn trim_dots_end(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    s[0..end]
+}
+
+fn starts_with(s: str, prefix: str) -> bool {
+    s.starts_with(prefix)
+}
+
+fn strip_brackets(s: str) -> str {
+    if s.len() >= 2u64 && s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8 {
+        s[1u64..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation / normalization (matches bloodterm-core::validate)
+// ---------------------------------------------------------------------------
+pub fn normalize_hostname(hostname: str) -> str {
+    lower_ascii(trim_dots_end(hostname.trim()))
+}
+
+pub fn validate_hostname(hostname: str) -> str fails { CoreError } {
+    let trimmed = hostname.trim()
+    if trimmed.is_empty() {
+        fail CoreError.InvalidInput("hostname is required")
+    }
+    let unbracketed = strip_brackets(trimmed)
+    if unbracketed.is_empty() || unbracketed.len() > MAX_HOSTNAME_LEN {
+        fail CoreError.InvalidInput("hostname must be 1..=253 characters")
+    }
+    for c in unbracketed.chars() {
+        if (is_space(c)
+            || is_control(c)
+            || c == 47u32
+            || c == 92u32
+            || c == 64u32
+            || c == 63u32
+            || c == 35u32) {
+            fail CoreError.InvalidInput(
+                "hostname contains characters that are not allowed in a host name",
+            )
+        }
+    }
+    unbracketed.clone()
+}
+
+pub fn validate_port(port: u16) -> u16 fails { CoreError } {
+    if port == 0u16 {
+        fail CoreError.InvalidInput("port must be between 1 and 65535")
+    }
+    port
+}
+
+pub fn validate_forward_host(host: str) -> str fails { CoreError } {
+    let trimmed = host.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_HOSTNAME_LEN {
+        fail CoreError.InvalidInput("binding/target host must be a non-empty hostname or IP")
+    }
+    for c in trimmed.chars() {
+        if is_space(c) || is_control(c) || c == 47u32 || c == 92u32 || c == 64u32 {
+            fail CoreError.InvalidInput("binding/target host contains invalid characters")
+        }
+    }
+    trimmed.clone()
+}
+
+pub fn validate_username(username: str) -> str fails { CoreError } {
+    let trimmed = username.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_USERNAME_LEN {
+        fail CoreError.InvalidInput("username must be 1..=128 characters")
+    }
+    for c in trimmed.chars() {
+        if is_control(c) || is_space(c) {
+            fail CoreError.InvalidInput("username cannot contain whitespace or control characters")
+        }
+    }
+    trimmed.clone()
+}
+
+pub fn validate_name(field: str, value: str) -> str fails { CoreError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail CoreError.InvalidInput("${field} is required")
+    }
+    if char_count(trimmed) > MAX_NAME_LEN {
+        fail CoreError.InvalidInput("${field} must be at most 200 characters")
+    }
+    for c in trimmed.chars() {
+        if is_control(c) {
+            fail CoreError.InvalidInput("${field} cannot contain control characters")
+        }
+    }
+    trimmed.clone()
+}
+
+pub fn normalize_host_input(input: HostInput) -> HostInput fails { CoreError } {
+    let hostname = validate_hostname(input.hostname)?
+    let port = validate_port(input.port)?
+    let username = validate_username(input.username)?
+    let label = if input.label.trim().is_empty() {
+        "${username}@${hostname}"
+    } else {
+        validate_name("label", input.label)?
+    }
+    if char_count(input.notes) > 16384u64 {
+        fail CoreError.InvalidInput("notes must be at most 16384 characters")
+    }
+    let tags: Vec<str> = []
+    for tag0 in input.tags {
+        let t1 = tag0.trim()
+        let t2 = if t1.starts_with("#") {
+            t1[1u64..].clone()
+        } else {
+            t1.clone()
+        }
+        let tag = lower_ascii(t2.trim())
+        if tag.is_empty() || char_count(tag) > 48u64 {
+            fail CoreError.InvalidInput("each tag must be 1..=48 printable characters")
+        }
+        for c in tag.chars() {
+            if is_control(c) {
+                fail CoreError.InvalidInput("each tag must be 1..=48 printable characters")
+            }
+        }
+        if !tags.contains(tag) {
+            tags.push(move tag)
+        }
+    }
+    tags.sort()
+    HostInput {
+        label,
+        hostname,
+        port,
+        username,
+        auth_method: input.auth_method,
+        key_id: input.key_id.clone(),
+        group_id: input.group_id.clone(),
+        tags,
+        favorite: input.favorite,
+        notes: input.notes.clone(),
+    }
+}
+
+pub fn host_natural_key(hostname: str, port: u16, username: str) -> str {
+    "${normalize_hostname(hostname)}|${port}|${lower_ascii(username.trim())}"
+}
+
+pub fn group_natural_key(name: str) -> str {
+    lower_unicode(name.trim())
+}
+pub fn snippet_natural_key(name: str) -> str {
+    lower_unicode(name.trim())
+}
+
+pub fn known_host_natural_key(hostname: str, port: u16, key_type: str) -> str {
+    "${normalize_hostname(hostname)}|${port}|${key_type.trim()}"
+}
+
+pub fn validate_snippet(
+    name: str,
+    command: str,
+    description: str,
+) -> (str, str, str) fails { CoreError } {
+    let n = validate_name("snippet name", name)?
+    let end = command.len()
+    while end > 0u64 && (command.byte(end - 1u64) == 10u8 || command.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    let cmd = command[0..end].clone()
+    if cmd.trim().is_empty() {
+        fail CoreError.InvalidInput("snippet command is required")
+    }
+    if cmd.len() > MAX_SNIPPET_LEN {
+        fail CoreError.InvalidInput("snippet command must be at most 65536 bytes")
+    }
+    let desc = description.trim().clone()
+    if char_count(desc) > 2000u64 {
+        fail CoreError.InvalidInput("snippet description must be at most 2000 characters")
+    }
+    (n, cmd, desc)
+}
+
+pub fn normalize_port_forward_input(
+    input: PortForwardInput,
+) -> PortForwardInput fails { CoreError } {
+    let bind_host = validate_forward_host(input.bind_host)?
+    let bind_port = validate_port(input.bind_port)?
+    let name = if input.name.trim().is_empty() {
+        "${bind_host}:${bind_port}"
+    } else {
+        validate_name("forward name", input.name)?
+    }
+    let target_host = ""
+    let target_port = 0u16
+    match input.kind {
+        .Local | .Remote => {
+            if input.target_host.trim().is_empty() {
+                fail CoreError.InvalidInput("target host is required for local/remote forwarding")
+            }
+            target_host = validate_forward_host(input.target_host)?
+            if input.target_port == 0u16 {
+                fail CoreError.InvalidInput("target port is required for local/remote forwarding")
+            }
+            target_port = validate_port(input.target_port)?
+        }
+        .Dynamic => {
+            if !input.target_host.is_empty() || input.target_port != 0u16 {
+                fail CoreError.InvalidInput(
+                    "dynamic forwarding does not take a target host or port",
+                )
+            }
+        }
+    }
+    PortForwardInput {
+        host_id: input.host_id.clone(),
+        name,
+        kind: input.kind,
+        bind_host,
+        bind_port,
+        target_host,
+        target_port,
+        auto_start: input.auto_start,
+    }
+}
+
+pub fn parse_port(text: str) -> u16 fails { CoreError } {
+    let p = std.num.parse_u64(text.trim()) ?? 0u64
+    if p == 0u64 || p > 65535u64 {
+        fail CoreError.InvalidInput("port must be a number between 1 and 65535")
+    }
+    p.to_u16()
+}

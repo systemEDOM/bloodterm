@@ -1,0 +1,301 @@
+/// Live export tests: save-dialog ABI (OpenFileNameW), export form validation messages,
+/// plain/encrypted exports written through `rep_live_export_to_path` into temp dirs and read
+/// back with `rep_export_read`, the write-failure path, and live import command rejection.
+/// Never opens the native dialog (it lives in the `ie:export-submit` handler) and never
+/// touches Windows Credential Manager (`remember` stays off; vaults are created directly).
+namespace bloodterm
+
+fn rlex_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rlex-${tag}-${bloodterm.model.now_millis()}"
+}
+
+fn rlex_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+fn rlex_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+fn rlex_last_toast(s: RepState) -> str {
+    if s.toasts.is_empty() {
+        ""
+    } else {
+        s.toasts[s.toasts.len() - 1u64].text.clone()
+    }
+}
+
+/// Fresh temp vault (one password-auth host) + live state entered unlocked with the
+/// Import/export overlay on the Export tab.
+fn rlex_new_live(dir: str, pw: str) -> RepState needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    let vs = bloodterm.vault.create_vault(dir.clone(), pw)?
+    let _h = bloodterm.vault.save_host(
+        vs,
+        "",
+        bloodterm.model.HostInput {
+            label: "export-host",
+            hostname: "10.0.0.9",
+            port: 22u16,
+            username: "deploy",
+            auth_method: .Password,
+        },
+        "",
+        false,
+    )?
+    let s = new_rep_state()
+    rep_live_boot_at(mut s, dir.clone())
+    s.vault_id = vs.vault_id.clone()
+    s.dek = vs.dek
+    vs.close()
+    rep_live_enter_unlocked(mut s)
+    rep_open_import_export(mut s, 0u8, "tool-transfer")
+    s
+}
+
+test "rep live export save dialog ABI" {
+    // Win64 OPENFILENAMEW is 152 bytes; explicit pad fields keep every pointer 8-byte aligned.
+    assert std.mem.size_of<OpenFileNameW>() == 152u64
+    // OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER.
+    let flags = WIN_OFN_OVERWRITEPROMPT | WIN_OFN_HIDEREADONLY | WIN_OFN_NOCHANGEDIR
+        | WIN_OFN_PATHMUSTEXIST | WIN_OFN_EXPLORER
+    assert flags == 0x8080Eu32
+    // Filter layout: label NUL pattern NUL label NUL pattern NUL + closing NUL.
+    let f = win_save_filter_utf16()
+    assert f[f.len() - 1u64] == 0u16
+    assert f[f.len() - 2u64] == 0u16
+    let expected = std.sys.utf8_to_utf16_nul("BloodTerm export (*.bloodterm)").len()
+        + std.sys.utf8_to_utf16_nul("*.bloodterm").len()
+        + std.sys.utf8_to_utf16_nul("All files (*.*)").len()
+        + std.sys.utf8_to_utf16_nul("*.*").len() + 1u64
+    assert f.len() == expected
+}
+
+test "rep live export validation messages" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("validation")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        // Default name is the .bloodterm fixture and passes the name check.
+        assert s.ie.export_name == "cppterm-export-2026-12-25.bloodterm"
+        assert s.ie.export_done == false
+        // Empty passwords: live matches liveDoExport (only the length error; confirm is equal).
+        rep_edit(mut s, "ie:export-pw", "")
+        rep_edit(mut s, "ie:export-pw2", "")
+        assert !rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.name == ""
+        assert s.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        assert s.ie.export_errors.confirm == ""
+        // Invalid submit through the command path: info toast, no dialog, state untouched.
+        let nt0 = s.toasts.len()
+        rlex_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_done == false
+        assert s.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        assert s.toasts.len() == nt0 + 1u64
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_INFO
+        assert rlex_last_toast(s) == "Check the highlighted export fields"
+        // Name validation: wrong extension + whitespace-only.
+        rep_edit(mut s, "ie:export-name", "foo.txt")
+        rlex_cmd(mut s, "submit:ie:export-name")
+        assert s.ie.export_errors.name == "Export files end in .bloodterm."
+        rep_edit(mut s, "ie:export-name", "   ")
+        rlex_cmd(mut s, "ie:export-submit")
+        assert s.ie.export_errors.name == "Name the export file."
+        // Shortest valid name is "x.bloodterm" (10 characters).
+        rep_edit(mut s, "ie:export-name", "x.bloodterm")
+        rep_edit(mut s, "ie:export-pw", "1234567890")
+        rep_edit(mut s, "ie:export-pw2", "1234567890")
+        assert rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.name == ""
+        assert s.ie.export_errors.pw == ""
+        assert s.ie.export_errors.confirm == ""
+        // Mismatched confirmation.
+        rep_edit(mut s, "ie:export-pw2", "12345678901")
+        assert !rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.confirm == "Passwords don't match."
+        // Unicode password length counts codepoints, not bytes.
+        rep_edit(mut s, "ie:export-pw", "éééééééééé")
+        rep_edit(mut s, "ie:export-pw2", "éééééééééé")
+        assert rep_ie_export_validate(mut s, false)
+        rep_edit(mut s, "ie:export-pw", "ééééééééé")
+        rep_edit(mut s, "ie:export-pw2", "ééééééééé")
+        assert !rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        // Plain mode needs the readability acknowledgement; "backup.bloodterm" passes the name.
+        rep_edit(mut s, "ie:export-name", "backup.bloodterm")
+        rlex_cmd(mut s, "ie:mode-plain")
+        assert !rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.ack == "Confirm that you understand the file will be readable."
+        assert s.ie.export_errors.pw == ""
+        assert s.ie.export_errors.confirm == ""
+        rlex_cmd(mut s, "ie:export-ack")
+        assert rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.ack == ""
+        // Demo rule unchanged: an empty confirm field is an error even with empty passwords.
+        let d = new_rep_state()
+        apply_scene(mut d, "import")
+        assert !rep_ie_export_validate(mut d, true)
+        assert d.ie.export_errors.pw == "Use at least 10 characters for the export password."
+        assert d.ie.export_errors.confirm == "Passwords don't match."
+        // No real dialog was opened; nothing was exported.
+        assert s.ie.export_done == false
+        assert s.ie.export_path == ""
+    }
+}
+
+test "rep live export plain writes bloodterm file" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("plain")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        assert s.mode is .Unlocked
+        assert s.demo == false
+        rlex_cmd(mut s, "ie:mode-plain")
+        rep_edit(mut s, "ie:export-name", "x.bloodterm")
+        assert !rep_ie_export_validate(mut s, false)
+        assert s.ie.export_errors.ack == "Confirm that you understand the file will be readable."
+        rlex_cmd(mut s, "ie:export-ack")
+        assert rep_ie_export_validate(mut s, false)
+        // Destination without the extension: the helper appends `.bloodterm`.
+        let base = "${dir}\\plain-export"
+        let ok = rep_live_export_to_path(mut s, base.clone())
+        assert ok
+        let out_path = "${base}.bloodterm"
+        assert s.ie.export_done
+        assert s.ie.export_path == out_path
+        assert s.ie.export_pw == ""
+        assert s.ie.export_pw2 == ""
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_SUCCESS
+        assert rlex_last_toast(s) == "Plain-text export ready"
+        assert std.sys.Fs.exists(out_path.clone()) ?? false
+        let text = std.sys.Fs.read_text(out_path.clone())?
+        assert text.contains("\"format\":\"rustyterm-export\"")
+        assert text.contains("\"encrypted\":false")
+        let data = bloodterm.vault.rep_export_read(text.clone(), "")?
+        assert data.hosts.len() == 1u64
+        assert data.hosts[0u64].label == "export-host"
+        assert data.hosts[0u64].hostname == "10.0.0.9"
+        assert data.hosts[0u64].username == "deploy"
+    }
+}
+
+test "rep live export encrypted round-trips" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("enc")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        let pw = "correct-horse-export"
+        // Encrypted is the default export mode.
+        assert s.ie.export_plain == false
+        rep_edit(mut s, "ie:export-name", "vault.bloodterm")
+        rep_edit(mut s, "ie:export-pw", pw)
+        rep_edit(mut s, "ie:export-pw2", pw)
+        assert rep_ie_export_validate(mut s, false)
+        let out_path = "${dir}\\vault.bloodterm"
+        // A path that already ends in `.bloodterm` is not doubled.
+        assert rep_live_export_to_path(mut s, out_path.clone())
+        assert s.ie.export_done
+        assert s.ie.export_path == out_path
+        assert s.ie.export_pw == ""
+        assert s.ie.export_pw2 == ""
+        assert rlex_last_toast(s) == "Encrypted export ready"
+        let text = std.sys.Fs.read_text(out_path.clone())?
+        assert text.contains("\"format\":\"rustyterm-export\"")
+        assert text.contains("\"encrypted\":true")
+        assert !text.contains("export-host")
+        // Wrong password fails to decrypt.
+        let wrong = try {
+            let _d = bloodterm.vault.rep_export_read(text.clone(), "wrong-password-123")?
+            0u8
+        } catch {
+            _ => 1u8
+        }
+        assert wrong == 1u8
+        // Right password round-trips the vault data.
+        let data = bloodterm.vault.rep_export_read(text.clone(), pw)?
+        assert data.hosts.len() == 1u64
+        assert data.hosts[0u64].label == "export-host"
+        assert data.hosts[0u64].hostname == "10.0.0.9"
+    }
+}
+
+test "rep live export write failure leaves state" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("fail")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        rlex_cmd(mut s, "ie:mode-plain")
+        rlex_cmd(mut s, "ie:export-ack")
+        // Parent directory does not exist: the write fails, danger toast, no done/export_path.
+        let out_path = "${dir}\\missing-subdir\\export.bloodterm"
+        let ok = rep_live_export_to_path(mut s, out_path.clone())
+        assert !ok
+        assert s.ie.export_done == false
+        assert s.ie.export_path == ""
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rlex_last_toast(s) == "Export failed: couldn't write ${out_path}"
+    }
+}
+
+test "rep live export build failure reports error" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("build-fail")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        // Point the session at a directory with no vault: envelope build fails before writing.
+        s.data_dir = "${dir}\\gone"
+        assert rep_live_export_payload(mut s).is_none()
+        assert s.toasts[s.toasts.len() - 1u64].kind == REP_TOAST_DANGER
+        assert rlex_last_toast(s) == "Export failed: Couldn't read or write the vault file."
+        let out_path = "${dir}\\never.bloodterm"
+        let ok = rep_live_export_to_path(mut s, out_path.clone())
+        assert !ok
+        assert s.ie.export_done == false
+        assert s.ie.export_path == ""
+        assert !(std.sys.Fs.exists(out_path.clone()) ?? false)
+    }
+}
+
+test "rep live import commands report unavailable" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rlex_dir("import")
+        defer rlex_cleanup(dir.clone())
+        let s = rlex_new_live(dir.clone(), "correct-horse-12345")?
+        rlex_cmd(mut s, "ie:tab:1")
+        assert s.ie.tab == 1u8
+        let hosts0 = s.hosts.len()
+        rlex_cmd(mut s, "ie:import-preview")
+        assert s.ie.import_error == "Importing export files isn't available in this build yet."
+        assert s.ie.import_stage == 0u8
+        // Even with a password and preview stage, submit/confirm report unavailable.
+        rep_edit(mut s, "ie:import-pw", "demo")
+        rlex_cmd(mut s, "submit:ie:import-pw")
+        assert s.ie.import_error == "Importing export files isn't available in this build yet."
+        assert s.ie.import_stage == 0u8
+        rlex_cmd(mut s, "ie:import-confirm")
+        assert s.ie.import_error == "Importing export files isn't available in this build yet."
+        assert s.ie.import_has_done == false
+        assert s.hosts.len() == hosts0
+        assert rlex_last_toast(s) == ""
+        // Demo import flow still runs (password prompt, not the live error).
+        let d = new_rep_state()
+        apply_scene(mut d, "import-file")
+        let cmds = ui.Cmds.new<RepMsg>()
+        rep_cmd(mut d, "ie:import-preview", mut cmds)
+        assert d.ie.import_error == "Enter the export password to decrypt this file."
+    }
+}

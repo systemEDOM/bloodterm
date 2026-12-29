@@ -1,0 +1,80 @@
+/// HChaCha20 (RFC draft-irtf-cfrg-xchacha, section 2.2).
+namespace bloodterm.crypto
+
+// ---------------------------------------------------------------------------
+// HChaCha20 (RFC draft-irtf-cfrg-xchacha, section 2.2)
+// ---------------------------------------------------------------------------
+@overflow(wrap)
+fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+fn quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    let ia = a
+    let ib = b
+    let ic = c
+    let id = d
+    x[ia] += x[ib]
+    x[id] ^= x[ia]
+    x[id] = rotl32(x[id], 16u32)
+    x[ic] += x[id]
+    x[ib] ^= x[ic]
+    x[ib] = rotl32(x[ib], 12u32)
+    x[ia] += x[ib]
+    x[id] ^= x[ia]
+    x[id] = rotl32(x[id], 8u32)
+    x[ic] += x[id]
+    x[ib] ^= x[ic]
+    x[ib] = rotl32(x[ib], 7u32)
+}
+
+fn le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// HChaCha20(key, nonce16) -> 32-byte subkey.
+@overflow(wrap)
+pub fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
+    let x: [u32; 16] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        le32(key, 0u64), le32(key, 4u64), le32(key, 8u64), le32(key, 12u64),
+        le32(key, 16u64), le32(key, 20u64), le32(key, 24u64), le32(key, 28u64),
+        le32(nonce16, 0u64), le32(nonce16, 4u64), le32(nonce16, 8u64), le32(nonce16, 12u64),
+    ]
+    let round: u64 = 0u64
+    while round < 10u64 {
+        quarter(mut x, 0u64, 4u64, 8u64, 12u64)
+        quarter(mut x, 1u64, 5u64, 9u64, 13u64)
+        quarter(mut x, 2u64, 6u64, 10u64, 14u64)
+        quarter(mut x, 3u64, 7u64, 11u64, 15u64)
+        quarter(mut x, 0u64, 5u64, 10u64, 15u64)
+        quarter(mut x, 1u64, 6u64, 11u64, 12u64)
+        quarter(mut x, 2u64, 7u64, 8u64, 13u64)
+        quarter(mut x, 3u64, 4u64, 9u64, 14u64)
+        round += 1u64
+    }
+    let out: [u8; 32] = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        let w0 = x[idx]
+        let w1 = x[12u64 + idx]
+        let o = idx * 4u64
+        out[o] = (w0 & 255u32).to_u8()
+        out[o + 1u64] = ((w0 >> 8u32) & 255u32).to_u8()
+        out[o + 2u64] = ((w0 >> 16u32) & 255u32).to_u8()
+        out[o + 3u64] = ((w0 >> 24u32) & 255u32).to_u8()
+        out[16u64 + o] = (w1 & 255u32).to_u8()
+        out[16u64 + o + 1u64] = ((w1 >> 8u32) & 255u32).to_u8()
+        out[16u64 + o + 2u64] = ((w1 >> 16u32) & 255u32).to_u8()
+        out[16u64 + o + 3u64] = ((w1 >> 24u32) & 255u32).to_u8()
+        idx += 1u64
+    }
+    out
+}

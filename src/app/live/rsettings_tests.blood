@@ -1,0 +1,621 @@
+/// Settings persistence tests (Phase 3): `app.settings.v1` encode/decode/row format, defaults,
+/// clamps, partial/raw-object rows, vault save/load snapshot skip, live settings commands +
+/// save hook, demo non-persistence. Vaults are created/opened directly (no Credential Manager:
+/// `remember` is never enabled and no keychain API is called).
+namespace bloodterm
+
+fn rset_dir(tag: str) -> str needs { std.sys.Clock } {
+    "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\bt-rset-${tag}-${bloodterm.model.now_millis()}"
+}
+
+fn rset_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
+
+/// Fresh temp dir + vault + booted live state entered unlocked (`rep_live_enter_unlocked`).
+fn rset_new_live(dir: str, pw: str) -> RepState needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { bloodterm.vault.VaultError } {
+    let vs = bloodterm.vault.create_vault(dir.clone(), pw)?
+    let s = new_rep_state()
+    rep_live_boot_at(mut s, dir.clone())
+    s.vault_id = vs.vault_id.clone()
+    s.dek = vs.dek
+    vs.close()
+    rep_live_enter_unlocked(mut s)
+    s
+}
+
+/// Reads the raw `app.settings.v1` row from the vault in `dir` ("" when missing/unreadable).
+fn rset_read_row(dir: str) -> str needs { std.sys.Fs } {
+    match (try bsqlite.Database.open_writer(bloodterm.vault.db_path(dir), "")) {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            match (try bloodterm.vault.get_setting(mut db, REP_SETTINGS_KEY)) {
+                .Ok(v) => v,
+                .Err(_) => ""
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Writes a raw value straight into `app.settings.v1` (test fixture for load cases).
+fn rset_write_row(dir: str, value: str) needs { std.sys.Clock, std.sys.Fs } {
+    match (try bsqlite.Database.open_writer(bloodterm.vault.db_path(dir), "")) {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            let _ = try {
+                bloodterm.vault.set_setting(mut db, REP_SETTINGS_KEY, value)?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+fn rset_cmd(mut s: RepState, id: str) needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    bloodterm.WinSys,
+} {
+    let cmds = ui.Cmds.new<RepMsg>()
+    rep_cmd(mut s, id, mut cmds)
+}
+
+// ---------------------------------------------------------------------------
+// Encode / row format
+// ---------------------------------------------------------------------------
+test "rep settings encode matches reference JSON" {
+    // Demo struct default: theme dark, term 13, all booleans true.
+    let d = RepSettings {}
+    let expected = "{\"auto_download_updates\":true,\"auto_lock_minutes\":15,\"check_updates_on_startup\":true,\"confirm_snippet_run\":true,\"lock_disconnects_sessions\":true,\"restore_workspace\":true,\"scrollback_lines\":10000,\"start_sftp_at_home\":true,\"terminal_font_family\":\"JetBrains Mono\",\"terminal_font_size\":13,\"theme\":\"dark\"}"
+    assert rep_settings_encode(d) == expected
+
+    // reduce_motion is never saved; theme always encodes as "dark" (dark-only), even when the
+    // in-memory struct still holds a legacy value.
+    let m = RepSettings {}
+    m.theme = "light"
+    m.term_px = 13.5
+    m.scrollback_lines = 5000u64
+    m.auto_lock_min = 0u64
+    m.lock_disconnects = false
+    m.reduce_motion = true
+    m.confirm_snippet_run = false
+    m.start_sftp_at_home = false
+    m.restore_workspace = false
+    m.check_updates_on_startup = false
+    m.auto_download_updates = false
+    let enc = rep_settings_encode(m)
+    assert enc == "{\"auto_download_updates\":false,\"auto_lock_minutes\":0,\"check_updates_on_startup\":false,\"confirm_snippet_run\":false,\"lock_disconnects_sessions\":false,\"restore_workspace\":false,\"scrollback_lines\":5000,\"start_sftp_at_home\":false,\"terminal_font_family\":\"JetBrains Mono\",\"terminal_font_size\":13.5,\"theme\":\"dark\"}"
+    assert !enc.contains("reduce_motion")
+
+    // Row value = JSON string literal of the compact object: quoted, inner quotes escaped.
+    let row = rep_settings_row_value(d)
+    assert row.starts_with("\"{\\\"auto_download_updates\\\":true,\\\"auto_lock_minutes\\\":15")
+    assert row.ends_with("\\\"terminal_font_family\\\":\\\"JetBrains Mono\\\",\\\"terminal_font_size\\\":13,\\\"theme\\\":\\\"dark\\\"}\"")
+    assert row.len() == expected.len() + 28u64
+    // Roundtrip through the literal form.
+    let back = rep_settings_parse(row) ?? RepSettings {}
+    assert back.theme == "dark"
+    assert back.term_px == 13.0
+    assert back.scrollback_lines == 10000u64
+    assert back.auto_lock_min == 15u64
+    assert back.lock_disconnects
+    assert back.confirm_snippet_run
+    assert back.start_sftp_at_home
+    assert back.restore_workspace
+    assert back.check_updates_on_startup
+    assert back.auto_download_updates
+    assert back.reduce_motion == false
+}
+
+// ---------------------------------------------------------------------------
+// Parse defaults / clamps / partial rows
+// ---------------------------------------------------------------------------
+test "rep settings parse defaults and both accepted forms" {
+    assert rep_settings_parse("").is_none()
+    assert rep_settings_parse("   ").is_none()
+    assert rep_settings_parse("not json").is_none()
+    assert rep_settings_parse("[]").is_none()
+    assert rep_settings_parse("42").is_none()
+    assert rep_settings_parse("\"not an object\"").is_none()
+    assert rep_settings_parse("\"{broken\"").is_none()
+
+    // Empty object: live defaults (theme dark, 13.5, scrollback 10000, auto-lock 15, bools true).
+    let d = rep_settings_parse("{}") ?? RepSettings {}
+    assert d.theme == "dark"
+    assert d.term_px == 13.5
+    assert d.scrollback_lines == 10000u64
+    assert d.auto_lock_min == 15u64
+    assert d.lock_disconnects
+    assert d.reduce_motion == false
+    assert d.confirm_snippet_run
+    assert d.start_sftp_at_home
+    assert d.restore_workspace
+    assert d.check_updates_on_startup
+    assert d.auto_download_updates
+
+    // Raw object with all fields (legacy theme "light" ignored -> dark; unknown font family +
+    // reduce_motion are ignored).
+    let raw = "{\"theme\":\"light\",\"terminal_font_family\":\"Comic Sans\",\"terminal_font_size\":20.5,\"scrollback_lines\":5000,\"auto_lock_minutes\":300,\"lock_disconnects_sessions\":false,\"confirm_snippet_run\":false,\"start_sftp_at_home\":false,\"restore_workspace\":false,\"check_updates_on_startup\":false,\"auto_download_updates\":false,\"reduce_motion\":true}"
+    let a = rep_settings_parse(raw) ?? RepSettings {}
+    assert a.theme == "dark"
+    assert a.term_px == 20.5
+    assert a.scrollback_lines == 5000u64
+    assert a.auto_lock_min == 240u64
+    assert a.lock_disconnects == false
+    assert a.confirm_snippet_run == false
+    assert a.start_sftp_at_home == false
+    assert a.restore_workspace == false
+    assert a.check_updates_on_startup == false
+    assert a.auto_download_updates == false
+    assert a.reduce_motion == false
+
+    // Same object as a JSON string literal decodes identically.
+    let b = rep_settings_parse(rep_json_quote(raw)) ?? RepSettings {}
+    assert b.theme == "dark"
+    assert b.term_px == 20.5
+    assert b.scrollback_lines == 5000u64
+    assert b.auto_lock_min == 240u64
+    assert b.lock_disconnects == false
+    assert b.confirm_snippet_run == false
+    assert b.start_sftp_at_home == false
+    assert b.restore_workspace == false
+    assert b.check_updates_on_startup == false
+    assert b.auto_download_updates == false
+    assert b.reduce_motion == false
+
+    // String literal produced by the encoder round-trips every field.
+    let c = RepSettings {}
+    c.theme = "light"
+    c.term_px = 16.5
+    c.scrollback_lines = 2500u64
+    c.auto_lock_min = 30u64
+    c.lock_disconnects = false
+    c.confirm_snippet_run = false
+    c.start_sftp_at_home = false
+    c.restore_workspace = false
+    c.check_updates_on_startup = false
+    c.auto_download_updates = false
+    let c2 = rep_settings_parse(rep_settings_row_value(c)) ?? RepSettings {}
+    assert c2.theme == "dark"
+    assert c2.term_px == 16.5
+    assert c2.scrollback_lines == 2500u64
+    assert c2.auto_lock_min == 30u64
+    assert c2.lock_disconnects == false
+    assert c2.confirm_snippet_run == false
+    assert c2.start_sftp_at_home == false
+    assert c2.restore_workspace == false
+    assert c2.check_updates_on_startup == false
+    assert c2.auto_download_updates == false
+}
+
+test "rep settings parse clamps and wrong types" {
+    // Clamps: font 10..28, scrollback 1000..100000, auto-lock 0..240.
+    let lo = rep_settings_parse("{\"terminal_font_size\":2,\"scrollback_lines\":10,\"auto_lock_minutes\":-5}") ?? RepSettings {}
+    assert lo.term_px == 10.0
+    assert lo.scrollback_lines == 1000u64
+    assert lo.auto_lock_min == 0u64
+    let hi = rep_settings_parse("{\"terminal_font_size\":99,\"scrollback_lines\":999999,\"auto_lock_minutes\":999}") ?? RepSettings {}
+    assert hi.term_px == 28.0
+    assert hi.scrollback_lines == 100000u64
+    assert hi.auto_lock_min == 240u64
+    // Integer font sizes are accepted; half steps survive.
+    assert (rep_settings_parse("{\"terminal_font_size\":16}") ?? RepSettings {}).term_px == 16.0
+    assert (rep_settings_parse("{\"terminal_font_size\":14.5}") ?? RepSettings {}).term_px == 14.5
+
+    // Wrong-typed values fall back to defaults (bool is not a number, string is not a number).
+    let wrong = "{\"theme\":7,\"terminal_font_size\":\"20\",\"scrollback_lines\":true,\"auto_lock_minutes\":\"30\",\"lock_disconnects_sessions\":\"false\",\"confirm_snippet_run\":0,\"start_sftp_at_home\":1,\"restore_workspace\":null,\"check_updates_on_startup\":[],\"auto_download_updates\":{}}"
+    let w = rep_settings_parse(wrong) ?? RepSettings {}
+    assert w.theme == "dark"
+    assert w.term_px == 13.5
+    assert w.scrollback_lines == 10000u64
+    assert w.auto_lock_min == 15u64
+    assert w.lock_disconnects
+    assert w.confirm_snippet_run
+    assert w.start_sftp_at_home
+    assert w.restore_workspace
+    assert w.check_updates_on_startup
+    assert w.auto_download_updates
+
+    // Theme is always "dark" (dark-only): legacy/unknown/garbage values all load dark.
+    assert (rep_settings_parse("{\"theme\":\"light\"}") ?? RepSettings {}).theme == "dark"
+    assert (rep_settings_parse("{\"theme\":\"system\"}") ?? RepSettings {}).theme == "dark"
+    assert (rep_settings_parse("{\"theme\":\"solarized\"}") ?? RepSettings {}).theme == "dark"
+    assert (rep_settings_parse("{\"theme\":null}") ?? RepSettings {}).theme == "dark"
+    assert (rep_settings_parse("{\"theme\":\"DARK\"}") ?? RepSettings {}).theme == "dark"
+    assert (rep_settings_parse("{\"theme\":[]}") ?? RepSettings {}).theme == "dark"
+
+    // Non-integral numbers for integer keys fall back to defaults (QJsonValue::toInteger).
+    let frac = rep_settings_parse("{\"scrollback_lines\":5000.5,\"auto_lock_minutes\":15.5}") ?? RepSettings {}
+    assert frac.scrollback_lines == 10000u64
+    assert frac.auto_lock_min == 15u64
+
+    // Booleans missing/wrong-typed keep the base struct's current value (jsonToSettings).
+    let base = RepSettings {}
+    base.theme = "dark"
+    base.term_px = 17.0
+    base.scrollback_lines = 3000u64
+    base.auto_lock_min = 60u64
+    base.lock_disconnects = false
+    base.confirm_snippet_run = false
+    base.start_sftp_at_home = false
+    base.restore_workspace = false
+    base.check_updates_on_startup = false
+    base.auto_download_updates = false
+    base.reduce_motion = true
+    let p = rep_settings_decode("{\"theme\":\"light\",\"restore_workspace\":true,\"confirm_snippet_run\":\"yes\"}", base) ?? RepSettings {}
+    assert p.theme == "dark"
+    assert p.term_px == 13.5
+    assert p.scrollback_lines == 10000u64
+    assert p.auto_lock_min == 15u64
+    assert p.lock_disconnects == false
+    assert p.confirm_snippet_run == false
+    assert p.start_sftp_at_home == false
+    assert p.restore_workspace
+    assert p.check_updates_on_startup == false
+    assert p.auto_download_updates == false
+    assert p.reduce_motion
+}
+
+// ---------------------------------------------------------------------------
+// Vault persistence
+// ---------------------------------------------------------------------------
+test "rep settings persist through vault" {
+    provide { std.sys.Host } {
+        let dir = rset_dir("persist")
+        defer rset_cleanup(dir.clone())
+        let s = rset_new_live(dir.clone(), "correct-horse-12345")?
+        assert s.mode is .Unlocked
+        assert s.data_dir == dir
+        // No stored row: live defaults stay, load recorded the snapshot, nothing written.
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.5
+        assert rset_read_row(dir.clone()) == ""
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+        assert s.toasts.len() == 0u64
+
+        // Change every persisted field (+ reduce_motion, which must not be written) and save.
+        s.settings.theme = "light"
+        s.settings.term_px = 17.5
+        s.settings.scrollback_lines = 5000u64
+        s.settings.auto_lock_min = 0u64
+        s.settings.lock_disconnects = false
+        s.settings.confirm_snippet_run = false
+        s.settings.start_sftp_at_home = false
+        s.settings.restore_workspace = true
+        s.settings.check_updates_on_startup = false
+        s.settings.auto_download_updates = false
+        s.settings.reduce_motion = true
+        rep_settings_save(mut s, dir.clone())
+        let row = rset_read_row(dir.clone())
+        assert row == rep_settings_row_value(s.settings)
+        assert row.starts_with("\"{\\\"auto_download_updates\\\":false")
+        assert row.contains("\\\"terminal_font_size\\\":17.5")
+        // Dark-only: even with an in-memory "light" value the stored theme is "dark".
+        assert row.contains("\\\"theme\\\":\\\"dark\\\"")
+        assert !row.contains("reduce_motion")
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+        assert s.toasts.len() == 0u64
+
+        // Unchanged snapshot -> no write (sentinel row stays).
+        rset_write_row(dir.clone(), "sentinel")
+        rep_settings_save(mut s, dir.clone())
+        assert rset_read_row(dir.clone()) == "sentinel"
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+
+        // Changed settings -> writes again, overwriting the sentinel.
+        s.settings.term_px = 18.0
+        rep_settings_save(mut s, dir.clone())
+        assert rset_read_row(dir.clone()) == rep_settings_row_value(s.settings)
+        assert s.toasts.len() == 0u64
+
+        // Fresh boot + unlock loads the stored row over the live defaults.
+        let t = new_rep_state()
+        rep_live_boot_at(mut t, dir.clone())
+        assert t.settings.theme == "dark"
+        assert t.settings.term_px == 13.5
+        let vs = bloodterm.vault.unlock_vault(dir.clone(), "correct-horse-12345")?
+        t.vault_id = vs.vault_id.clone()
+        t.dek = vs.dek
+        vs.close()
+        rep_live_enter_unlocked(mut t)
+        assert t.settings.theme == "dark"
+        assert t.settings.term_px == 18.0
+        assert t.settings.scrollback_lines == 5000u64
+        assert t.settings.auto_lock_min == 0u64
+        assert t.settings.lock_disconnects == false
+        assert t.settings.confirm_snippet_run == false
+        assert t.settings.start_sftp_at_home == false
+        assert t.settings.restore_workspace
+        assert t.settings.check_updates_on_startup == false
+        assert t.settings.auto_download_updates == false
+        assert t.settings.reduce_motion == false
+        assert t.settings_snapshot == rep_settings_encode(t.settings)
+        assert t.toasts.len() == 0u64
+    }
+}
+
+test "rep settings load accepts raw object and ignores bad rows" {
+    provide { std.sys.Host } {
+        let dir = rset_dir("raw")
+        defer rset_cleanup(dir.clone())
+        let s = rset_new_live(dir.clone(), "correct-horse-12345")?
+        // Current in-memory bool diverges from default to prove missing bool keys keep it.
+        s.settings.lock_disconnects = false
+        // Partial raw JSON object (not string-literal): theme/font/auto-lock set, rest defaults.
+        rset_write_row(dir.clone(), "{\"theme\":\"dark\",\"terminal_font_size\":22,\"auto_lock_minutes\":42}")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 22.0
+        assert s.settings.auto_lock_min == 42u64
+        assert s.settings.scrollback_lines == 10000u64
+        assert s.settings.lock_disconnects == false
+        assert s.settings.confirm_snippet_run
+        assert s.settings.restore_workspace
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+        assert s.toasts.len() == 0u64
+
+        // String-literal form written by the encoder.
+        let custom = RepSettings {}
+        custom.theme = "light"
+        custom.term_px = 16.5
+        custom.scrollback_lines = 2500u64
+        custom.auto_lock_min = 30u64
+        custom.lock_disconnects = true
+        custom.confirm_snippet_run = false
+        custom.start_sftp_at_home = false
+        custom.restore_workspace = false
+        custom.check_updates_on_startup = false
+        custom.auto_download_updates = false
+        rset_write_row(dir.clone(), rep_settings_row_value(custom))
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 16.5
+        assert s.settings.scrollback_lines == 2500u64
+        assert s.settings.auto_lock_min == 30u64
+        assert s.settings.lock_disconnects
+        assert s.settings.confirm_snippet_run == false
+        assert s.settings.start_sftp_at_home == false
+        assert s.settings.restore_workspace == false
+        assert s.settings.check_updates_on_startup == false
+        assert s.settings.auto_download_updates == false
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+
+        // Corrupt row ignored: settings untouched, snapshot rebuilt from current settings.
+        rset_write_row(dir.clone(), "not json at all")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 16.5
+        assert s.workspace_snapshot == "{\"active\":null,\"secondary\":null,\"split\":false,\"tabs\":[],\"version\":1}"
+        assert s.settings_snapshot == rep_settings_encode(s.settings)
+        assert s.toasts.len() == 0u64
+
+        // Legacy/unknown theme rows ("sepia", "system", "light") all load dark (dark-only).
+        rset_write_row(dir.clone(), "{\"theme\":\"sepia\"}")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        rset_write_row(dir.clone(), "{\"theme\":\"light\",\"terminal_font_size\":15}")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 15.0
+        rset_write_row(dir.clone(), "{\"theme\":\"system\"}")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.5
+
+        // Empty string literal is not a settings object: ignored.
+        rset_write_row(dir.clone(), "\"\"")
+        rep_settings_load(mut s, dir.clone())
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.5
+        assert s.toasts.len() == 0u64
+    }
+}
+
+test "rep settings save failure toast without vault" {
+    provide { std.sys.Host } {
+        let dir = rset_dir("missing-vault")
+        let s = new_rep_state()
+        s.demo = false
+        s.mode = .Unlocked
+        s.data_dir = dir.clone()
+        s.settings_snapshot = ""
+        s.settings.term_px = 20.0
+        rep_settings_save(mut s, dir.clone())
+        // No vault file was created by the failed save.
+        assert !(std.sys.Fs.exists(bloodterm.vault.db_path(dir.clone())) ?? false)
+        assert s.settings_snapshot == ""
+        assert s.toasts.len() == 1u64
+        assert s.toasts[0u64].kind == REP_TOAST_DANGER
+        assert s.toasts[0u64].text == "Couldn't save settings: Couldn't read or write the vault file."
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live commands: clamps, save hook, demo non-persistence
+// ---------------------------------------------------------------------------
+test "rep settings commands clamp and persist in live" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let dir = rset_dir("cmds")
+        defer rset_cleanup(dir.clone())
+        let s = rset_new_live(dir.clone(), "correct-horse-12345")?
+        rset_cmd(mut s, "tool-settings")
+        assert s.overlay is .Settings
+
+        // Dark-only: the removed settings-theme:* commands are no-ops (no state change, no write,
+        // no toast) and nothing is persisted until another setting changes.
+        rset_cmd(mut s, "settings-theme:1")
+        assert s.settings.theme == "dark"
+        rset_cmd(mut s, "settings-theme:2")
+        assert s.settings.theme == "dark"
+        rset_cmd(mut s, "settings-theme:0")
+        assert s.settings.theme == "dark"
+        assert rset_read_row(dir.clone()) == ""
+        assert s.toasts.len() == 0u64
+
+        // Font: live step 0.5 clamped 10..28.
+        s.settings.term_px = 13.5
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 14.0
+        assert rset_read_row(dir.clone()).contains("\\\"terminal_font_size\\\":14")
+        // The stored row always carries the fixed "dark" theme.
+        assert rset_read_row(dir.clone()).contains("\\\"theme\\\":\\\"dark\\\"")
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 13.5
+        assert rep_settings_parse(rset_read_row(dir.clone())).is_some()
+        let mid = rep_settings_parse(rset_read_row(dir.clone())) ?? RepSettings {}
+        assert mid.term_px == 13.5
+        s.settings.term_px = 27.5
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 28.0
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 28.0
+        let hi = rep_settings_parse(rset_read_row(dir.clone())) ?? RepSettings {}
+        assert hi.term_px == 28.0
+        s.settings.term_px = 10.5
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 10.0
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 10.0
+        let lo = rep_settings_parse(rset_read_row(dir.clone())) ?? RepSettings {}
+        assert lo.term_px == 10.0
+
+        // Scrollback presets.
+        rset_cmd(mut s, "settings-scrollback:2")
+        assert s.settings.scrollback_lines == 50000u64
+        assert rset_read_row(dir.clone()).contains("\\\"scrollback_lines\\\":50000")
+        rset_cmd(mut s, "settings-scrollback:0")
+        assert s.settings.scrollback_lines == 2000u64
+        rset_cmd(mut s, "settings-scrollback:1")
+        assert s.settings.scrollback_lines == 10000u64
+
+        // Auto-lock presets.
+        rset_cmd(mut s, "settings-autolock:3")
+        assert s.settings.auto_lock_min == 60u64
+        assert rset_read_row(dir.clone()).contains("\\\"auto_lock_minutes\\\":60")
+        rset_cmd(mut s, "settings-autolock:0")
+        assert s.settings.auto_lock_min == 5u64
+        rset_cmd(mut s, "settings-autolock:1")
+        assert s.settings.auto_lock_min == 15u64
+
+        // Lock disconnects toggle.
+        rset_cmd(mut s, "settings-lock-disconnect")
+        assert s.settings.lock_disconnects == false
+        assert rset_read_row(dir.clone()).contains("\\\"lock_disconnects_sessions\\\":false")
+
+        // Updater switches (live only).
+        rset_cmd(mut s, "settings-check-updates")
+        assert s.settings.check_updates_on_startup == false
+        assert rset_read_row(dir.clone()).contains("\\\"check_updates_on_startup\\\":false")
+        rset_cmd(mut s, "settings-auto-download")
+        assert s.settings.auto_download_updates == false
+        assert rset_read_row(dir.clone()).contains("\\\"auto_download_updates\\\":false")
+
+        // Reduce motion toggles state only, never persisted.
+        rset_cmd(mut s, "settings-reduce-motion")
+        assert s.settings.reduce_motion
+        assert !rset_read_row(dir.clone()).contains("reduce_motion")
+
+        // Live reset is a no-op with the info toast and changes nothing.
+        let tlen = s.toasts.len()
+        rset_cmd(mut s, "settings:reset")
+        assert s.overlay is .Settings
+        assert s.toasts.len() == tlen + 1u64
+        assert s.toasts[tlen].kind == REP_TOAST_INFO
+        assert s.toasts[tlen].text == "Reset demo data is only available in demo mode"
+        assert s.settings.theme == "dark"
+        assert s.settings.scrollback_lines == 10000u64
+
+        // toggle-theme was removed with the dark-only theme: ignored, no toast, no state change.
+        rset_cmd(mut s, "overlay:close")
+        let tlen2 = s.toasts.len()
+        rset_cmd(mut s, "toggle-theme")
+        assert s.settings.theme == "dark"
+        assert s.toasts.len() == tlen2
+        assert rset_read_row(dir.clone()).contains("\\\"theme\\\":\\\"dark\\\"")
+
+        // Fresh state + unlock loads everything persisted.
+        let t = new_rep_state()
+        rep_live_boot_at(mut t, dir.clone())
+        let vs = bloodterm.vault.unlock_vault(dir.clone(), "correct-horse-12345")?
+        t.vault_id = vs.vault_id.clone()
+        t.dek = vs.dek
+        vs.close()
+        rep_live_enter_unlocked(mut t)
+        assert t.settings.theme == "dark"
+        assert t.settings.term_px == 10.0
+        assert t.settings.scrollback_lines == 10000u64
+        assert t.settings.auto_lock_min == 15u64
+        assert t.settings.lock_disconnects == false
+        assert t.settings.check_updates_on_startup == false
+        assert t.settings.auto_download_updates == false
+        assert t.settings.confirm_snippet_run
+        assert t.settings.start_sftp_at_home
+        assert t.settings.restore_workspace
+        assert t.settings.reduce_motion == false
+    }
+}
+
+test "rep settings demo commands keep demo clamps and do not persist" {
+    provide { std.sys.Host, bloodterm.WinSys } {
+        let s = new_rep_state()
+        apply_scene(mut s, "settings")
+        assert s.demo
+        assert s.overlay is .Settings
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.0
+
+        // Demo font: step 1, clamp 11..17.
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 12.0
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 11.0
+        rset_cmd(mut s, "settings-font-dec")
+        assert s.settings.term_px == 11.0
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 12.0
+        s.settings.term_px = 16.0
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 17.0
+        rset_cmd(mut s, "settings-font-inc")
+        assert s.settings.term_px == 17.0
+
+        // The removed theme commands are no-ops in demo too; no snapshot/file state is touched.
+        rset_cmd(mut s, "settings-theme:1")
+        assert s.settings.theme == "dark"
+        assert s.settings_snapshot == ""
+        assert s.workspace_snapshot == ""
+        rset_cmd(mut s, "settings-theme:0")
+        assert s.settings.theme == "dark"
+        assert s.toasts.len() == 0u64
+
+        // Live-only updater switches are ignored in demo.
+        rset_cmd(mut s, "settings-check-updates")
+        assert s.settings.check_updates_on_startup
+        rset_cmd(mut s, "settings-auto-download")
+        assert s.settings.auto_download_updates
+
+        // Reduce motion toggles in-memory state only.
+        rset_cmd(mut s, "settings-reduce-motion")
+        assert s.settings.reduce_motion
+
+        // Demo reset re-seeds defaults + closes the overlay.
+        rset_cmd(mut s, "settings:reset")
+        assert s.overlay is .None
+        assert s.settings.theme == "dark"
+        assert s.settings.term_px == 13.0
+        assert s.toasts[s.toasts.len() - 1u64].text == "Demo data reset"
+    }
+}

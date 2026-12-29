@@ -1,0 +1,103 @@
+/// Snippet CRUD.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Snippets
+// ---------------------------------------------------------------------------
+pub fn list_snippets(
+    s: VaultSession,
+)-> Vec<bloodterm.model.Snippet> needs { std.sys.Fs } fails { VaultError } {
+    let db = open_ro(s.db())?
+    defer close_db(move db)
+    let rows = xquery0(
+        mut db,
+        "SELECT id, name, command, description, created_at, updated_at FROM snippets ORDER BY name_key",
+    )?
+    let out: Vec<bloodterm.model.Snippet> = []
+    for r in 0..rows.len() {
+        out.push(bloodterm.model.Snippet {
+            id: cstr(rows, r, 0u64),
+            name: cstr(rows, r, 1u64),
+            command: cstr(rows, r, 2u64),
+            description: cstr(
+                            rows,
+                            r,
+                            3u64,
+                        ),
+            created_at: ci64(rows, r, 4u64),
+            updated_at: ci64(rows, r, 5u64),
+        })
+    }
+    out
+}
+
+pub fn save_snippet(
+    s: VaultSession,
+    id: str,
+    name: str,
+    command: str,
+    description: str,
+) -> bloodterm.model.Snippet needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { VaultError } {
+    let norm = match (try bloodterm.model.validate_snippet(name, command, description)) {
+        .Ok(v) => v
+        .Err(e) => fail VaultError.InvalidInput(core_text(e))
+    }
+    let (nm, cmd, desc) = norm
+    let key = bloodterm.model.snippet_natural_key(nm)
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let now = bloodterm.model.now_millis()
+    let sid = if id.is_empty() {
+        match (try bloodterm.model.new_id()) {
+            .Ok(v) => v
+            .Err(_) => fail VaultError.Io
+        }
+    } else {
+        id.clone()
+    }
+    if id.is_empty() {
+        let _ = xrun(
+            mut db,
+            "INSERT INTO snippets (id, name, name_key, command, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(nm),
+                bsqlite.OwnedVal.text(key),
+                bsqlite.OwnedVal.text(cmd),
+                bsqlite.OwnedVal.text(desc), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+    } else {
+        let _ = xrun(
+            mut db,
+            "UPDATE snippets SET name = ?, name_key = ?, command = ?, description = ?, updated_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(nm),
+                bsqlite.OwnedVal.text(key),
+                bsqlite.OwnedVal.text(cmd),
+                bsqlite.OwnedVal.text(desc),
+                bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(sid),
+            ],
+        )?
+    }
+    bloodterm.model.Snippet {
+        id: sid,
+        name: nm,
+        command: cmd,
+        description: desc,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn delete_snippet(s: VaultSession, id: str) needs { std.sys.Fs } fails { VaultError } {
+    let db = open_rw(s.db())?
+    defer close_db(move db)
+    apply_pragmas(mut db)?
+    let _ = xrun(mut db, "DELETE FROM snippets WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+}

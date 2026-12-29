@@ -1,0 +1,91 @@
+/// Vault tests: create/unlock/CRUD and Rust-created vault compatibility.
+namespace bloodterm.vault
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test "vault create, unlock, wrong password, host crud" {
+  provide { std.sys.Host } {
+    let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\rt-vault-test"
+    let _ = try {
+        std.sys.Fs.remove("${dir}\\vault.db")?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+    let s = create_vault(dir, "change-me-12345")?
+    let g = save_group(s, "", "Local dev", 0i64)?
+    assert g.name == "Local dev"
+    let h = save_host(
+        s,
+        "",
+        bloodterm.model.HostInput {
+            label: "local-dev",
+            hostname: "127.0.0.1",
+            port: 2222u16,
+            username: "dev",
+            auth_method: .Password,
+            group_id: g.id.clone(),
+            tags: ["Local", "#dev"],
+            favorite: true,
+        },
+        "devpass",
+        false,
+    )?
+    assert h.label == "local-dev"
+    assert h.tags.len() == 2u64
+    assert h.tags[0u64] == "dev"
+    let pw = host_password(s, h.id)?
+    assert pw == "devpass"
+    let hosts = list_hosts_full(s)?
+    assert hosts.len() == 1u64
+    s.close()
+    let bad = try {
+        unlock_vault(dir, "wrong-password-123")?
+        1u8
+    } catch {
+        _ => 0u8
+    }
+    assert bad == 0u8
+    let s2 = unlock_vault(dir, "change-me-12345")?
+    assert s2.vault_id == s.vault_id
+    assert (host_password(s2, h.id) ?? "") == "devpass"
+    let sn = save_snippet(s2, "", "List files", "ls -la\n", "Ping")?
+    assert sn.command == "ls -la"
+    let kh = remember_host_key(
+        s2,
+        bloodterm.model.HostKeyInfo {
+            hostname: "web1.example.com",
+            port: 22u16,
+            key_type: "ssh-ed25519",
+            public_key: "ssh-ed25519 AAAA",
+            fingerprint_sha256: "SHA256:abc",
+        },
+    )?
+    assert kh.id.len() == 36u64
+    let klist = list_known_hosts(s2)?
+    assert klist.len() == 1u64
+  }
+}
+
+test "unlock a Rust-created vault fixture (compat)" {
+  provide { std.sys.Host } {
+    let dir = "C:\\Users\\edom_\\AppData\\Local\\Temp\\opencode\\rt-rust-seed"
+    if std.sys.Fs.exists("${dir}\\vault.db") ?? false {
+      let s = unlock_vault(dir, "change-me-12345")?
+      let hosts = list_hosts_full(s)?
+      assert hosts.len() == 1u64
+      assert hosts[0u64].label == "local-dev"
+      assert hosts[0u64].port == 2222u16
+      assert hosts[0u64].group_id.len() > 0u64
+      let pw = host_password(s, hosts[0u64].id)?
+      assert pw == "devpass"
+      let sn = list_snippets(s)?
+      assert sn[0u64].command == "ls -la"
+      let fw = list_forwards(s)?
+      assert fw[0u64].bind_port == 18080u16
+      let g = list_groups(s)?
+      assert g[0u64].name == "Local dev"
+    }
+  }
+}

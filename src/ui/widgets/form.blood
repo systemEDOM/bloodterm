@@ -1,0 +1,91 @@
+/// Replica shared widgets — form scaffolding (split from `widgets.blood`; mirrors CppTerm
+/// `src/ui/ui.cpp` `formSection` / `fieldLabel`): `rep_form_section`, `rep_field_label_h`,
+/// `rep_field_label`.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Section title / field label (ui.cpp formSection / fieldLabel)
+// ---------------------------------------------------------------------------
+
+/// Form section title: 3x12 accent bar (radius 1.5) at (0, +4) and SMALL_MEDIUM text_soft title
+/// at +10; fixed height 20.
+pub fn rep_form_section<M>(mut v: ui.View<M>, key: str, title: str, w: f32, t: theme.Palette) {
+    v.row(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(20.0),
+        gap: 0.0,
+        align: .Center,
+    }) { mut v =>
+        v.rect("bar", ui.Box {
+            w: .Fixed(3.0),
+            h: .Fixed(12.0),
+            style: v.style(ui.Style {
+                bg: .Some(t.accent),
+                radius: 1.5,
+            }),
+        })
+        rep_gap_w(mut v, "g", 7.0)
+        rep_label_w(mut v, "t", title, theme.small_medium(), t.text_soft, .Left, w - 10.0)
+    }
+}
+
+/// Height of `rep_field_label`: LABEL line 16 px, plus 3 + 17 for a single-line error.
+pub fn rep_field_label_h<M>(mut v: ui.View<M>, error: str) -> f32 {
+    if error.is_empty() {
+        16.0
+    } else {
+        16.0 + 3.0 + 17.0
+    }
+}
+
+/// Field label: LABEL (text_soft, or danger_text when `error` is non-empty) left/middle in a
+/// 16 px line, then a single-line SMALL danger_text error at +19. Like CppTerm, the error line
+/// is not wrapped (it overflows `w` if wider). Returns the total height.
+pub fn rep_field_label<M>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    error: str,
+    w: f32,
+    t: theme.Palette,
+) -> f32 {
+    let has_err = !error.is_empty()
+    let col_h = rep_field_label_h(mut v, error)
+    v.col(key, ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(col_h),
+        gap: 0.0,
+    }) { mut v =>
+        v.row("lab", ui.Box {
+            w: .Fixed(w),
+            h: .Fixed(16.0),
+            gap: 0.0,
+            align: .Center,
+        }) { mut v =>
+            let lab_col = if has_err {
+                t.danger_text
+            } else {
+                t.text_soft
+            }
+            rep_label_w(mut v, "t", label, theme.label(), lab_col, .Left, w)
+        }
+        if has_err {
+            rep_gap_h(mut v, "eg", 3.0)
+            let ew = v.measure_text(error, theme.small())
+            let err_w = if ew + 2.0 > w {
+                ew + 2.0
+            } else {
+                w
+            }
+            v.row("err", ui.Box {
+                w: .Fixed(err_w),
+                h: .Fixed(17.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                rep_label_w(mut v, "t", error, theme.small(), t.danger_text, .Left, err_w)
+            }
+        }
+    }
+    col_h
+}

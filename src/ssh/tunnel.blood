@@ -1,0 +1,526 @@
+/// Local (`-L`) TCP forwarding primitives: `direct-tcpip` channel open, local TCP listener and
+/// the non-blocking bidirectional relay step driven by the app tick.
+///
+/// Each forwarded TCP connection carries its own authenticated SSH connection, because
+/// [[SshConn]] holds a single channel. The integration lane owns the forwarding rules, the
+/// accept loop and the start/stop lifecycle; this module only supplies the tested primitives.
+namespace bloodterm.ssh
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+/// SSH -> client bytes buffered in [[TunnelConn.out_buf]] before SSH reads pause (backpressure).
+pub const TUNNEL_OUT_HIGH_WATER: u64 = 262144u64
+/// Max bytes read from the local client socket per [[tunnel_pump]] call.
+const TUNNEL_READ_CHUNK: u64 = 32768u64
+/// Max client reads per [[tunnel_pump]] call (caps one tick with a 2 MiB remote window).
+const TUNNEL_MAX_READS: u64 = 64u64
+/// Budget for the CHANNEL_OPEN reply after authentication (recv_packet reads this deadline).
+const TUNNEL_OPEN_TIMEOUT_NS: u64 = 2_800_000_000u64
+/// `SshConn.kind` for a `direct-tcpip` channel (0 none, 1 shell, 2 sftp, 3 forwarded).
+pub const TUNNEL_KIND_DIRECT_TCPIP: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Relay state
+// ---------------------------------------------------------------------------
+/// One forwarded TCP connection: the accepted local client socket, the SSH connection carrying
+/// its `direct-tcpip` channel, and pending SSH -> client output bytes.
+pub struct TunnelConn {
+    pub client_fd: i32 = -1i32
+    pub ssh: SshConn = SshConn {}
+    /// SSH -> client bytes not yet written to `client_fd` (partial writes / WouldBlock).
+    pub out_buf: Vec<u8> = []
+    pub closed: bool = false
+}
+
+/// Wraps an accepted local socket and an already opened `direct-tcpip` connection.
+pub fn tunnel_conn_new(client_fd: i32, ssh: SshConn) -> TunnelConn {
+    TunnelConn {
+        client_fd,
+        ssh: ssh.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel open: packet building and parsing (pure)
+// ---------------------------------------------------------------------------
+/// Builds the CHANNEL_OPEN (msg 90) payload for `direct-tcpip` (RFC 4254 section 7.2):
+/// `"direct-tcpip"`, sender channel 0, `LOCAL_WINDOW`, `LOCAL_MAX_PACKET`, then the target host
+/// string, target port, originator host string and originator port.
+pub fn build_direct_tcpip_open(
+    target_host: str,
+    target_port: u16,
+    origin_host: str,
+    origin_port: u16,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96u64 + target_host.len() + origin_host.len())
+    b.push_byte(90u8)
+    put_str_s(mut b, "direct-tcpip")
+    put_u32(mut b, 0u32)
+    put_u32(mut b, LOCAL_WINDOW)
+    put_u32(mut b, LOCAL_MAX_PACKET)
+    put_str_s(mut b, target_host)
+    put_u32(mut b, target_port.to_u32())
+    put_str_s(mut b, origin_host)
+    put_u32(mut b, origin_port.to_u32())
+    b.into_vec()
+}
+
+/// Applies CHANNEL_OPEN_CONFIRMATION (msg 91) to `c`: `local_ch = 0`, `remote_ch`, remote window
+/// and max packet (0 becomes 32768), `local_window = LOCAL_WINDOW`, `kind = 3`, `open = true`.
+/// Fails on truncated packets or a confirmation for a channel other than 0.
+pub fn apply_open_confirmation(mut c: SshConn, p: [u8]) -> () fails { SshFailure } {
+    if p.len() < 17u64 || p[0] != 91u8 {
+        fail SshFailure.Protocol("malformed CHANNEL_OPEN_CONFIRMATION")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let recipient = r_u32(mut r) ?? fail SshFailure.Protocol("malformed CHANNEL_OPEN_CONFIRMATION")
+    let remote = r_u32(mut r) ?? fail SshFailure.Protocol("malformed CHANNEL_OPEN_CONFIRMATION")
+    let win = r_u32(mut r) ?? fail SshFailure.Protocol("malformed CHANNEL_OPEN_CONFIRMATION")
+    let maxpkt = r_u32(mut r) ?? fail SshFailure.Protocol("malformed CHANNEL_OPEN_CONFIRMATION")
+    if recipient != 0u32 {
+        fail SshFailure.Protocol("CHANNEL_OPEN_CONFIRMATION for unknown channel ${recipient}")
+    }
+    c.local_ch = 0u32
+    c.remote_ch = remote
+    c.remote_window = win.to_u64()
+    c.remote_maxpkt = maxpkt.to_u64()
+    if c.remote_maxpkt == 0u64 {
+        c.remote_maxpkt = 32768u64
+    }
+    c.local_window = LOCAL_WINDOW.to_u64()
+    c.kind = TUNNEL_KIND_DIRECT_TCPIP
+    c.open = true
+}
+
+/// English text for a CHANNEL_OPEN_FAILURE reason code (RFC 4254 section 5.1).
+pub fn open_failure_reason_text(reason: u32) -> str {
+    if reason == 1u32 {
+        "administratively prohibited"
+    } else if reason == 2u32 {
+        "connect failed"
+    } else if reason == 3u32 {
+        "unknown channel type"
+    } else if reason == 4u32 {
+        "resource shortage"
+    } else {
+        "unknown reason"
+    }
+}
+
+/// Maps CHANNEL_OPEN_FAILURE (msg 92) to a readable [[SshFailure]]: `connect failed` (2) is a
+/// [[SshFailure.Network]] error, the other reasons are [[SshFailure.Protocol]] errors. The
+/// description string is optional and truncated packets fail safely as `Protocol`.
+pub fn open_failure_error(p: [u8]) -> SshFailure {
+    if p.len() < 9u64 || p[0] != 92u8 {
+        return SshFailure.Protocol("malformed CHANNEL_OPEN_FAILURE")
+    }
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _recipient = r_u32(mut r) ?? 0u32
+    let reason = r_u32(mut r) ?? 0u32
+    let desc_raw: Vec<u8> = r_str_owned(mut r) ?? []
+    let desc = std.text.from_utf8(desc_raw) ?? ""
+    let why = open_failure_reason_text(reason)
+    let msg = if desc.is_empty() {
+        "SSH server refused to open the tunnel: ${why} (reason ${reason})"
+    } else {
+        "SSH server refused to open the tunnel: ${why} (reason ${reason}): ${desc}"
+    }
+    if reason == 2u32 {
+        SshFailure.Network(msg)
+    } else {
+        SshFailure.Protocol(msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel open: wire I/O
+// ---------------------------------------------------------------------------
+/// Replies failure to a server-initiated CHANNEL_OPEN (90): we never accept remote channels.
+fn refuse_channel_open(
+    mut c: SshConn,
+    p: Vec<u8>,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _ = r_str(mut r) ?? []
+    let recipient = r_u32(mut r) ?? 0u32
+    let b = std.bytes.Bytes.with_capacity(72u64)
+    b.push_byte(92u8)
+    b.push_u32_be(recipient)
+    b.push_u32_be(1u32)
+    put_str_s(mut b, "port forwarding is not accepted on this connection")
+    put_str_s(mut b, "")
+    send_packet_impl(mut c, b.view_of())?
+}
+
+/// Answers a GLOBAL_REQUEST (80) with REQUEST_FAILURE (82) when the server wants a reply.
+fn refuse_global_request(
+    mut c: SshConn,
+    p: Vec<u8>,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let r = std.bytes.Reader.new(p)
+    let _ = r.u8()
+    let _ = r_str(mut r) ?? []
+    let want = r_bool(mut r) ?? false
+    if want {
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(82u8)
+        send_packet_impl(mut c, b.view_of())?
+    }
+}
+
+/// Sends a `direct-tcpip` CHANNEL_OPEN on an authenticated connection and waits until the server
+/// answers with CHANNEL_OPEN_CONFIRMATION (state applied to `c`) or CHANNEL_OPEN_FAILURE (fails
+/// with a readable [[SshFailure]]). Unrelated packets (global requests, server channel opens,
+/// WINDOW_ADJUST, IGNORE/DEBUG/EXT_INFO/BANNER) are handled or skipped. The wait is bounded by
+/// a 2.8 s deadline (like `connect_auth`). On failure the caller still owns `c` and must close
+/// it; [[open_tunnel]] does.
+pub fn open_direct_tcpip(
+    mut c: SshConn,
+    target_host: str,
+    target_port: u16,
+    origin_host: str,
+    origin_port: u16,
+) -> () needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    if !c.open || c.fd < 0i32 {
+        fail SshFailure.Closed
+    }
+    let pkt = build_direct_tcpip_open(target_host, target_port, origin_host, origin_port)
+    c.handshake_deadline_ns = std.perf.now_ns() + TUNNEL_OPEN_TIMEOUT_NS
+    c.timed_out = false
+    send_packet_impl(mut c, pkt)?
+    let loops = 0u64
+    loop {
+        let p = recv_packet(mut c)?
+        if p.len() == 0u64 {
+            fail SshFailure.Protocol("empty packet")
+        }
+        let t = p[0]
+        if t == 91u8 {
+            apply_open_confirmation(mut c, p)?
+            c.handshake_deadline_ns = 0u64
+            c.timed_out = false
+            c.open = true
+            return
+        }
+        if t == 92u8 {
+            let refused = open_failure_error(p)
+            fail refused
+        }
+        if t == 1u8 {
+            fail SshFailure.Protocol(disconnect_reason(p))
+        }
+        if t == 96u8 || t == 97u8 {
+            fail SshFailure.Closed
+        }
+        if t == 80u8 {
+            refuse_global_request(mut c, p)?
+        } else if t == 90u8 {
+            refuse_channel_open(mut c, p)?
+        }
+        // Ignore IGNORE(2), DEBUG(4), EXT_INFO(7), BANNER(53), WINDOW_ADJUST(93), etc.
+        loops += 1u64
+        if loops > 64u64 {
+            fail SshFailure.Protocol("no reply to the direct-tcpip channel open")
+        }
+    }
+}
+
+/// Authenticates a fresh SSH connection and opens one `direct-tcpip` channel to
+/// `target_host:target_port` (one SSH login per forwarded TCP connection). The socket is closed
+/// if the open fails.
+pub fn open_tunnel(
+    target: SshTarget,
+    known: Vec<bloodterm.model.KnownHost>,
+    target_host: str,
+    target_port: u16,
+    origin_host: str,
+    origin_port: u16,
+) -> SshConn needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { SshFailure } {
+    let c = connect_auth(target, known)?
+    let ok = false
+    let fd0 = c.fd
+    defer { if !ok {
+        raw_close(fd0)
+    } }
+    open_direct_tcpip(mut c, target_host, target_port, origin_host, origin_port)?
+    ok = true
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Local TCP listener
+// ---------------------------------------------------------------------------
+/// Listens on `bind_host:bind_port` and returns the raw listener descriptor switched to
+/// non-blocking. `localhost` and an empty host mean loopback; any IPv4 or IPv6 literal that
+/// `SocketAddr.parse_ip` accepts is allowed (port 0 picks an ephemeral port, see
+/// [[tcp_listener_port]]). Failures are readable [[SshFailure.Network]] messages.
+pub fn tcp_listener_listen(bind_host: str, bind_port: u16) -> i32 needs { std.sys.Net } fails { SshFailure } {
+    let host = bind_host.trim()
+    let addr = if host == "localhost" || host.is_empty() {
+        std.sys.SocketAddr.localhost(bind_port)
+    } else {
+        match (try std.sys.SocketAddr.parse_ip(host, bind_port)) {
+            .Ok(a) => a
+            .Err(_) => fail SshFailure.Network("Couldn't listen on ${bind_host}:${bind_port}: not a valid bind address.")
+        }
+    }
+    let listener: std.os.Fd = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+        .Ok(f) => f
+        .Err(err) => {
+            let why = std.sys.IoKind.message(err.kind)
+            fail SshFailure.Network("Couldn't listen on ${bind_host}:${bind_port}: ${why}")
+        }
+    }
+    let raw = std.os.into_raw(move listener)
+    let fd = std.os.from_raw(raw)
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move fd)
+    if !nb_ok {
+        let lfd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move lfd)
+        fail SshFailure.Network("Couldn't listen on ${bind_host}:${bind_port}: couldn't switch the listener to non-blocking.")
+    }
+    raw
+}
+
+/// Non-blocking accept on a raw listener descriptor: returns the accepted client socket as a
+/// non-blocking raw descriptor, or `.None` when no client is waiting or the listener is closed.
+pub fn tcp_listener_accept(listener_raw: i32) -> Option<i32> needs { std.sys.Net } {
+    if listener_raw < 0i32 {
+        return .None
+    }
+    let l = std.os.from_raw(listener_raw)
+    let got: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept_nonblocking(l)?)
+    } catch {
+        _ => .None
+    }
+    let _ = std.os.into_raw(move l)
+    match got {
+        .Some(client) => {
+            // accept_nonblocking already switches the socket; keep it explicit.
+            let _ = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                _ => false
+            }
+            let raw = std.os.into_raw(move client)
+            return .Some(raw)
+        }
+        .None => .None,
+    }
+}
+
+/// The local port a raw listener is bound to (useful for port 0), or 0 when unknown/closed.
+pub fn tcp_listener_port(listener_raw: i32) -> u16 needs { std.sys.Net } {
+    if listener_raw < 0i32 {
+        return 0u16
+    }
+    let fd = std.os.from_raw(listener_raw)
+    let port: u16 = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        _ => 0u16
+    }
+    let _ = std.os.into_raw(move fd)
+    port
+}
+
+// ---------------------------------------------------------------------------
+// Relay step
+// ---------------------------------------------------------------------------
+/// True when a socket error is transient (`WouldBlock` or `EINTR`) and retrying later is right.
+pub fn tunnel_io_retry(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Keeps the unsent tail of `buf` after `sent` bytes from its front were written to a socket.
+/// Pure helper behind partial-write buffering in [[tunnel_pump]].
+pub fn tunnel_trim_sent(buf: [u8], sent: u64) -> Vec<u8> {
+    let n = buf.len()
+    let cut = if sent > n {
+        n
+    } else {
+        sent
+    }
+    let out = std.bytes.Bytes.with_capacity(n - cut)
+    if cut < n {
+        out.push_bytes(buf[cut..])
+    }
+    out.into_vec()
+}
+
+/// Flushes `out_buf` to the local client socket without blocking. Whatever the socket does not
+/// take stays in `out_buf` for the next pump. Returns false when the client socket failed.
+fn tunnel_flush_client(mut t: TunnelConn) -> bool needs { std.sys.Net } {
+    if t.out_buf.len() == 0u64 {
+        return true
+    }
+    let tx = std.bytes.Bytes.with_capacity(t.out_buf.len())
+    tx.push_bytes(t.out_buf)
+    let fd = std.os.from_raw(t.client_fd)
+    let sent = 0u64
+    let ok = true
+    loop {
+        if sent >= tx.len() {
+            break
+        }
+        let step: i64 = try {
+            let n = std.sys.Net.send_from(fd, tx, sent)?
+            if n == 0u64 {
+                0i64
+            } else {
+                sent += n
+                1i64
+            }
+        } catch {
+            err => if tunnel_io_retry(err) {
+                0i64
+            } else {
+                -1i64
+            }
+        }
+        if step < 0i64 {
+            ok = false
+            break
+        }
+        if step == 0i64 {
+            // WouldBlock: keep the unsent tail for the next pump.
+            break
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent > 0u64 {
+        let rest = tunnel_trim_sent(t.out_buf, sent)
+        t.out_buf = rest
+    }
+    ok
+}
+
+/// Reads local client bytes (bounded by the server's remote window and one tick's work budget)
+/// and sends them as CHANNEL_DATA on the SSH connection. Returns false on client EOF/error or an
+/// SSH send failure.
+fn tunnel_drain_client(
+    mut t: TunnelConn,
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let rounds = 0u64
+    while rounds < TUNNEL_MAX_READS && t.ssh.remote_window > 0u64 {
+        let room = t.ssh.remote_window
+        let want = if room > TUNNEL_READ_CHUNK {
+            TUNNEL_READ_CHUNK
+        } else {
+            room
+        }
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let fd = std.os.from_raw(t.client_fd)
+        let res: i64 = try {
+            std.sys.Net.recv_upto(fd, mut chunk, want)?.to_i64()
+        } catch {
+            err => if tunnel_io_retry(err) {
+                -1i64
+            } else {
+                -2i64
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if res < 0i64 {
+            // -1 WouldBlock (nothing more now), -2 socket error.
+            return res == -1i64
+        }
+        if res == 0i64 {
+            // Client closed its side.
+            return false
+        }
+        let got = res.to_u64()
+        let sent: bool = try {
+            send_input(mut t.ssh, chunk.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !sent {
+            return false
+        }
+        t.ssh.remote_window = t.ssh.remote_window - got
+        rounds += 1u64
+    }
+    true
+}
+
+/// Closes both sides: sends CHANNEL_CLOSE when the SSH transport is still usable, closes the
+/// SSH socket and the client socket, and marks the tunnel closed. Idempotent.
+fn tunnel_shutdown(mut t: TunnelConn) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if t.closed {
+        return
+    }
+    t.closed = true
+    t.out_buf.clear()
+    if t.ssh.failed {
+        // Do not try to send CHANNEL_CLOSE on a dead transport.
+        t.ssh.open = false
+    }
+    close_conn(mut t.ssh)
+    if t.client_fd >= 0i32 {
+        raw_close(t.client_fd)
+        t.client_fd = -1i32
+    }
+}
+
+/// One non-blocking relay step for a forwarded connection; call it on every tick.
+/// SSH -> client: poll the connection, collect output and flush it to the client socket (the
+/// unsent tail stays in `out_buf`; SSH reads pause above `TUNNEL_OUT_HIGH_WATER`). Client -> SSH:
+/// read non-blocking (never past `remote_window`) and send CHANNEL_DATA. Returns true while the
+/// tunnel is alive; on client EOF/error, SSH close/failure or a socket error it closes both sides
+/// and returns false.
+pub fn tunnel_pump(
+    mut t: TunnelConn,
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if t.closed {
+        return false
+    }
+    if t.client_fd < 0i32 || t.ssh.failed || !t.ssh.open {
+        tunnel_shutdown(mut t)
+        return false
+    }
+    if t.out_buf.len() < TUNNEL_OUT_HIGH_WATER {
+        poll(mut t.ssh)
+        let got = take_output(mut t.ssh)
+        if got.len() > 0u64 {
+            t.out_buf.push_bytes(got)
+        }
+    }
+    if !tunnel_flush_client(mut t) {
+        tunnel_shutdown(mut t)
+        return false
+    }
+    if t.ssh.fd < 0i32 || t.ssh.failed || !t.ssh.open {
+        tunnel_shutdown(mut t)
+        return false
+    }
+    if !tunnel_drain_client(mut t) {
+        tunnel_shutdown(mut t)
+        return false
+    }
+    true
+}
+
+/// Closes the tunnel (both sockets) and marks it closed. Safe to call repeatedly.
+pub fn tunnel_close(
+    mut t: TunnelConn,
+) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    tunnel_shutdown(mut t)
+}

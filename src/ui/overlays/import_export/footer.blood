@@ -1,0 +1,275 @@
+/// Replica Import / export overlay - stage footers (split from import_export.blood):
+/// hairline rule plus the Export form, Import pick and Import preview footer bars.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Footers (`exportFooter` 871-901, `importPickFooter` 903-922, `importPreviewFooter` 924-947):
+// 1 px hairline_soft top divider, buttons 34 h at footerTop + 14 (13 px after the divider line).
+// ---------------------------------------------------------------------------
+
+fn rep_iev_footer_rule(mut v: ui.View<RepMsg>, dw: f32, t: theme.Palette) {
+    v.rect("foot-rule", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(1.0),
+        style: v.style(ui.Style { bg: .Some(rep_flat(t.hairline_soft, t.panel)) }),
+    })
+}
+
+fn rep_iev_export_footer(s: RepState, t: theme.Palette, dw: f32, mut v: ui.View<RepMsg>) {
+    let plain = s.ie.export_plain
+    let label = if plain {
+        "Export plain text"
+    } else {
+        "Export vault"
+    }
+    let primary_w = rep_btn_w(mut v, label, false, true)
+    let cancel_w = rep_btn_w(mut v, "Cancel", false, false)
+    let mode_word = if plain {
+        "plain text"
+    } else {
+        "encrypted"
+    }
+    let summary = "${s.hosts.len()} hosts · ${s.keys.len()} keys · ${s.snippets.len()} snippets · ${s.forwards.len()} forwards · ${mode_word}"
+    // tx = dlg.x + 24 + 14 + 6 = dlg.x + 44; tw = rCancel.x - 10 - tx = dw - 88 - primaryW - cancelW.
+    let text_w = dw - 88.0 - primary_w - cancel_w
+    let sum_ic: RepIcon = if plain {
+        .Warning
+    } else {
+        .Lock
+    }
+    let sum_ic_col = if plain {
+        t.danger_text
+    } else {
+        t.muted
+    }
+    let prim_ic: RepIcon = if plain {
+        .Download
+    } else {
+        .Lock
+    }
+    v.col("ie-efoot", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(REP_IEV_FOOTER_H),
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_footer_rule(mut v, dw, t)
+        rep_gap_h(mut v, "g0", 13.0)
+        v.row("row", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 24.0,
+                top: 0.0,
+                right: 24.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("sum", ui.Box {
+                w: .Fixed(20.0 + std.num.max<f32>(0.0, text_w)),
+                h: .Fixed(34.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Start,
+            }) { mut v =>
+                rep_icon(mut v, "ic", sum_ic, 14.0, sum_ic_col)
+                rep_gap_w(mut v, "g1", 6.0)
+                if text_w > 0.0 {
+                    rep_label_w(mut v, "sum-t", summary.clone(), theme.small(), t.muted, .Left, text_w)
+                }
+            }
+            v.space()
+            rep_iev_btn(
+                mut v,
+                "ef-cancel",
+                "Cancel",
+                .Ghost,
+                t,
+                true,
+                .None,
+                14.0,
+                t.panel,
+                cancel_w,
+                34.0,
+                .Some(.Cmd("overlay:close")),
+            )
+            rep_gap_w(mut v, "g2", 10.0)
+            rep_iev_btn(
+                mut v,
+                "ef-primary",
+                label,
+                .Primary,
+                t,
+                true,
+                .Some(prim_ic),
+                15.0,
+                t.panel,
+                primary_w,
+                34.0,
+                .Some(.Cmd("ie:export-submit")),
+            )
+        }
+    }
+}
+
+fn rep_iev_import_pick_footer(t: theme.Palette, dw: f32, mut v: ui.View<RepMsg>) {
+    let preview_w = rep_btn_w(mut v, "Preview import", false, true)
+    let cancel_w = rep_btn_w(mut v, "Cancel", false, false)
+    // tw = rCancel.x - 10 - sx = dw - 68 - previewW - cancelW.
+    let text_w = dw - 68.0 - preview_w - cancel_w
+    v.col("ie-ipfoot", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(REP_IEV_FOOTER_H),
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_footer_rule(mut v, dw, t)
+        rep_gap_h(mut v, "g0", 13.0)
+        v.row("row", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 24.0,
+                top: 0.0,
+                right: 24.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("sum", ui.Box {
+                w: .Fixed(std.num.max<f32>(0.0, text_w)),
+                h: .Fixed(34.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                if text_w > 0.0 {
+                    rep_label_w(
+                        mut v,
+                        "sum-t",
+                        "The file stays on this device.",
+                        theme.small(),
+                        t.muted,
+                        .Left,
+                        text_w,
+                    )
+                }
+            }
+            v.space()
+            rep_iev_btn(
+                mut v,
+                "ipf-cancel",
+                "Cancel",
+                .Ghost,
+                t,
+                true,
+                .None,
+                14.0,
+                t.panel,
+                cancel_w,
+                34.0,
+                .Some(.Cmd("overlay:close")),
+            )
+            rep_gap_w(mut v, "g2", 10.0)
+            rep_iev_btn(
+                mut v,
+                "ipf-preview",
+                "Preview import",
+                .Primary,
+                t,
+                true,
+                .Some(.Search),
+                15.0,
+                t.panel,
+                preview_w,
+                34.0,
+                .Some(.Cmd("ie:import-preview")),
+            )
+        }
+    }
+}
+
+fn rep_iev_import_preview_footer(s: RepState, t: theme.Palette, dw: f32, mut v: ui.View<RepMsg>) {
+    let blocked = !s.ie.import_conflict_keep
+    let confirm_label = "Import 11 items"
+    let confirm_w = rep_btn_w(mut v, confirm_label, false, true)
+    let back_w = rep_btn_w(mut v, "Back", false, false)
+    let text_w = dw - 68.0 - confirm_w - back_w
+    let summary = if blocked {
+        "1 host key conflict blocks the import"
+    } else {
+        "11 items will be applied · 1 trusted key kept"
+    }
+    let sum_col = if blocked {
+        t.danger_text
+    } else {
+        t.muted
+    }
+    v.col("ie-ivfoot", ui.Box {
+        w: .Fixed(dw),
+        h: .Fixed(REP_IEV_FOOTER_H),
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_footer_rule(mut v, dw, t)
+        rep_gap_h(mut v, "g0", 13.0)
+        v.row("row", ui.Box {
+            w: .Fixed(dw),
+            h: .Fixed(34.0),
+            gap: 0.0,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets {
+                left: 24.0,
+                top: 0.0,
+                right: 24.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("sum", ui.Box {
+                w: .Fixed(std.num.max<f32>(0.0, text_w)),
+                h: .Fixed(34.0),
+                gap: 0.0,
+                align: .Center,
+            }) { mut v =>
+                if text_w > 0.0 {
+                    rep_label_w(mut v, "sum-t", summary.clone(), theme.small(), sum_col, .Left, text_w)
+                }
+            }
+            v.space()
+            rep_iev_btn(
+                mut v,
+                "ivf-back",
+                "Back",
+                .Ghost,
+                t,
+                true,
+                .None,
+                14.0,
+                t.panel,
+                back_w,
+                34.0,
+                .Some(.Cmd("ie:import-back")),
+            )
+            rep_gap_w(mut v, "g2", 10.0)
+            rep_iev_btn(
+                mut v,
+                "ivf-confirm",
+                confirm_label,
+                .Primary,
+                t,
+                !blocked,
+                .Some(.Check),
+                15.0,
+                t.panel,
+                confirm_w,
+                34.0,
+                .Some(.Cmd("ie:import-confirm")),
+            )
+        }
+    }
+}

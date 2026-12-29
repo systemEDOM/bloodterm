@@ -1,0 +1,7 @@
+# BloodTerm local build outputs and scratch
+/target/
+/dist/
+/.slim/
+*.log
+*.tmp
+updater-state.json

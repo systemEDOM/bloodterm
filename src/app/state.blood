@@ -1,0 +1,727 @@
+/// Replica app state mirroring CppTerm `src/app/app.h` + `src/app/state.h` (namespace `bloodterm`).
+/// Phase 1.1: full demo state surface (tabs/split/overlays/forms/settings/sftp/toasts/auth).
+namespace bloodterm
+
+@derive(Copy, Eq) enum RepMode {
+    Onboarding, Locked, Unlocked
+}
+@derive(Copy, Eq) enum RepOverlay {
+    None, HostEditor, Keychain, KnownHosts, HostKey, Snippets, Forwarding, ImportExport, Settings, Palette, SplitMenu
+}
+/// CppTerm `ConnStatus` (`demo_terminal.h:37`).
+@derive(Copy, Eq) enum RepConnStatus {
+    Connecting, Connected, WaitingHostKey, Disconnected, Failed
+}
+/// CppTerm `MainView`.
+@derive(Copy, Eq) enum RepView {
+    Terminal, Sftp
+}
+
+enum RepMsg {
+    Cmd(str)
+    Edit(str, str)
+    /// Raw keyboard/IME text captured by the focused live terminal surface (UTF-8 bytes as str).
+    TermInput(str)
+    Tick
+    /// 500 ms live housekeeping timer (toast TTL sweep, minimize poll -> working-set trim).
+    Housekeep
+    WinSize(f32, f32)
+    Quit
+}
+
+// ---------------------------------------------------------------------------
+// Constants (CppTerm `state.h` / `demo_terminal.h`)
+// ---------------------------------------------------------------------------
+/// Demo vault password (`state.h:12`).
+const REP_DEMO_PASSWORD: str = "demo"
+/// Files dock side-by-side minimum window width (`state.h:17`).
+const REP_FILES_DOCK_MIN_W: f32 = 1100.0
+/// Toast lifetime in ms (`app.cpp:827`: now + 3.6 s); max 4 visible (`app.cpp:825`).
+const REP_TOAST_TTL_MS: i64 = 3600i64
+const REP_TOAST_MAX: u64 = 4u64
+
+/// Palette tones (`demo_terminal.h:8`).
+const REP_TONE_DEFAULT: u8 = 0u8
+const REP_TONE_DIM: u8 = 1u8
+const REP_TONE_FAINT: u8 = 2u8
+const REP_TONE_WHITE: u8 = 3u8
+const REP_TONE_GREEN: u8 = 4u8
+const REP_TONE_CYAN: u8 = 5u8
+const REP_TONE_BLUE: u8 = 6u8
+const REP_TONE_YELLOW: u8 = 7u8
+const REP_TONE_RED: u8 = 8u8
+const REP_TONE_MAGENTA: u8 = 9u8
+
+/// File kinds (`model.h:59`: Dir, File, Config, Script, Markdown, Archive, Image, Binary).
+const REP_FILE_DIR: u8 = 0u8
+const REP_FILE_FILE: u8 = 1u8
+const REP_FILE_CONFIG: u8 = 2u8
+const REP_FILE_SCRIPT: u8 = 3u8
+const REP_FILE_MARKDOWN: u8 = 4u8
+const REP_FILE_ARCHIVE: u8 = 5u8
+const REP_FILE_IMAGE: u8 = 6u8
+const REP_FILE_BINARY: u8 = 7u8
+
+/// Toast kinds (`state.h:35`: Success, Info, Danger).
+const REP_TOAST_SUCCESS: u8 = 0u8
+const REP_TOAST_INFO: u8 = 1u8
+const REP_TOAST_DANGER: u8 = 2u8
+
+/// SFTP side / transfer constants (`state.h:190-192`).
+const REP_SIDE_LOCAL: u8 = 0u8
+const REP_SIDE_REMOTE: u8 = 1u8
+const REP_XFER_UPLOAD: u8 = 0u8
+const REP_XFER_DOWNLOAD: u8 = 1u8
+const REP_XFER_ACTIVE: u8 = 0u8
+const REP_XFER_DONE: u8 = 1u8
+const REP_XFER_CANCELLED: u8 = 2u8
+const REP_XFER_FAILED: u8 = 3u8
+
+/// Live SFTP deferred mutation kinds (`RepLiveSftpOp.kind`).
+const REP_LSFTP_OP_MKDIR: u8 = 0u8
+const REP_LSFTP_OP_RENAME: u8 = 1u8
+const REP_LSFTP_OP_DELETE: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Settings / forms / overlays (CppTerm state.h:44-230)
+// ---------------------------------------------------------------------------
+struct RepSettings {
+    /// Always "dark": Blood Charcoal is the single appearance (kept in the persisted JSON shape;
+    /// stored legacy values are ignored on load).
+    theme: str = "dark",
+    term_px: f32 = 13.0,
+    scrollback_lines: u64 = 10000u64,
+    auto_lock_min: u64 = 15u64,
+    lock_disconnects: bool = true,
+    reduce_motion: bool = false,
+    confirm_snippet_run: bool = true,
+    start_sftp_at_home: bool = true,
+    restore_workspace: bool = true,
+    check_updates_on_startup: bool = true,
+    auto_download_updates: bool = true,
+}
+
+/// `HostErrors` with a flat naming scheme.
+struct RepHostForm {
+    editing_id: str = "",
+    label: str = "",
+    hostname: str = "",
+    port: str = "22",
+    username: str = "",
+    password: str = "",
+    tags: str = "",
+    notes: str = "",
+    auth: str = "password",
+    key_id: str = "",
+    group_id: str = "",
+    new_group: str = "",
+    group_error: str = "",
+    favorite: bool = false,
+    show_password: bool = false,
+    err_label: str = "",
+    err_hostname: str = "",
+    err_port: str = "",
+    err_username: str = "",
+    err_key: str = "",
+    confirm_delete: bool = false,
+    action_error: str = "",
+}
+
+/// `KeychainState` (form: 0 None, 1 Generate, 2 Import).
+struct RepKeychainState {
+    selected: str = "",
+    form: u8 = 0u8,
+    name: str = "",
+    passphrase: str = "",
+    key_text: str = "",
+    import_type: u8 = 0u8,
+    name_error: str = "",
+    action_error: str = "",
+    confirm_remove: bool = false,
+    return_to_editor: bool = false,
+}
+
+/// `HostKeyState` (empty strings stand in for C++ `std::optional` fields).
+struct RepHostKeyState {
+    active: bool = false,
+    host_id: str = "",
+    host_label: str = "",
+    target: str = "",
+    key_type: str = "",
+    fingerprint: str = "",
+    trusted_fp: str = "",
+    trusted_type: str = "",
+    mismatch: bool = false,
+    ack: bool = false,
+    /// Real presented host key (live SSH) — `public_key` line `ssh-ed25519 AAAA...`.
+    public_key: str = "",
+    /// Real target hostname/port/username for live trust/replace and ephemeral quick connect.
+    hostname: str = "",
+    port: u16 = 22u16,
+    username: str = "",
+    /// Live tab id that hit the host-key prompt (reconnected after trust/replace).
+    tab_id: u64 = 0u64,
+}
+
+/// `SnippetState`.
+struct RepSnippetState {
+    editing_id: str = "",
+    name: str = "",
+    command: str = "",
+    description: str = "",
+    error: str = "",
+    action_error: str = "",
+    confirm_delete: bool = false,
+    run_confirm: bool = false,
+}
+
+/// `ForwardState` + `FwdErrors`.
+struct RepForwardState {
+    form_open: bool = false,
+    editing_id: str = "",
+    name: str = "",
+    kind: str = "local",
+    bind_host: str = "127.0.0.1",
+    bind_port: str = "8080",
+    target_host: str = "localhost",
+    target_port: str = "80",
+    host_id: str = "",
+    auto_start: bool = false,
+    err_name: str = "",
+    err_bind_host: str = "",
+    err_bind_port: str = "",
+    err_target_host: str = "",
+    err_target_port: str = "",
+    err_host: str = "",
+    confirm_delete: bool = false,
+}
+
+/// `IeErrors` for the export form.
+struct RepIeErrors {
+    pw: str = "",
+    confirm: str = "",
+    name: str = "",
+    ack: str = "",
+}
+
+/// `ImportReport`.
+struct RepImportReport {
+    hosts_added: u64 = 0u64,
+    hosts_replaced: u64 = 0u64,
+    keys_added: u64 = 0u64,
+    known_added: u64 = 0u64,
+    known_conflict_skipped: bool = false,
+    snippets_added: u64 = 0u64,
+    snippets_replaced: u64 = 0u64,
+    forwards_added: u64 = 0u64,
+    skipped: u64 = 0u64,
+}
+
+/// `ImportExportState` (tab: 0 Export, 1 Import; import_file: 0 Encrypted, 1 Plain;
+/// import_stage: 0 Pick, 1 Preview).
+struct RepImportExportState {
+    tab: u8 = 0u8,
+    export_plain: bool = false,
+    export_ack: bool = false,
+    export_pw: str = "",
+    export_pw2: str = "",
+    export_name: str = "cppterm-export-2026-12-25.bloodterm",
+    export_errors: RepIeErrors = RepIeErrors {},
+    export_done: bool = false,
+    import_file: u8 = 0u8,
+    import_pw: str = "",
+    import_stage: u8 = 0u8,
+    import_error: str = "",
+    import_conflict_keep: bool = false,
+    import_report: RepImportReport = RepImportReport {},
+    import_has_done: bool = false,
+    export_path: str = "",
+}
+
+/// `PaletteState` (selected is a 0-based index; `-1` = none).
+struct RepPaletteState {
+    query: str = "",
+    selected: i64 = 0i64,
+}
+
+// ---------------------------------------------------------------------------
+// SFTP state (`state.h:190-231`)
+// ---------------------------------------------------------------------------
+struct RepFileEntry {
+    name: str = "",
+    kind: u8 = 1u8,
+    size: u64 = 0u64,
+    modified: str = "",
+}
+
+struct RepTransfer {
+    id: u64 = 0u64,
+    name: str = "",
+    /// 0 Upload, 1 Download.
+    dir: u8 = 0u8,
+    /// 0 Local, 1 Remote.
+    dest_side: u8 = 1u8,
+    dest_path: str = "",
+    dest_label: str = "",
+    entry: RepFileEntry = RepFileEntry {},
+    total: u64 = 0u64,
+    done: f64 = 0.0,
+    speed: f64 = 0.0,
+    /// 0 Active, 1 Done, 2 Cancelled, 3 Failed.
+    status: u8 = 0u8,
+    error: str = "",
+    /// True for real (live) transfers: the demo tick skips these rows; the live SFTP pump
+    /// executes them from `src_path` to `dest_dir` (defaults keep demo rows unchanged).
+    live: bool = false,
+    /// Live source path: local file (upload) or remote file (download).
+    src_path: str = "",
+    /// Live destination directory: remote dir (upload) or local dir (download).
+    dest_dir: str = "",
+}
+
+struct RepSftpState {
+    local_path: Vec<str> = [],
+    remote_path: Vec<str> = [],
+    /// Directory key ("/Users/you/Downloads") -> entries.
+    local_dirs: std.Map<str, Vec<RepFileEntry>> = std.Map.new<str, Vec<RepFileEntry>>(),
+    remote_dirs: std.Map<str, Vec<RepFileEntry>> = std.Map.new<str, Vec<RepFileEntry>>(),
+    /// Selected entry name ("" = nothing selected; C++ `std::optional<std::string>`).
+    local_sel: str = "",
+    remote_sel: str = "",
+    /// 0 Local, 1 Remote.
+    active_side: u8 = 0u8,
+    transfers: Vec<RepTransfer> = [],
+    next_transfer_id: u64 = 1u64,
+    folder_open: bool = false,
+    folder_edit: str = "",
+    folder_error: str = "",
+    rename_open: bool = false,
+    rename_side: u8 = 0u8,
+    rename_from: str = "",
+    rename_edit: str = "",
+    rename_error: str = "",
+    connected: bool = true,
+    connecting: bool = false,
+    error: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Demo terminal / tabs (`demo_terminal.h:12-75`)
+// ---------------------------------------------------------------------------
+/// One styled text run inside a `RepLine`. `tone` uses `REP_TONE_*`.
+struct RepRun {
+    text: str = "",
+    tone: u8 = 0u8,
+    bold: bool = false,
+}
+
+struct RepLine {
+    runs: Vec<RepRun> = [],
+}
+
+/// Demo tab state (`Tab` in `demo_terminal.h`). Live SSH/VT transport fields land later.
+struct RepTab {
+    id: u64 = 0u64,
+    host_id: str = "",
+    label: str = "",
+    hostname: str = "",
+    port: u16 = 22u16,
+    username: str = "",
+    home: str = "",
+    status: RepConnStatus = .Connecting,
+    /// Demo connect deadline in ms (`connect_at`), 0 when not pending.
+    connect_at_ms: i64 = 0i64,
+    lines: Vec<RepLine> = [],
+    input: str = "",
+    cursor: u64 = 0u64,
+    history: Vec<str> = [],
+    hist_pos: i64 = -1i64,
+    draft: str = "",
+    live: bool = false,
+    error: str = "",
+    connected_at_ms: i64 = 0i64,
+    recording: bool = false,
+    cols: u16 = 120u16,
+    rows: u16 = 34u16,
+}
+
+/// `Toast` (`state.h:37-42`).
+struct RepToast {
+    id: u64 = 0u64,
+    /// 0 Success, 1 Info, 2 Danger.
+    kind: u8 = 1u8,
+    text: str = "",
+    expires_at_ms: i64 = 0i64,
+}
+
+/// Value returned by `demo_terminal` / `model` presented-key helpers (`DemoData::PresentedKey`).
+struct RepPresentedKey {
+    key_type: str = "",
+    fingerprint: str = "",
+    public_key: str = "",
+}
+
+/// Palette result kinds (`RepPaletteResult.kind`; C++ `ItemKind`).
+const REP_PAL_QUICK: u8 = 0u8
+const REP_PAL_HOST: u8 = 1u8
+const REP_PAL_SNIPPET: u8 = 2u8
+const REP_PAL_ACTION: u8 = 3u8
+
+/// One command-palette result row, built by `rep_palette_results(s)` (roverlay.blood) from
+/// `s.palette.query`. Mirrors C++ `PaletteItem` (`palette.cpp:139-146`).
+struct RepPaletteResult {
+    /// `REP_PAL_QUICK` (0), `REP_PAL_HOST` (1), `REP_PAL_SNIPPET` (2) or `REP_PAL_ACTION` (3).
+    kind: u8 = 3u8,
+    /// Optional section header label: "Quick connect" / "Hosts" / "Snippets" / "Actions".
+    section: str = "",
+    /// Primary row text (quick-connect target line, host label, snippet name, action title).
+    title: str = "",
+    /// Secondary row text (detail line, muted).
+    detail: str = "",
+    /// Right-hand badge text: "Connect once" (quick connect), "Host", "Snippet" or "Action".
+    /// Quick-connect rows show a kbd "Enter" hint instead of the badge in the reference UI.
+    badge: str = "",
+    /// Icon name matching a `RepIcon` variant: "Bolt", "Server", "Snippets", "Plus", "Key",
+    /// "ShieldCheck", "Forward", "Folder", "Transfer", "Lock", "Sliders".
+    icon: str = "",
+    /// Referenced id: host id (Host rows), snippet id (Snippet rows), "" otherwise.
+    ref_id: str = "",
+    /// Action index 0..8 for Action rows (`palette:act:<slug>` order), -1 otherwise.
+    action: i64 = -1i64,
+    /// Quick-connect target parts (Quick connect rows only; "" / 0 otherwise).
+    qc_user: str = "",
+    qc_host: str = "",
+    qc_port: u16 = 0u16,
+}
+
+// ---------------------------------------------------------------------------
+// Live SSH runtime state (`src/app/live/ssh.blood`; empty in demo mode)
+// ---------------------------------------------------------------------------
+/// One live SSH session bound to a tab: the shell connection plus its vt emulator.
+struct RepLiveSession {
+    tab_id: u64 = 0u64,
+    conn: bloodterm.ssh.SshConn = bloodterm.ssh.SshConn {},
+    term: vt.Terminal = vt.Terminal.new(34u64, 120u64),
+}
+
+/// A live tab waiting for vault auth resolution before a connect can be queued. Created by
+/// `rep_open_host` / quick connect (which cannot read the vault themselves because existing
+/// callers hold no `std.sys.Fs`); drained by `rep_live_prepare` inside `rep_update`.
+struct RepLiveOpen {
+    tab_id: u64 = 0u64,
+    /// True when this open created the tab (a failed auth resolution removes it again).
+    new_tab: bool = false,
+}
+
+/// A resolved live connect request waiting for the next non-snap `.Tick` (`connect_shell`).
+/// `password` / `private_key` / `passphrase` hold transient vault material until connected.
+struct RepPendingConnect {
+    tab_id: u64 = 0u64,
+    auth: bloodterm.model.AuthMethod = .Password,
+    password: str = "",
+    private_key: str = "",
+    passphrase: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Live updater state (`src/app/live/updater.blood`; idle defaults in demo mode and snap runs)
+// ---------------------------------------------------------------------------
+/// Updater phase tokens (CppTerm `LiveUpdaterUi.phase` strings).
+const REP_UPD_IDLE: str = "Idle"
+const REP_UPD_CHECKING: str = "Checking"
+const REP_UPD_UP_TO_DATE: str = "UpToDate"
+const REP_UPD_AVAILABLE: str = "Available"
+const REP_UPD_DOWNLOADING: str = "Downloading"
+const REP_UPD_READY: str = "Ready"
+const REP_UPD_MANUAL: str = "ManualDownload"
+const REP_UPD_ERROR: str = "Error"
+
+/// Deferred updater operations run by the `rep_update` pump (`RepUpdaterState.pending_op`).
+const REP_UPD_OP_NONE: u8 = 0u8
+const REP_UPD_OP_CHECK_AUTO: u8 = 1u8
+const REP_UPD_OP_CHECK_MANUAL: u8 = 2u8
+const REP_UPD_OP_DOWNLOAD: u8 = 3u8
+const REP_UPD_OP_RESTART: u8 = 4u8
+
+/// Settings → Updates / update strip / restart confirm state plus the deferred-work flags the
+/// live pump (`rep_update`) consumes. `phase` mirrors CppTerm `LiveUpdaterUi`; every default is
+/// the idle state so demo scenes and snapshot runs never touch the updater.
+struct RepUpdaterState {
+    /// `REP_UPD_*` phase token.
+    phase: str = "Idle",
+    /// Candidate version (`X.Y.Z`, no leading `v`).
+    version: str = "",
+    /// Error / blocked message shown in Settings → Updates and the phase detail.
+    message: str = "",
+    detail: str = "",
+    /// Cleaned release notes from the candidate (`notes_preview` renders the card preview).
+    notes: str = "",
+    /// Validated release page URL of the candidate ("" when none).
+    html_url: str = "",
+    /// "Later" dismissed the update strip for this session only.
+    strip_dismissed: bool = false,
+    /// Restart confirmation dialog visible (active sessions would be closed).
+    restart_confirm: bool = false,
+    /// Live sessions that would close on restart while `restart_confirm` is shown.
+    pending_sessions: i64 = 0i64,
+    /// Available candidate awaiting "Download" (C++ `LiveBackend::updaterCandidate`).
+    candidate: Option<bloodterm.updater.Candidate> = .None,
+    /// Pending deferred operation (`REP_UPD_OP_*`) executed by the next `rep_update` pump.
+    pending_op: u8 = REP_UPD_OP_NONE,
+    /// Set when the deferred `updater:op` timer message arrives: the pump runs the queued op on
+    /// that later turn only, so the Checking/Downloading frame paints first (visible feedback).
+    op_ready: bool = false,
+    /// True while an updater operation is queued/running (C++ `updaterRunning`).
+    running: bool = false,
+    /// Deferred release-page open request (`update:notes` / `settings-update-github`).
+    open_url_pending: bool = false,
+    /// Running executable path override (tests); production resolves `std.sys.Process.self_path()` once.
+    exe_path: str = "",
+    /// `rep_live_enter_unlocked` latch: next `rep_update` runs confirm-healthy + arms the auto check.
+    unlock_pending: bool = false,
+    /// Auto-check timer already armed for the current unlock.
+    auto_check_armed: bool = false,
+    /// Disabled for this run (env kill switch, non-interactive args, demo or snapshot).
+    disabled: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// Live SFTP runtime state (`src/app/live/sftp.blood`; empty/default in demo mode and snap runs)
+// ---------------------------------------------------------------------------
+/// One deferred mutation queued by the no-effects SFTP command handlers: local ops run in the
+/// non-blocking pump pass (Fs only); remote ops wait for the attached SFTP client on `.Tick`.
+struct RepLiveSftpOp {
+    /// `REP_LSFTP_OP_MKDIR` / `REP_LSFTP_OP_RENAME` / `REP_LSFTP_OP_DELETE`.
+    kind: u8 = 0u8,
+    /// `REP_SIDE_LOCAL` or `REP_SIDE_REMOTE`.
+    side: u8 = 0u8,
+    /// Absolute directory path captured when the command ran.
+    dir: str = "",
+    /// Target entry name (new name for mkdir/rename, selected name for delete).
+    name: str = "",
+    /// Rename source name.
+    from: str = "",
+    /// Delete target is a directory (`sftp_rmdir` / local directory remove).
+    is_dir: bool = false,
+}
+
+/// Live SFTP session manager state (attached client, deferred connect, pending ops, listing
+/// markers). All defaults are empty: demo scenes never populate it.
+struct RepLiveSftp {
+    /// Tab bound to the attached client (0 = none).
+    tab_id: u64 = 0u64,
+    /// Host id of the attached tab ("" = none / ephemeral).
+    host_id: str = "",
+    /// Attached SFTP client (valid while `client.connected`).
+    client: bloodterm.ssh.SftpClient = bloodterm.ssh.SftpClient {},
+    /// Tab queued for a deferred connect on the next non-snap `.Tick` (0 = none).
+    pending_tab_id: u64 = 0u64,
+    /// Deferred local / remote mutations.
+    local_ops: Vec<RepLiveSftpOp> = [],
+    remote_ops: Vec<RepLiveSftpOp> = [],
+    /// Local pane path initialized for the current session (distinguishes the "C:" root from a
+    /// never-initialized local path).
+    local_ready: bool = false,
+    /// Directory-map key most recently listed (success or failure) for each pane.
+    local_listed: str = "",
+    remote_listed: str = "",
+    /// Force a re-list on the next pump pass (`sftp:refresh`, post-mutation).
+    want_local_list: bool = false,
+    want_remote_list: bool = false,
+    /// Last connect attempt failed for this focused tab (prevents auto-retry loops until the
+    /// tab changes, SFTP is hidden/reopened, or the user refreshes).
+    failed_valid: bool = false,
+    failed_tab: u64 = 0u64,
+}
+
+// ---------------------------------------------------------------------------
+// Live local-forward runtime state (`src/app/live/forward.blood`; inert in demo/snap runs)
+// ---------------------------------------------------------------------------
+/// Queued forwarding intent kinds drained by the live-forward pump (`RepLiveFwdIntent.kind`).
+const REP_LFWD_INTENT_START: u8 = 0u8
+const REP_LFWD_INTENT_STOP: u8 = 1u8
+const REP_LFWD_INTENT_RECONCILE: u8 = 2u8
+
+/// One queued start/stop/reconcile request for a forwarding rule id.
+struct RepLiveFwdIntent {
+    /// `REP_LFWD_INTENT_START` / `REP_LFWD_INTENT_STOP` / `REP_LFWD_INTENT_RECONCILE`.
+    kind: u8 = REP_LFWD_INTENT_START,
+    rule_id: str = "",
+    /// Suppress the "Forward stopped: …" toast (delete/reconcile cleanup paths).
+    quiet: bool = false,
+}
+
+/// One bound local listener mirroring a running rule (`s.fwd_running` carries its id).
+struct RepLiveFwdRule {
+    id: str = "",
+    host_id: str = "",
+    bind_host: str = "",
+    bind_port: u16 = 0u16,
+    target_host: str = "",
+    target_port: u16 = 0u16,
+    /// Raw non-blocking listener fd (`-1` = none).
+    listener: i32 = -1i32,
+    /// Monotonic ns of the last per-connection failure toast (rate limit).
+    err_at_ns: u64 = 0u64,
+}
+
+/// One active forwarded TCP connection: its rule id and relay state.
+struct RepLiveFwdTunnel {
+    rule_id: str = "",
+    conn: bloodterm.ssh.TunnelConn = bloodterm.ssh.TunnelConn {},
+}
+
+/// Live local-forward manager state: bound listeners, active tunnels, queued intents and
+/// per-rule auto-start latches. All defaults are empty so demo scenes and snapshot runs never
+/// open sockets.
+struct RepLiveForward {
+    /// Bound listeners keyed by rule id (mirrors `s.fwd_running`).
+    rules: Vec<RepLiveFwdRule> = [],
+    /// Active relayed connections.
+    tunnels: Vec<RepLiveFwdTunnel> = [],
+    /// Queued start/stop/reconcile requests, drained by the pump in order.
+    intents: Vec<RepLiveFwdIntent> = [],
+    /// Rule ids the user stopped while their host stayed connected (blocks auto-start until the
+    /// host disconnects, the rule is edited, its auto toggle changes or it is started again).
+    auto_blocked: Vec<str> = [],
+    /// Rule ids whose last start failed (bind/auth); blocks auto retry until host disconnect,
+    /// rule edit, auto toggle or an explicit start.
+    auto_failed: Vec<str> = [],
+    /// Lock/boot cleanup requested: the next pump closes every listener/tunnel (no Net in hooks).
+    closing: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// Root state
+// ---------------------------------------------------------------------------
+struct RepState {
+    // --- app-lane runtime (CLI / loop; not in CppTerm App) ---
+    started: bool = false,
+    demo: bool = false,
+    scene: str = "",
+    snap: bool = false,
+    frames: u64 = 0u64,
+    width: f32 = 1280.0,
+    height: f32 = 800.0,
+    /// Set by `.Quit`, `--list-scenes`; `run_rep` breaks its Runner loop once true.
+    quit: bool = false,
+    // --- global app state (CppTerm app.h:18-56) ---
+    mode: RepMode = .Unlocked,
+    overlay: RepOverlay = .None,
+    sidebar_collapsed: bool = false,
+    /// 0 All, 1 Favorites, 2 Group (`sidebar_filter_group`).
+    sidebar_filter: u8 = 0u8,
+    sidebar_filter_group: str = "",
+    view: RepView = .Terminal,
+    files_dock: bool = false,
+    settings: RepSettings = RepSettings {},
+    // --- domain data (bloodterm.model) ---
+    hosts: Vec<bloodterm.model.Host> = [],
+    groups: Vec<bloodterm.model.Group> = [],
+    keys: Vec<bloodterm.model.SshKey> = [],
+    known: Vec<bloodterm.model.KnownHost> = [],
+    snippets: Vec<bloodterm.model.Snippet> = [],
+    forwards: Vec<bloodterm.model.PortForward> = [],
+    /// Host labels that present a changed host key (`model.cpp` `mismatch_hosts`).
+    mismatch_hosts: Vec<str> = [],
+    // --- auth forms ---
+    onb_pw: str = "",
+    onb_pw2: str = "",
+    onb_remember: bool = true,
+    onb_show: bool = false,
+    onb_pw_err: str = "",
+    onb_confirm_err: str = "",
+    locked_pw: str = "",
+    locked_err: str = "",
+    locked_show: bool = false,
+    // --- overlay state ---
+    host_form: RepHostForm = RepHostForm {},
+    keychain: RepKeychainState = RepKeychainState {},
+    /// Known-host id pending delete confirmation ("" = none).
+    known_del_ask: str = "",
+    host_key: RepHostKeyState = RepHostKeyState {},
+    snippet: RepSnippetState = RepSnippetState {},
+    fwd: RepForwardState = RepForwardState {},
+    ie: RepImportExportState = RepImportExportState {},
+    palette: RepPaletteState = RepPaletteState {},
+    sftp: RepSftpState = RepSftpState {},
+    // --- workspace tabs / panes ---
+    tabs: Vec<RepTab> = [],
+    next_tab_id: u64 = 1u64,
+    /// Active left pane tab id (`-1` = none; C++ `std::optional<int>`).
+    active_tab: i64 = -1i64,
+    /// Split right pane tab id (`-1` = none).
+    split_tab: i64 = -1i64,
+    /// 0 left, 1 right.
+    focus_pane: u8 = 0u8,
+    /// Focused terminal tab id (`0` = none).
+    focused_terminal: u64 = 0u64,
+    // --- misc ---
+    overlay_return: str = "search-trigger",
+    open_menu: str = "",
+    /// Running forward rule ids (C++ `std::set<std::string>`; insertion order kept).
+    fwd_running: Vec<str> = [],
+    toasts: Vec<RepToast> = [],
+    next_toast_id: u64 = 1u64,
+    now_ms: i64 = 0i64,
+    // --- live housekeeping (500 ms: toast TTL sweep + working-set trim on minimize) ---
+    /// True while a `.Housekeep` `.After` timer is pending (live interactive runs only; a second
+    /// timer is never armed until the pending one fires). Demo scenes and snapshots never arm it.
+    hk_armed: bool = false,
+    /// Last polled main-window minimized state (edge-detects the not-minimized -> minimized
+    /// transition that trims the working set once).
+    window_minimized: bool = false,
+    // --- live vault session (Phase 1.2; demo scenes leave these at their defaults) ---
+    /// True when vault metadata says device unlock is enabled (`meta.keychain_enabled`).
+    keychain_available: bool = false,
+    /// Vault data directory (`bloodterm.vault.data_dir()` at live boot; "" in demo).
+    data_dir: str = "",
+    /// Unlocked vault session id + DEK ("" / zeroed while locked or in demo).
+    vault_id: str = "",
+    dek: [u8; 32] = [0u8; 32],
+    /// Last settings JSON snapshot loaded/saved (`LiveBackend::updaterSettingsSnapshot`):
+    /// `rep_settings_save` only writes when `rep_settings_encode(s.settings)` differs.
+    settings_snapshot: str = "",
+    /// Last `workspace.json` snapshot loaded/saved (`LiveBackend::editorWorkspaceSnapshot`):
+    /// `rep_workspace_save` only writes when `rep_workspace_encode(s)` differs.
+    workspace_snapshot: str = "",
+    // --- SFTP drag & drop state + transfer tick guard (Phase 2 SFTP UI contract) ---
+    /// True while an SFTP file-row drag is in progress (`sftp:drag-begin:*`).
+    sftp_drag_active: bool = false,
+    /// Drag source pane: 0 local, 1 remote (`REP_SIDE_*`).
+    sftp_drag_side: u8 = 0u8,
+    /// Drag source row index in the source pane's current entries (-1 when inactive).
+    sftp_drag_index: i64 = -1i64,
+    /// Hovered drop target: 0 none, 1 local, 2 remote.
+    sftp_drag_target: u8 = 0u8,
+    /// Last pointer position during the drag in window logical points (`sftp:drag-move/pos`);
+    /// positions the floating drag chip (0,0 until the first drag message carries coordinates).
+    sftp_drag_x: f32 = 0.0,
+    sftp_drag_y: f32 = 0.0,
+    /// Internal guard: a demo transfer `.Tick` timer is armed (not used by the UI).
+    sftp_tick_armed: bool = false,
+    // --- live SSH runtime (Phase 3 live SSH; empty/default in demo scenes) ---
+    /// Active live sessions keyed by tab id (`src/app/live/ssh.blood`).
+    live_sessions: Vec<RepLiveSession> = [],
+    /// Tabs waiting for vault auth resolution (see `RepLiveOpen`).
+    live_opens: Vec<RepLiveOpen> = [],
+    /// Resolved connects waiting for the next non-snap `.Tick`.
+    live_pending: Vec<RepPendingConnect> = [],
+    /// Sessions whose tab closed/locked: closed by `rep_live_reap` (needs Net).
+    live_closing: Vec<RepLiveSession> = [],
+    /// Internal guard: a live SSH `.Tick` timer is armed.
+    live_tick_armed: bool = false,
+    // --- live SFTP runtime (`src/app/live/sftp.blood`; empty/default in demo scenes) ---
+    /// Live SFTP session manager (attached client, deferred connect, pending ops, list markers).
+    live_sftp: RepLiveSftp = RepLiveSftp {},
+    // --- live local-forward runtime (`src/app/live/forward.blood`; empty/default in demo) ---
+    /// Live local-forward manager (listeners, tunnels, queued intents, auto-start latches).
+    live_forward: RepLiveForward = RepLiveForward {},
+    // --- live updater (`src/app/live/updater.blood`; idle default in demo scenes and snap runs) ---
+    /// Updater UI/runtime state (Settings → Updates card, strip, restart confirm, deferred ops).
+    updater: RepUpdaterState = RepUpdaterState {},
+}
+
+fn new_rep_state() -> RepState {
+    RepState {}
+}

@@ -1,0 +1,47 @@
+/// BloodTerm - local-first SSH workspace.
+Package {
+    name: "bloodterm"
+    version: "0.2.1"
+    entry: "bloodterm.main"
+    src: "src"
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Random, .Scheduler]
+    // PE VERSIONINFO + icon group 1 (embedded without rc.exe/C): `ui`'s Windows window class
+    // loads resource id 1 for hIcon/hIconSm, so the app icon needs no runtime Win32 code.
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "BloodTerm"
+        description: "BloodTerm - local-first SSH workspace"
+        company: "BloodTerm"
+        copyright: "Copyright (c) 2026 BloodTerm"
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // Pure-Blood Win32 FFI (src/platform/win.blood): no C sources, no c_flags. kernel32 is
+    // implicit; dwmapi, advapi32, user32 and comdlg32 are linked. `symbols` is the exact import
+    // list.
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "GetProcessHeap", "HeapAlloc", "HeapFree",
+            "GetEnvironmentVariableW", "SetEnvironmentVariableW",
+            "GetCurrentProcessId", "GetCurrentProcess", "K32EmptyWorkingSet", "GetLastError", "Sleep",
+            "FindWindowExW", "GetWindowThreadProcessId", "IsWindowVisible", "IsIconic", "GetWindow",
+            "GetWindowTextLengthW", "SetWindowPos",
+            "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalFree",
+            "OpenClipboard", "CloseClipboard", "EmptyClipboard", "SetClipboardData", "GetClipboardData",
+            "GetSaveFileNameW",
+            "RtlMoveMemory", "RtlZeroMemory",
+            "CredWriteW", "CredReadW", "CredDeleteW", "CredFree",
+            "DwmSetWindowAttribute",
+        ]
+        windows: Link {
+            libs: ["dwmapi", "advapi32", "user32", "comdlg32"]
+        }
+    } }
+}

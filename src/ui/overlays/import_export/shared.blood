@@ -1,0 +1,468 @@
+/// Replica Import / export overlay - shared pieces (split from import_export.blood): dialog
+/// metrics and demo fixture constants, wrapped/label-row/button helpers, labelled form
+/// field, scope chips, protection mode card and result success header.
+namespace bloodterm
+
+const REP_IEV_DW: f32 = 900.0
+const REP_IEV_DH: f32 = 664.0
+/// Header (80 incl. divider) + 9 + tabs row (30) + 10 + tabs divider (1).
+const REP_IEV_BODY_TOP: f32 = 130.0
+const REP_IEV_FOOTER_H: f32 = 61.0
+const REP_IEV_FP_DEVICE: str = "SHA256:6Hz3mVq8sKz2xNc9vPb5rLf1yHd4jEuAa7iXoM9nR3qF"
+const REP_IEV_FP_FILE: str = "SHA256:7hV1pQzR0mNc5xTg8kLb2yWs4dJf6aEu9iXoK3rM1nC"
+const REP_IEV_FILE_ENC: str = "cppterm-export-2026-12-25.bloodterm"
+const REP_IEV_FILE_PLAIN: str = "cppterm-laptop-plain.bloodterm"
+const REP_IEV_META_ENC: str = "encrypted · 42.8 KB · exported 25 Dec 2026"
+const REP_IEV_META_PLAIN: str = "plain text · 38.1 KB · exported 21 Dec 2026"
+
+/// Wrapped copy emitted line by line (`rep_text_lines`) so line pitch = theme line height.
+fn rep_iev_wrap(mut v: ui.View<RepMsg>, key: str, text: str, font: ui.Font, color: ui.Color, w: f32) {
+    let lines = rep_wrap_split(mut v, text, font, w)
+    rep_text_lines(mut v, key, lines, font, color, .Left, w)
+}
+
+/// Single-line LABEL centred in a row of height `h` (CppTerm `VAlign::Middle` boxes).
+fn rep_iev_label_row(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    align: ui.TextAlign,
+    w: f32,
+    h: f32,
+) {
+    v.row("${key}-r", ui.Box {
+        w: .Fixed(w),
+        h: .Fixed(h),
+        gap: 0.0,
+        align: .Center,
+    }) { mut v =>
+        rep_label_w(mut v, "t", text, font, color, align, w)
+    }
+}
+
+/// `widgets::btn` with an explicit rect height (dialog buttons are 34 px, not the 32 of
+/// `rep_btn`): radius 6, LABEL label, padX 12, optional icon at 15 px with a 6 px gap, centred
+/// content block; hover/press/disabled paints come from `rep_btn_paint`.
+fn rep_iev_btn(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    label: str,
+    kind: RepBtnKind,
+    t: theme.Palette,
+    enabled: bool,
+    icon: Option<RepIcon>,
+    icon_size: f32,
+    back: ui.Color,
+    width: f32,
+    height: f32,
+    move msg: Option<RepMsg>,
+) {
+    let p = rep_btn_paint(kind, t, enabled, back)
+    let font = theme.label()
+    let tw = v.measure_text(label, font)
+    let has_icon = icon is .Some(_)
+    let gap = if has_icon {
+        6.0
+    } else {
+        0.0
+    }
+    let iw = if has_icon {
+        icon_size
+    } else {
+        0.0
+    }
+    let lead = (width - (tw + iw + gap)) * 0.5
+    let bw = if p.border is .Some(_) {
+        1.0
+    } else {
+        0.0
+    }
+    let st = v.style(ui.Style {
+        bg: p.bg,
+        hover_bg: p.hover,
+        pressed_bg: p.press,
+        border_w: bw,
+        border: p.border,
+        radius: theme.R_SM,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(width),
+        h: .Fixed(height),
+        gap: 0.0,
+        align: .Center,
+        justify: .Start,
+        style: st,
+    }) { mut v =>
+        rep_gap_w(mut v, "lead", lead)
+        match icon {
+            .Some(ic) => {
+                rep_icon(mut v, "ic", ic, icon_size, p.fg)
+                rep_gap_w(mut v, "ig", gap)
+            }
+            .None => ()
+        }
+        rep_label_w(mut v, "lbl", label, font, p.fg, .Left, tw + 2.0)
+    }
+    if enabled {
+        match move msg {
+            .Some(m) => v.on_click(move m),
+            .None => ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Labelled form field (`drawFormField`, ie.cpp:44-67): LABEL (danger_text on error) -> +5 ->
+// 34 px field -> optional +3 wrapped error -> optional +5 wrapped hint. Returns the block height.
+// ---------------------------------------------------------------------------
+
+fn rep_iev_field_h(mut v: ui.View<RepMsg>, error: str, hint: str, w: f32) -> f32 {
+    let h = 16.0 + 5.0 + 34.0
+    if !error.is_empty() {
+        h += 3.0 + rep_wrap_h(mut v, error, theme.small(), w)
+    }
+    if !hint.is_empty() {
+        h += 5.0 + rep_wrap_h(mut v, hint, theme.small(), w)
+    }
+    h
+}
+
+fn rep_iev_field(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    edit_id: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    error: str,
+    hint: str,
+    w: f32,
+    t: theme.Palette,
+    secure: bool,
+) {
+    let has_err = !error.is_empty()
+    let lab_col = if has_err {
+        t.danger_text
+    } else {
+        t.text_soft
+    }
+    let edit = edit_id.clone()
+    v.col("ief-${key}", ui.Box {
+        w: .Fixed(w),
+        h: .Hug,
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        rep_iev_label_row(mut v, "lab", label, theme.label(), lab_col, .Left, w, 16.0)
+        rep_gap_h(mut v, "lg", 5.0)
+        rep_field(
+            mut v,
+            key,
+            label,
+            value.clone(),
+            placeholder,
+            RepFieldSpec {
+                w,
+                h: 34.0,
+                mono: false,
+                secure,
+                revealed: false,
+                invalid: has_err,
+                enabled: true,
+            },
+            t,
+            { move x => .Edit(edit.clone(), x) },
+        )
+        if has_err {
+            rep_gap_h(mut v, "eg", 3.0)
+            rep_iev_wrap(mut v, "err", error, theme.small(), t.danger_text, w)
+        }
+        if !hint.is_empty() {
+            rep_gap_h(mut v, "hg", 5.0)
+            rep_iev_wrap(mut v, "hint", hint, theme.small(), t.muted, w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scope chips (`ieChipW` / `ieChipsHeight` / `ieDrawChips`, ie.cpp:93-142): h 30, radius 6,
+// panel fill, hairline border, 14 px icon at (+9, +8), SMALL_MEDIUM text_soft label at +29,
+// 6 px gaps, wrap step 36.
+// ---------------------------------------------------------------------------
+
+struct RepIevChip {
+    icon: RepIcon = .Server,
+    label: str = "",
+    w: f32 = 0.0,
+}
+
+fn rep_iev_chip_new(mut v: ui.View<RepMsg>, icon: RepIcon, label: str) -> RepIevChip {
+    let tw = v.measure_text(label.clone(), theme.small_medium())
+    RepIevChip {
+        icon,
+        label: label.clone(),
+        w: 9.0 + 14.0 + 6.0 + tw + 9.0,
+    }
+}
+
+fn rep_iev_chips_h(chips: Vec<RepIevChip>, width: f32) -> f32 {
+    if chips.is_empty() {
+        return 0.0
+    }
+    let cx = 0.0
+    let lines = 1u64
+    for i in 0..chips.len() {
+        let w = chips[i].w
+        if i == 0u64 {
+            cx = w
+        } else if cx + 6.0 + w > width {
+            lines += 1u64
+            cx = w
+        } else {
+            cx += 6.0 + w
+        }
+    }
+    lines.to_f32() * 30.0 + (lines - 1u64).to_f32() * 6.0
+}
+
+fn rep_iev_chips_rows(mut v: ui.View<RepMsg>, key: str, chips: Vec<RepIevChip>, width: f32, t: theme.Palette) {
+    if chips.is_empty() {
+        return
+    }
+    // Greedy line packing identical to `ieChipsHeight` / `ieDrawChips`.
+    let counts: Vec<u64> = []
+    let cx = 0.0
+    let cnt = 0u64
+    for i in 0..chips.len() {
+        let w = chips[i].w
+        if cnt == 0u64 {
+            cx = w
+            cnt = 1u64
+        } else if cx + 6.0 + w > width {
+            counts.push(cnt)
+            cnt = 1u64
+            cx = w
+        } else {
+            cx += 6.0 + w
+            cnt += 1u64
+        }
+    }
+    counts.push(cnt)
+    let chip_st = v.style(ui.Style {
+        bg: .Some(t.panel),
+        radius: theme.R_SM,
+        border_w: 1.0,
+        border: .Some(rep_flat(t.hairline, t.panel)),
+    })
+    let ix = 0u64
+    for li in 0..counts.len() {
+        if li > 0u64 {
+            rep_gap_h(mut v, "${key}-rg${li}", 6.0)
+        }
+        v.row("${key}-row${li}", ui.Box {
+            w: .Fixed(width),
+            h: .Fixed(30.0),
+            gap: 6.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            for k in 0..counts[li] {
+                let c = chips[ix + k].clone()
+                v.row("${key}-c${li}-${k}", ui.Box {
+                    w: .Fixed(c.w),
+                    h: .Fixed(30.0),
+                    gap: 0.0,
+                    align: .Center,
+                    justify: .Start,
+                    pad: ui.Insets {
+                        left: 9.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    },
+                    style: chip_st,
+                }) { mut v =>
+                    rep_icon(mut v, "ic", c.icon, 14.0, t.muted)
+                    rep_gap_w(mut v, "g", 6.0)
+                    rep_label_hug(mut v, "lbl", c.label.clone(), theme.small_medium(), t.text_soft, .Left)
+                }
+            }
+        }
+        ix += counts[li]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protection mode card (`modeCard`, ie.cpp:173-202)
+// ---------------------------------------------------------------------------
+
+fn rep_iev_mode_card(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    cmd: str,
+    card_w: f32,
+    row_h: f32,
+    title: str,
+    tag: str,
+    tone: RepBadgeTone,
+    body: str,
+    selected: bool,
+    caution: bool,
+    t: theme.Palette,
+) {
+    // Card fills sit over the opaque dialog panel. Selected encrypted = accent_soft; selected
+    // plain (caution) = danger@10%; unselected = raised.
+    let bg = if selected {
+        if caution {
+            rep_over(t.danger, t.panel, 0.10)
+        } else {
+            rep_flat(t.accent_soft, t.panel)
+        }
+    } else {
+        t.raised
+    }
+    let hover_bg = if selected {
+        if caution {
+            rep_over(t.danger, bg, 0.15)
+        } else {
+            rep_over(t.accent, bg, 0.18)
+        }
+    } else {
+        rep_flat(t.hover, t.raised)
+    }
+    let press_bg = if selected {
+        hover_bg
+    } else if caution {
+        rep_over(t.danger, t.raised, 0.15)
+    } else {
+        rep_over(t.accent, t.raised, 0.18)
+    }
+    let border = if selected {
+        if caution {
+            rep_over(t.danger, bg, 0.5)
+        } else {
+            rep_flat(t.accent_line, bg)
+        }
+    } else {
+        rep_flat(t.hairline, t.raised)
+    }
+    let hover_border = if selected {
+        if caution {
+            rep_over(t.danger, hover_bg, 0.5)
+        } else {
+            rep_flat(t.accent_line, hover_bg)
+        }
+    } else {
+        border
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(press_bg),
+        border_w: 1.0,
+        border: .Some(border),
+        hover_border: .Some(hover_border),
+        pressed_border: .Some(hover_border),
+        radius: theme.R_MD,
+    })
+    // CppTerm swaps the accent for danger on the selected plain-text radio dot.
+    let tp = if caution && selected {
+        theme.Palette { accent: t.danger, ..t }
+    } else {
+        t
+    }
+    let bw = rep_badge_w(mut v, tag)
+    let inner_w = card_w - 24.0
+    let title_w = inner_w - 24.0 - bw - 8.0
+    v.col("mc-${key}", ui.Box {
+        w: .Fixed(card_w),
+        h: .Fixed(row_h),
+        gap: 0.0,
+        align: .Start,
+        pad: ui.Insets.all(12.0),
+        style: st,
+    }) { mut v =>
+        v.row("top", ui.Box {
+            w: .Fixed(inner_w),
+            h: .Fixed(20.0),
+            gap: 0.0,
+            align: .Center,
+            justify: .Start,
+        }) { mut v =>
+            rep_radio_dot(mut v, "rd", selected, 16.0, tp, bg)
+            rep_gap_w(mut v, "g0", 8.0)
+            rep_label_w(mut v, "title", title, theme.body_medium(), t.text, .Left, title_w)
+            rep_gap_w(mut v, "g1", 8.0)
+            rep_badge(mut v, "tag", tag, tone, t, bg, bw)
+        }
+        rep_gap_h(mut v, "g2", 6.0)
+        rep_iev_wrap(mut v, "body", body, theme.small(), t.muted, inner_w)
+    }
+    v.on_click(.Cmd(cmd.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Result header row (`exportDoneBody` 342-359 / `importDoneBody` 773-791): 42 px success tile
+// (success_soft fill, success@40% border, Check 21), H1 title at x+53, SMALL muted sub line.
+// ---------------------------------------------------------------------------
+
+fn rep_iev_success_header(
+    mut v: ui.View<RepMsg>,
+    key: str,
+    title: str,
+    sub: str,
+    cw: f32,
+    t: theme.Palette,
+) {
+    let row_h = 46.0
+    let tw = cw - 53.0
+    let tile_bg = rep_flat(t.success_soft, t.panel)
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg),
+        radius: theme.R_MD,
+        border_w: 1.0,
+        border: .Some(rep_over(t.success, tile_bg, 0.4)),
+    })
+    v.row("${key}-hdr", ui.Box {
+        w: .Fixed(cw),
+        h: .Fixed(row_h),
+        gap: 0.0,
+        align: .Start,
+    }) { mut v =>
+        v.col("tile-col", ui.Box {
+            w: .Fixed(42.0),
+            h: .Fixed(row_h),
+            gap: 0.0,
+            pad: ui.Insets {
+                left: 0.0,
+                top: 2.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+        }) { mut v =>
+            v.row("tile", ui.Box {
+                w: .Fixed(42.0),
+                h: .Fixed(42.0),
+                gap: 0.0,
+                align: .Center,
+                justify: .Center,
+                style: tile_st,
+            }) { mut v =>
+                rep_icon(mut v, "ic", .Check, 21.0, t.success_text)
+            }
+        }
+        rep_gap_w(mut v, "g0", 11.0)
+        v.col("txt", ui.Box {
+            w: .Fixed(tw),
+            h: .Fixed(row_h),
+            gap: 0.0,
+            align: .Start,
+        }) { mut v =>
+            rep_iev_label_row(mut v, "title", title, theme.h1(), t.text, .Left, tw, 27.0)
+            rep_gap_h(mut v, "tg", 2.0)
+            rep_iev_label_row(mut v, "sub", sub, theme.small(), t.muted, .Left, tw, 17.0)
+        }
+    }
+}

@@ -1,0 +1,216 @@
+/// Replica host-key dialogs - host key changed (split from host_key.blood): 640 px blocked
+/// dialog with trusted/presented fingerprint cards, acknowledgement switch and Cancel /
+/// Replace trusted key actions.
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Host key changed (`hostkey.cpp:146-198`)
+// ---------------------------------------------------------------------------
+
+fn rep_hk_mismatch(
+    fingerprint: str,
+    key_type: str,
+    trusted_fp: str,
+    trusted_type: str,
+    ack: bool,
+    sub: str,
+    head_h: f32,
+    vw: f32,
+    vh: f32,
+    t: theme.Palette,
+    mut v: ui.View<RepMsg>,
+) {
+    let dlg_w = 640.0
+    let inner_w = dlg_w - REP_HK_PAD * 2.0
+    let body = "The key presented by this server does not match the key BloodTerm trusted before. This can mean the server was rebuilt — or that the connection is being intercepted. The session stays blocked until you decide."
+    let body_h = rep_wrap_h(mut v, body, theme.body(), inner_w)
+    let t_type = if trusted_type.is_empty() {
+        "ssh-ed25519"
+    } else {
+        trusted_type.clone()
+    }
+    let t_fp = if trusted_fp.is_empty() {
+        "—"
+    } else {
+        trusted_fp.clone()
+    }
+    let c1 = rep_hk_measure_fp_card(mut v, inner_w, t_fp.clone(), false)
+    let c2 = rep_hk_measure_fp_card(mut v, inner_w, fingerprint, true)
+    let ack_label = "I verified the new fingerprint with the server administrator"
+    let ack_help = "Only replace the trusted key if you confirmed the change through a separate channel."
+    let switch_h = rep_switch_row_h(mut v, ack_help, inner_w)
+    let cancel_label = "Cancel"
+    let replace_label = "Replace trusted key"
+    let cancel_w = rep_btn_w(mut v, cancel_label, false, false)
+    let replace_w = rep_btn_w(mut v, replace_label, false, false)
+    let actions_w = cancel_w + 8.0 + replace_w
+    let status = if ack {
+        "Replacing will trust the new key for every future connection."
+    } else {
+        "Confirm the check above to enable replacing the trusted key."
+    }
+    let status_w = inner_w - 10.0 - actions_w
+    let status_h = rep_wrap_h(mut v, status, theme.small(), status_w)
+    let bottom_h = std.num.max<f32>(status_h, 32.0)
+    let dlg_h = REP_HK_PAD + head_h + REP_HK_GAP + body_h + REP_HK_GAP + c1.height + REP_HK_GAP
+        + c2.height + REP_HK_GAP + switch_h + REP_HK_GAP + bottom_h + REP_HK_PAD
+    let dlg_x = (vw - dlg_w) * 0.5
+    let dlg_y = std.num.max<f32>(20.0, (vh - dlg_h) * 0.5)
+    v.col("rep-hk-anchor", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        pad: ui.Insets {
+            left: dlg_x,
+            top: dlg_y,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    }) { mut v =>
+        rep_dialog_box(mut v, "hostkey:dialog", dlg_w, dlg_h, t, true) { mut v =>
+            v.on_click(.Cmd("hostkey:dialog"))
+            v.col("hk-body-col", ui.Box {
+                w: .Fixed(dlg_w),
+                h: .Fixed(dlg_h),
+                gap: 0.0,
+                pad: ui.Insets.all(REP_HK_PAD),
+            }) { mut v =>
+                rep_hk_header_row(
+                    mut v,
+                    t,
+                    inner_w,
+                    head_h,
+                    true,
+                    "Host key has changed",
+                    sub,
+                    "Connection blocked",
+                    .Danger,
+                )
+                rep_gap_h(mut v, "g1", REP_HK_GAP)
+                let body_lines = rep_wrap_split(mut v, body, theme.body(), inner_w)
+                rep_text_lines(mut v, "body", body_lines, theme.body(), t.text_soft, .Left, inner_w)
+                rep_gap_h(mut v, "g2", REP_HK_GAP)
+                rep_hk_fp_card(
+                    mut v,
+                    t,
+                    c1,
+                    "Trusted previously",
+                    t.muted,
+                    t_type,
+                    .Neutral,
+                    t_fp,
+                    t.muted,
+                    false,
+                    false,
+                )
+                rep_gap_h(mut v, "g3", REP_HK_GAP)
+                rep_hk_fp_card(
+                    mut v,
+                    t,
+                    c2,
+                    "Presented now",
+                    t.danger_text,
+                    key_type.clone(),
+                    .Danger,
+                    fingerprint.clone(),
+                    t.danger_text,
+                    true,
+                    true,
+                )
+                rep_gap_h(mut v, "g4", REP_HK_GAP)
+                let _ = rep_switch_row(
+                    mut v,
+                    "hostkey:ack",
+                    ack_label,
+                    ack_help,
+                    inner_w,
+                    ack,
+                    true,
+                    t,
+                    t.panel,
+                    .Some(.Cmd("hostkey:ack")),
+                )
+                rep_gap_h(mut v, "g5", REP_HK_GAP)
+                let by = (bottom_h - 32.0) * 0.5
+                let ty = (bottom_h - status_h) * 0.5
+                v.row("hk-bottom", ui.Box {
+                    w: .Fixed(inner_w),
+                    h: .Fixed(bottom_h),
+                    gap: 0.0,
+                    align: .Start,
+                }) { mut v =>
+                    v.col("status-pos", ui.Box {
+                        w: .Fixed(status_w),
+                        h: .Fixed(bottom_h),
+                        gap: 0.0,
+                        pad: ui.Insets {
+                            left: 0.0,
+                            top: ty,
+                            right: 0.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        let status_lines = rep_wrap_split(mut v, status, theme.small(), status_w)
+                        rep_text_lines(mut v, "status", status_lines, theme.small(), t.muted, .Left, status_w)
+                    }
+                    v.space()
+                    v.col("cancel-pos", ui.Box {
+                        w: .Fixed(cancel_w),
+                        h: .Fixed(bottom_h),
+                        gap: 0.0,
+                        pad: ui.Insets {
+                            left: 0.0,
+                            top: by,
+                            right: 0.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        rep_btn(
+                            mut v,
+                            "hostkey:cancel",
+                            cancel_label,
+                            .Secondary,
+                            t,
+                            false,
+                            true,
+                            .None,
+                            15.0,
+                            .Center,
+                            t.panel,
+                            cancel_w,
+                            .Some(.Cmd("hostkey:cancel")),
+                        )
+                    }
+                    rep_gap_w(mut v, "gap", 8.0)
+                    v.col("replace-pos", ui.Box {
+                        w: .Fixed(replace_w),
+                        h: .Fixed(bottom_h),
+                        gap: 0.0,
+                        pad: ui.Insets {
+                            left: 0.0,
+                            top: by,
+                            right: 0.0,
+                            bottom: 0.0,
+                        },
+                    }) { mut v =>
+                        rep_btn(
+                            mut v,
+                            "hostkey:replace",
+                            replace_label,
+                            .Danger,
+                            t,
+                            false,
+                            ack,
+                            .None,
+                            15.0,
+                            .Center,
+                            t.panel,
+                            replace_w,
+                            .Some(.Cmd("hostkey:replace")),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
